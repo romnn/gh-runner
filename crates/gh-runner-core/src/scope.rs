@@ -2,18 +2,20 @@
 //! to read next.
 //!
 //! A runner kind serves the repositories of the `gh` login's listing that match one of its
-//! patterns, are private, and that the login administers.
+//! patterns and that the login administers, when they are private, or public and the kind lists
+//! their id in `public_repositories`.
 //! The listing is read at startup and every 30 seconds by a task of its own.
 //! Beside it, the demand of one served repository at a time is read: each every 30 seconds, and
 //! every 5 seconds while a runner of it waits to register.
 
-use crate::config::{Label, RepositoryName, RepositoryPattern, RunnerKind};
+use crate::config::{Config, Label, RepositoryName, RepositoryPattern, RunnerKind};
 use crate::demand::RepositoryDemand;
 use crate::github::{ListedRepository, Listing, PageCache, Repository, RepositoryId};
+use crate::records::RegistrationRecord;
 use crate::report::Reporter;
 use crate::status::LabelQueue;
 use crate::up::UpError;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -64,6 +66,47 @@ impl Counted {
     }
 }
 
+/// A repository a runner task or a registration record holds, for the safety rule.
+#[derive(Clone, Debug)]
+pub(crate) struct Held {
+    pub(crate) repository: Repository,
+    /// Whether its runner's kind may hold it as a public repository: the current config lists
+    /// its id for that kind, and for a record, the kind listed it when the record was written.
+    pub(crate) public_consent: bool,
+}
+
+impl Held {
+    /// The repository a runner task of the kind with `label` holds.
+    pub(crate) fn task(config: &Config, repository: &Repository, label: &Label) -> Self {
+        Self {
+            repository: repository.clone(),
+            public_consent: config
+                .kind(label)
+                .is_some_and(|kind| kind.allows_public(repository.id.0)),
+        }
+    }
+
+    /// The repository a registration record holds.
+    /// A record written before records named their kind never has consent.
+    pub(crate) fn record(config: &Config, record: &RegistrationRecord) -> Self {
+        let consented_now = config
+            .runners
+            .iter()
+            .find(|kind| record.label.as_deref() == Some(kind.label.as_str()))
+            .is_some_and(|kind| kind.allows_public(record.repository.id.0));
+        Self {
+            repository: record.repository.clone(),
+            public_consent: record.public_consent && consented_now,
+        }
+    }
+
+    /// Returns whether `row`, a listing's row for this repository, may stay held.
+    fn is_eligible(&self, row: &ListedRepository) -> bool {
+        row.permissions.admin
+            && (row.visibility == "private" || (row.is_public() && self.public_consent))
+    }
+}
+
 /// What the admission loop does next for demand.
 #[derive(Debug)]
 pub(crate) enum Next {
@@ -85,6 +128,8 @@ pub(crate) struct Scope<'a> {
     reporter: &'a Reporter,
     served: BTreeMap<RepositoryId, Served>,
     listed_at: Instant,
+    /// The public repositories a kind matches without consent that were reported, each once.
+    refused: BTreeSet<RepositoryId>,
 }
 
 impl<'a> Scope<'a> {
@@ -95,42 +140,52 @@ impl<'a> Scope<'a> {
             reporter,
             served: BTreeMap::new(),
             listed_at: now,
+            refused: BTreeSet::new(),
         }
     }
 
     /// Applies the safety rule to `rows` from GitHub: a listing, complete when `complete`, or
     /// the repository a runner checks before it registers.
     ///
-    /// A public row stops `up` when its repository is served, holds a runner task or a
-    /// registration record, as `held` lists them, or matches an exact pattern.
-    /// A complete listing also stops it when a repository of `held` is missing from it or not
-    /// eligible.
+    /// A public row stops `up` when a kind without consent for its id serves it or names it
+    /// in an exact pattern, or when a runner task or registration record without consent holds
+    /// it, as `held` lists them.
+    /// A complete listing also stops it when a repository of `held` is missing from it or no
+    /// longer eligible.
     pub(crate) fn check(
         &self,
         rows: &[ListedRepository],
         complete: bool,
-        held: &[Repository],
+        held: &[Held],
     ) -> Result<(), UpError> {
         for row in rows.iter().filter(|row| row.is_public()) {
-            let ours = self.served.contains_key(&row.id)
-                || held.iter().any(|repository| repository.id == row.id)
-                || self
-                    .exact_patterns()
-                    .any(|name| name.eq_ignore_ascii_case(&row.full_name));
-            if ours {
+            let refuses = |kind: &RunnerKind| !kind.allows_public(row.id.0);
+            let served = self.served.get(&row.id).is_some_and(|served| {
+                served
+                    .labels
+                    .iter()
+                    .any(|label| self.kind(label).is_none_or(refuses))
+            });
+            let named = self.kinds.iter().filter(|kind| refuses(kind)).any(|kind| {
+                exact_names(kind).any(|name| name.eq_ignore_ascii_case(&row.full_name))
+            });
+            let held = held
+                .iter()
+                .any(|held| held.repository.id == row.id && !held.public_consent);
+            if served || named || held {
                 return Err(UpError::PublicRepository {
                     repository: row.full_name.clone(),
                 });
             }
         }
         if complete {
-            for repository in held {
+            for held in held {
                 let eligible = rows
                     .iter()
-                    .any(|row| row.id == repository.id && row.is_eligible());
+                    .any(|row| row.id == held.repository.id && held.is_eligible(row));
                 if !eligible {
                     return Err(UpError::IneligibleRepository {
-                        repository: repository.name.clone(),
+                        repository: held.repository.name.clone(),
                     });
                 }
             }
@@ -163,7 +218,7 @@ impl<'a> Scope<'a> {
     pub(crate) fn apply(
         &mut self,
         listing: &Listing,
-        held: &[Repository],
+        held: &[Held],
         now: Instant,
     ) -> Result<bool, UpError> {
         let complete = listing.error.is_none();
@@ -175,17 +230,19 @@ impl<'a> Scope<'a> {
         Ok(self.replace(&listing.rows))
     }
 
-    /// Fails unless every exact pattern names a served repository.
+    /// Fails unless every exact pattern names a repository its own kind serves.
     pub(crate) fn check_exact(&self) -> Result<(), UpError> {
-        for name in self.exact_patterns() {
-            let served = self
-                .served
-                .values()
-                .any(|served| served.repository.name.eq_ignore_ascii_case(name));
-            if !served {
-                return Err(UpError::IneligibleRepository {
-                    repository: name.clone(),
+        for kind in self.kinds {
+            for name in exact_names(kind) {
+                let served = self.served.values().any(|served| {
+                    served.repository.name.eq_ignore_ascii_case(name)
+                        && served.labels.contains(&kind.label)
                 });
+                if !served {
+                    return Err(UpError::IneligibleRepository {
+                        repository: name.clone(),
+                    });
+                }
             }
         }
         Ok(())
@@ -292,17 +349,18 @@ impl<'a> Scope<'a> {
     fn replace(&mut self, rows: &[ListedRepository]) -> bool {
         let mut changed = false;
         let mut served = BTreeMap::new();
-        for row in rows.iter().filter(|row| row.is_eligible()) {
-            let labels: Vec<Label> = self
-                .kinds
-                .iter()
-                .filter(|kind| {
-                    kind.repositories
-                        .iter()
-                        .any(|pattern| pattern.matches(&row.full_name))
-                })
-                .map(|kind| kind.label.clone())
-                .collect();
+        for row in rows {
+            let matching = self.kinds.iter().filter(|kind| {
+                kind.repositories
+                    .iter()
+                    .any(|pattern| pattern.matches(&row.full_name))
+            });
+            let (eligible, refusing): (Vec<&RunnerKind>, Vec<&RunnerKind>) =
+                matching.partition(|kind| row.is_eligible_for(Some(kind)));
+            if row.is_public() && row.permissions.admin && !refusing.is_empty() {
+                self.report_refused(row, &refusing);
+            }
+            let labels: Vec<Label> = eligible.iter().map(|kind| kind.label.clone()).collect();
             if labels.is_empty() {
                 continue;
             }
@@ -348,25 +406,45 @@ impl<'a> Scope<'a> {
         changed
     }
 
-    fn exact_patterns(&self) -> impl Iterator<Item = &'a RepositoryName> {
-        self.kinds
-            .iter()
-            .flat_map(|kind| &kind.repositories)
-            .filter_map(|pattern| match pattern {
-                RepositoryPattern::Exact(name) => Some(name),
-                RepositoryPattern::Any | RepositoryPattern::Owner(_) => None,
-            })
+    /// Says once that the public repository `row` is not served by the kinds `refusing`,
+    /// whose patterns match it, with the id that would let them.
+    fn report_refused(&mut self, row: &ListedRepository, refusing: &[&RunnerKind]) {
+        if self.refused.insert(row.id) {
+            let labels: Vec<&str> = refusing.iter().map(|kind| kind.label.as_str()).collect();
+            self.reporter.print(format!(
+                "not serving {}, a public repository; to serve it with {}, add its id {} to \
+                 `public_repositories`",
+                row.full_name,
+                labels.join(", "),
+                row.id.0
+            ));
+        }
     }
+
+    fn kind(&self, label: &Label) -> Option<&'a RunnerKind> {
+        self.kinds.iter().find(|kind| &kind.label == label)
+    }
+}
+
+/// The repositories `kind` names exactly.
+fn exact_names(kind: &RunnerKind) -> impl Iterator<Item = &RepositoryName> {
+    kind.repositories
+        .iter()
+        .filter_map(|pattern| match pattern {
+            RepositoryPattern::Exact(name) => Some(name),
+            RepositoryPattern::Any | RepositoryPattern::Owner(_) => None,
+        })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{CONFIRM_INTERVAL, Counted, Next, READ_INTERVAL, STALE_LISTING, Scope};
+    use super::{CONFIRM_INTERVAL, Counted, Held, Next, READ_INTERVAL, STALE_LISTING, Scope};
     use crate::config::{Config, HostResources};
     use crate::demand::{Job, RepositoryDemand};
     use crate::github::{
         GitHubError, ListedRepository, Listing, Permissions, Repository, RepositoryId,
     };
+    use crate::records::RegistrationRecord;
     use crate::report::Reporter;
     use crate::status::LabelQueue;
     use crate::up::UpError;
@@ -411,12 +489,44 @@ mod tests {
         }
     }
 
-    fn held(id: u64, name: &str) -> Repository {
-        Repository {
-            id: RepositoryId(id),
-            name: name.parse().unwrap(),
+    fn held(id: u64, name: &str) -> Held {
+        Held {
+            repository: Repository {
+                id: RepositoryId(id),
+                name: name.parse().unwrap(),
+            },
+            public_consent: false,
         }
     }
+
+    /// Two kinds serving `romnn/*`: `small-2c-4g` may serve the public repository 5,
+    /// `big-8c-16g` no public repository.
+    static TWO_KINDS: LazyLock<Config> = LazyLock::new(|| {
+        Config::parse(
+            r#"
+                [[runners]]
+                repositories = ["romnn/*"]
+                provider = "incus"
+                image = "small"
+                cpus = 2
+                memory = "4GiB"
+                public_repositories = [5]
+
+                [[runners]]
+                repositories = ["romnn/*"]
+                provider = "incus"
+                image = "big"
+                cpus = 8
+                memory = "16GiB"
+            "#,
+            HostResources {
+                cpus: NonZeroU32::new(64).unwrap(),
+                memory: "128GiB".parse().unwrap(),
+                tart_home: None,
+            },
+        )
+        .unwrap()
+    });
 
     fn complete(rows: Vec<ListedRepository>) -> Listing {
         Listing { rows, error: None }
@@ -754,5 +864,73 @@ mod tests {
                 })
             ]
         );
+    }
+
+    /// A public repository is served only by the kinds that list its id, and a private one by
+    /// every kind whose patterns match it.
+    #[gtest]
+    fn a_public_repository_is_served_only_with_consent() {
+        let now = Instant::now();
+        let mut scope = Scope::new(&TWO_KINDS.runners, &REPORTER, now);
+        let rows = vec![
+            row(4, "romnn/private", "private", true),
+            row(5, "romnn/allowed", "public", true),
+            row(6, "romnn/other", "public", true),
+        ];
+        assert!(scope.apply(&complete(rows), &[], now).unwrap());
+        let labels = |id| scope.served[&RepositoryId(id)].labels.clone();
+        expect_that!(labels(4), len(eq(2)));
+        expect_that!(labels(5), elements_are![eq(&TWO_KINDS.runners[0].label)]);
+        expect_false!(scope.is_served(RepositoryId(6)));
+    }
+
+    /// A repository turning public stops `up` while a kind without consent serves it, even
+    /// when another kind may serve it.
+    #[gtest]
+    fn turning_public_under_a_kind_without_consent_stops_up() {
+        let now = Instant::now();
+        let mut scope = Scope::new(&TWO_KINDS.runners, &REPORTER, now);
+        let rows = vec![row(5, "romnn/allowed", "private", true)];
+        assert!(scope.apply(&complete(rows), &[], now).unwrap());
+        expect_that!(
+            scope.check(&[row(5, "romnn/allowed", "public", true)], false, &[]),
+            err(matches_pattern!(UpError::PublicRepository { .. }))
+        );
+    }
+
+    /// A held public repository needs the consent of its runner's kind.
+    #[gtest]
+    fn a_held_public_repository_needs_consent() {
+        let scope = Scope::new(&TWO_KINDS.runners, &REPORTER, Instant::now());
+        let public = [row(5, "romnn/allowed", "public", true)];
+        let consented = Held {
+            public_consent: true,
+            ..held(5, "romnn/allowed")
+        };
+        expect_that!(scope.check(&public, true, &[consented]), ok(anything()));
+        expect_that!(
+            scope.check(&public, false, &[held(5, "romnn/allowed")]),
+            err(matches_pattern!(UpError::PublicRepository { .. }))
+        );
+    }
+
+    /// A record counts as consented only when it was written with consent and the current
+    /// config still gives it.
+    #[gtest]
+    fn a_record_needs_consent_then_and_now() {
+        let record = |label: Option<&str>, public_consent| RegistrationRecord {
+            repository: held(5, "romnn/allowed").repository,
+            name: "gh-runner-a".to_owned(),
+            runner_id: Some(1),
+            requested_at: 0,
+            label: label.map(str::to_owned),
+            public_consent,
+        };
+        let small = TWO_KINDS.runners[0].label.as_str();
+        let big = TWO_KINDS.runners[1].label.as_str();
+        expect_true!(Held::record(&TWO_KINDS, &record(Some(small), true)).public_consent);
+        expect_false!(Held::record(&TWO_KINDS, &record(Some(small), false)).public_consent);
+        expect_false!(Held::record(&TWO_KINDS, &record(Some(big), true)).public_consent);
+        expect_false!(Held::record(&TWO_KINDS, &record(None, true)).public_consent);
     }
 }

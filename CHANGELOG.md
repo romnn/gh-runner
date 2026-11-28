@@ -10,3 +10,4 @@
 - `gh-runner ps` prints the VMs, queued jobs, budgets, GitHub rate limit and latest messages of
   the running `gh-runner up`, `gh-runner ps --watch` shows them in a dashboard, and
   `gh-runner image ls` lists the base images built on the machine.
+- A `[[runners]]` entry can opt in to public repositories by id with `public_repositories`.

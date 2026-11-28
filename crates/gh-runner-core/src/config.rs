@@ -1,7 +1,7 @@
 //! The `gh-runner.toml` configuration: parsing, defaults, validation and label derivation.
 
 use serde::Deserialize;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
@@ -40,6 +40,17 @@ pub struct RunnerKind {
     pub memory: Size,
     /// The size of the VM's root disk, or `None` for the image's own size.
     pub disk: Option<Size>,
+    /// The ids of the public repositories this kind may serve; every other public repository
+    /// is refused.
+    pub public_repositories: BTreeSet<u64>,
+}
+
+impl RunnerKind {
+    /// Returns whether this kind may serve the public repository with the id `repository`.
+    #[must_use]
+    pub fn allows_public(&self, repository: u64) -> bool {
+        self.public_repositories.contains(&repository)
+    }
 }
 
 /// The provider that creates a runner kind's VMs.
@@ -449,6 +460,8 @@ struct RawRunner {
     cpus: NonZeroU32,
     memory: Size,
     disk: Option<Size>,
+    #[serde(default)]
+    public_repositories: BTreeSet<u64>,
 }
 
 impl Config {
@@ -524,6 +537,7 @@ impl Config {
                 cpus: runner.cpus,
                 memory: runner.memory,
                 disk: runner.disk,
+                public_repositories: runner.public_repositories,
             });
         }
 
@@ -534,6 +548,12 @@ impl Config {
             tart_home: raw.tart.home.or(host.tart_home),
             runners,
         })
+    }
+
+    /// Returns the runner kind with `label`, if the config has one.
+    #[must_use]
+    pub fn kind(&self, label: &Label) -> Option<&RunnerKind> {
+        self.runners.iter().find(|kind| &kind.label == label)
     }
 
     /// Returns where `provider` keeps its VMs: the incus storage pool or tart's home, or `None`

@@ -5,7 +5,7 @@
 //! go, and demand reads stop while the hourly rate limit is down to a reserve that the
 //! listing, registrations and cleanup may spend.
 
-use crate::config::{Label, RepositoryName};
+use crate::config::{Label, RepositoryName, RunnerKind};
 use crate::demand::Job;
 use crate::status::RateLimitStatus;
 use http_body_util::BodyExt as _;
@@ -175,10 +175,15 @@ impl ListedRepository {
         self.visibility == "public"
     }
 
-    /// Returns whether gh-runner may run jobs of this repository: it is private, and the `gh`
-    /// login administers it, which registering runners needs.
-    pub(crate) fn is_eligible(&self) -> bool {
-        self.visibility == "private" && self.permissions.admin
+    /// Returns whether runners of `kind` may run jobs of this repository: the `gh` login
+    /// administers it, which registering runners needs, and it is private, or public and `kind`
+    /// lists its id.
+    /// Without a kind, as for a registration record whose kind the config no longer has, only a
+    /// private repository qualifies.
+    pub(crate) fn is_eligible_for(&self, kind: Option<&RunnerKind>) -> bool {
+        self.permissions.admin
+            && (self.visibility == "private"
+                || (self.is_public() && kind.is_some_and(|kind| kind.allows_public(self.id.0))))
     }
 
     pub(crate) fn repository(&self) -> Repository {
@@ -1207,7 +1212,7 @@ mod tests {
         let repository = "o/r".parse().unwrap();
 
         let listed = github.repository(&repository).await.unwrap();
-        assert!(listed.is_eligible());
+        assert!(listed.is_eligible_for(None));
         assert_eq!(gets.load(Ordering::Relaxed), 2);
 
         let label = crate::config::Config::parse(
