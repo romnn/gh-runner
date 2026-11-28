@@ -47,28 +47,20 @@ brew install --cask romnn/tap/gh-runner
 cargo install --locked gh-runner
 ```
 
-Prerequisites, depending on the runners you want:
-
-- **Any runner:** the `gh` login, or `GH_TOKEN`.
-- **Linux and Windows runners:** a Linux host with [incus](https://linuxcontainers.org/incus/), and
-  [packer](https://developer.hashicorp.com/packer) to build the base images (`xorriso` too for
-  `win25`).
-- **macOS runners:** an Apple Silicon Mac with [tart](https://tart.run).
+It needs the `gh` login, or `GH_TOKEN`, and one of the [providers](#providers).
 
 ## Providers
 
 A provider backend starts and deletes the VMs; each runner in the config names one.
 
-<div align="center">
+| Provider                                    | Host              | Runners        | Image recipes                                                                                                                                                                                                                                                                 |
+| ------------------------------------------- | ----------------- | -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [incus](https://linuxcontainers.org/incus/) | Linux             | Linux, Windows | [`ubuntu22`](https://github.com/romnn/gh-runner/blob/main/crates/gh-runner/recipes/ubuntu22.sh): Ubuntu 22.04, like GitHub's runners<br>[`win25`](https://github.com/romnn/gh-runner/blob/main/crates/gh-runner/recipes/win25.sh): Windows Server 2025, like GitHub's runners |
+| [tart](https://tart.run)                    | Apple Silicon Mac | macOS          | [`macos-sequoia`](https://github.com/romnn/gh-runner/blob/main/crates/gh-runner/recipes/macos-sequoia.sh): macOS 15, from [Cirrus Labs' image](https://github.com/cirruslabs/macos-image-templates)                                                                           |
 
-| Provider | Runs                  | Image recipes       | Options                |
-| -------- | --------------------- | ------------------- | ---------------------- |
-| `incus`  | Linux and Windows VMs | `ubuntu22`, `win25` | `storage_pool`, `disk` |
-| `tart`   | macOS VMs             | `macos-sequoia`     | `home`                 |
-
-</div>
-
-tart runs at most two macOS VMs at a time, a limit of Apple's virtualization.
+- The incus recipes build with [packer](https://developer.hashicorp.com/packer); `win25` also
+  needs `xorriso`.
+- tart runs at most two macOS VMs at a time, a limit of Apple's virtualization.
 
 ## Example
 
