@@ -73,7 +73,7 @@ A build needs 32 CPUs and 64 GiB of memory, more than GitHub's standard runners 
    gh-runner image build ubuntu22
    ```
 
-2. Describe the runner in `gh-runner.toml`:
+2. Describe the runner in `./gh-runner.toml`, in the directory you start gh-runner from:
 
    ```toml
    [[runners]]
@@ -106,6 +106,8 @@ A build needs 32 CPUs and 64 GiB of memory, more than GitHub's standard runners 
    ```
 
 ## Configuration
+
+gh-runner reads `./gh-runner.toml`, or the file `--config <path>` names:
 
 ```toml
 cpu_budget = 48              # default: all CPUs
