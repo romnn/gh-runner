@@ -18,5 +18,9 @@ gh-runner-incus.workspace = true
 gh-runner-tart.workspace = true
 tokio.workspace = true
 
+# musl's own allocator serializes every allocation and keeps freed memory mapped.
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = "0"
+
 [lints]
 workspace = true
