@@ -1,0 +1,1061 @@
+//! One runner's life: launch its VM, register it, run its job, and delete everything again.
+
+use crate::admission::{Admitted, Phase, RunnerId};
+use crate::config::{Config, Label, ProviderKind, RepositoryName};
+use crate::error_chain;
+use crate::github::{
+    Deletion, GitHub, GitHubError, JitConfig, ListedRepository, Listing, Repository, RepositoryId,
+};
+use crate::guest::{self, GuestError};
+use crate::package::{PackageError, Packages};
+use crate::provider::{BoxFuture, LaunchError, Provider, Vm, VmSpec};
+use crate::records::{Records, RecordsError, RegistrationRecord, VmRecord};
+use crate::ssh::{Ssh, SshError};
+use std::future::Future;
+use std::path::PathBuf;
+use std::process::ExitStatus;
+use std::time::Duration;
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::Instant;
+
+/// How long a VM may take to accept an SSH login after it launched.
+const SSH_TIMEOUT: Duration = Duration::from_mins(10);
+
+/// How often to try an SSH login while a VM boots.
+const SSH_PROBE_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How often to check whether a waiting runner has started its job.
+const JOB_CHECK_INTERVAL: Duration = Duration::from_secs(10);
+
+/// How long a runner may wait for a job before it may retire.
+const IDLE_LIMIT: Duration = Duration::from_mins(10);
+
+/// The longest VM name: incus instance names are hostnames.
+const MAX_NAME_LEN: usize = 63;
+
+/// The providers, one per [`ProviderKind`].
+pub struct Providers {
+    /// The incus provider.
+    pub incus: Box<dyn Provider>,
+    /// The tart provider.
+    pub tart: Box<dyn Provider>,
+}
+
+impl Providers {
+    pub(crate) fn get(&self, kind: ProviderKind) -> &dyn Provider {
+        match kind {
+            ProviderKind::Incus => self.incus.as_ref(),
+            ProviderKind::Tart => self.tart.as_ref(),
+        }
+    }
+}
+
+/// What every runner task shares.
+pub(crate) struct Context {
+    pub(crate) config: Config,
+    pub(crate) providers: Providers,
+    pub(crate) github: GitHub,
+    pub(crate) records: Records,
+    pub(crate) ssh: Ssh,
+    pub(crate) packages: Packages,
+    /// This machine's name, as it may appear in a VM name.
+    pub(crate) host: String,
+    /// Where a runner's output goes while it runs.
+    pub(crate) logs: PathBuf,
+}
+
+/// A runner task's or the listing task's message to the admission loop.
+#[derive(Debug)]
+pub(crate) enum Event {
+    /// A question the loop answers from the next complete read of the runner's repository.
+    Ask(Question),
+    /// The runner moved to another phase.
+    Phase { id: RunnerId, phase: Phase },
+    /// The runner's VM is deleted, which frees its reservation before the runner task has
+    /// resolved its registration.
+    VmGone { id: RunnerId },
+    /// Repositories as GitHub described them just now, for the safety rule: a page of a
+    /// listing, or the repository a runner is about to register in.
+    Checked(Vec<ListedRepository>),
+    /// A listing of the repositories the `gh` login can see.
+    Listed(Listing),
+}
+
+/// A runner's question to the admission loop.
+#[derive(Debug)]
+pub(crate) struct Question {
+    pub(crate) id: RunnerId,
+    pub(crate) repository: RepositoryId,
+    pub(crate) kind: QuestionKind,
+    /// When the runner asked; only a read that started later answers it.
+    pub(crate) asked: Instant,
+    pub(crate) reply: oneshot::Sender<bool>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum QuestionKind {
+    /// May the runner register? See [`crate::admission::Admission::confirm`].
+    Confirm,
+    /// May the idle runner retire?
+    MayRetire,
+}
+
+/// A runner's failure after its VM launched.
+#[derive(Debug, thiserror::Error)]
+enum ServeError {
+    #[error("the VM did not accept an SSH login within {} minutes", SSH_TIMEOUT.as_secs() / 60)]
+    SshTimeout,
+    #[error(transparent)]
+    Ssh(#[from] SshError),
+    #[error(transparent)]
+    Package(#[from] PackageError),
+    #[error(transparent)]
+    GitHub(#[from] GitHubError),
+    #[error(transparent)]
+    Records(#[from] RecordsError),
+    #[error(transparent)]
+    Guest(#[from] GuestError),
+    #[error(
+        "not registering, because {repository} is no longer the private repository it was served as"
+    )]
+    Ineligible { repository: RepositoryName },
+    #[error("failed to write the runner log {path}")]
+    Log {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+/// Whether a runner has started its job, as far as a probe could tell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JobState {
+    Started,
+    NotStarted,
+    Unknown,
+}
+
+/// Runs one admitted runner named `name` from launch to cleanup, and returns whether it
+/// reported its VM gone with [`Event::VmGone`], which frees its reservation.
+///
+/// A shutdown never interrupts a launch, a registration request or the VM's deletion, whose
+/// results could appear after the cleanup looked for them; it ends every other step at once.
+/// The registration left at the end is then resolved by the shutdown's own cleanup.
+pub(crate) async fn run(
+    context: &Context,
+    admitted: Admitted,
+    name: String,
+    events: mpsc::UnboundedSender<Event>,
+    mut shutdown: watch::Receiver<bool>,
+) -> bool {
+    let Admitted {
+        id,
+        repository,
+        kind,
+    } = admitted;
+    let record = VmRecord {
+        name: name.clone(),
+        provider: kind.provider,
+        location: context.config.location(kind.provider).map(str::to_owned),
+    };
+    if let Err(err) = context.records.add_vm(record.clone()) {
+        // Without a record the VM was never created, which the loop sees when this ends.
+        eprintln!("{name}: not launched: {}", error_chain(&err));
+        return false;
+    }
+
+    let provider = context.providers.get(kind.provider);
+    let spec = VmSpec {
+        name: name.clone(),
+        image: kind.image.clone(),
+        cpus: kind.cpus,
+        memory: kind.memory,
+        disk: kind.disk,
+        location: record.location.clone(),
+    };
+    match provider.launch(&spec).await {
+        Ok(vm) => {
+            println!("{name}: launched at {}", vm.address);
+            let runner = Runner {
+                context,
+                id,
+                name: &name,
+                repository: &repository,
+                label: &kind.label,
+                vm,
+                events: &events,
+            };
+            if let Err(err) = runner.serve(&mut shutdown).await {
+                eprintln!("{name}: {}", error_chain(&err));
+            }
+        }
+        Err(LaunchError::NoCapacity) => {
+            println!(
+                "{name}: {} has no capacity now; retrying on a later poll",
+                kind.provider
+            );
+        }
+        Err(LaunchError::Other(err)) => {
+            eprintln!("{name}: launch failed: {}", error_chain(err.as_ref()));
+        }
+    }
+
+    notify(
+        &events,
+        Event::Phase {
+            id,
+            phase: Phase::Removing,
+        },
+    );
+    let vm_gone = delete_vm(context, &record).await;
+    if vm_gone {
+        notify(&events, Event::VmGone { id });
+    }
+    if let Some(registration) = context.records.registration(&name) {
+        until_shutdown(
+            &mut shutdown,
+            resolve_registration(&context.github, &context.records, &registration, unix_now()),
+        )
+        .await;
+    }
+    vm_gone
+}
+
+/// A runner whose VM runs.
+struct Runner<'a> {
+    context: &'a Context,
+    id: RunnerId,
+    /// The name of the VM and of the runner on GitHub.
+    name: &'a str,
+    repository: &'a Repository,
+    label: &'a Label,
+    vm: Vm,
+    events: &'a mpsc::UnboundedSender<Event>,
+}
+
+impl Runner<'_> {
+    /// Registers the runner and runs it until its job ends, it retires, or a shutdown.
+    async fn serve(&self, shutdown: &mut watch::Receiver<bool>) -> Result<(), ServeError> {
+        let Self {
+            context,
+            name,
+            repository,
+            vm,
+            ..
+        } = self;
+
+        // Copy the runner package before registering, which keeps the time a registered
+        // runner is not yet listening short.
+        let prepared = until_shutdown(shutdown, async {
+            self.wait_for_ssh().await?;
+            self.copy_package().await
+        })
+        .await;
+        let Some(package_name) = prepared else {
+            return Ok(());
+        };
+        let package_name = package_name?;
+
+        if !self.ask(QuestionKind::Confirm).await {
+            println!("{name}: no queued job left for it");
+            return Ok(());
+        }
+
+        let Some(jit_config) = self.register(shutdown).await? else {
+            return Ok(());
+        };
+        println!(
+            "{name}: registered in {} as runner {}",
+            repository.name, jit_config.runner_id
+        );
+        if *shutdown.borrow() {
+            return Ok(());
+        }
+
+        // Run
+        let script = guest::start_script(vm.os, &package_name, &jit_config.encoded)?;
+        let log_path = context.logs.join(format!("{name}.log"));
+        let log = std::fs::File::create(&log_path).map_err(|source| ServeError::Log {
+            path: log_path.clone(),
+            source,
+        })?;
+        let mut session = context.ssh.start_script(vm, &script, log).await?;
+        let runner_id = jit_config.runner_id;
+        let waiting_since = Instant::now();
+        let mut job_started = false;
+        let mut next_probe = Instant::now() + JOB_CHECK_INTERVAL;
+        let mut probe: Option<BoxFuture<'_, JobState>> = None;
+        let mut retirement: Option<BoxFuture<'_, bool>> = None;
+        loop {
+            let may_probe = !job_started && probe.is_none() && retirement.is_none();
+            tokio::select! {
+                // A shutdown wins over anything that is ready at the same time.
+                biased;
+                () = stopping(shutdown) => return Ok(()),
+                status = session.wait() => {
+                    let status = status.map_err(|source| SshError::Spawn { program: "ssh", source })?;
+                    // A short job can end between two probes, so look once more.
+                    let job_started = job_started || self.job_state().await == JobState::Started;
+                    self.report_exit(status, job_started, &log_path);
+                    return Ok(());
+                }
+                () = tokio::time::sleep_until(next_probe), if may_probe => {
+                    probe = Some(Box::pin(self.job_state()));
+                }
+                state = poll_some(&mut probe) => {
+                    probe = None;
+                    next_probe = Instant::now() + JOB_CHECK_INTERVAL;
+                    match state {
+                        JobState::Started => {
+                            job_started = true;
+                            notify(self.events, Event::Phase { id: self.id, phase: Phase::Running });
+                            println!("{name}: job started");
+                        }
+                        JobState::NotStarted if waiting_since.elapsed() >= IDLE_LIMIT => {
+                            retirement = Some(Box::pin(async move {
+                                self.ask(QuestionKind::MayRetire).await && self.retire(runner_id).await
+                            }));
+                        }
+                        JobState::NotStarted | JobState::Unknown => {}
+                    }
+                }
+                retired = poll_some(&mut retirement) => {
+                    retirement = None;
+                    if retired {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Registers the runner, or returns `None` when a shutdown came before the request was
+    /// sent.
+    ///
+    /// Right before, GitHub must still describe the repository by its id and name as private
+    /// and administered by the `gh` login; the loop applies the safety rule to the answer.
+    /// The registration record is saved before the request is sent, and nothing waits between
+    /// the check and the request.
+    /// Once sent, the request settles even during a shutdown, as its runner could appear after
+    /// the cleanup looked.
+    async fn register(
+        &self,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Result<Option<JitConfig>, ServeError> {
+        let Self {
+            context,
+            name,
+            repository,
+            label,
+            ..
+        } = self;
+        // The check waits for a rate-limit backoff, which a shutdown ends.
+        // The request goes without waiting after the check, so a backoff that began during the
+        // check is waited for and the check repeated.
+        loop {
+            let Some(listed) =
+                until_shutdown(shutdown, context.github.repository(&repository.name))
+                    .await
+                    .transpose()?
+            else {
+                return Ok(None);
+            };
+            let unchanged = listed.id == repository.id
+                && listed.full_name.eq_ignore_ascii_case(&repository.name)
+                && listed.is_eligible();
+            notify(self.events, Event::Checked(vec![listed]));
+            if !unchanged {
+                return Err(ServeError::Ineligible {
+                    repository: repository.name.clone(),
+                });
+            }
+            if !context.github.backing_off() {
+                break;
+            }
+        }
+        context.records.add_registration(RegistrationRecord {
+            repository: (*repository).clone(),
+            name: (*name).to_owned(),
+            runner_id: None,
+            requested_at: unix_now(),
+        })?;
+        // The last moment a shutdown wins: the request is not sent yet.
+        if *shutdown.borrow() {
+            context.records.remove_registration(name)?;
+            return Ok(None);
+        }
+        match context
+            .github
+            .generate_jit_config(&repository.name, name, label)
+            .await
+        {
+            Ok(jit_config) => {
+                context.records.set_runner_id(name, jit_config.runner_id)?;
+                Ok(Some(jit_config))
+            }
+            // GitHub refused the request, so it created no runner.
+            Err(
+                err @ (GitHubError::Status {
+                    status: 400..=499, ..
+                }
+                | GitHubError::RateLimited { .. }),
+            ) => {
+                context.records.remove_registration(name)?;
+                Err(err.into())
+            }
+            // Without an answer the runner may exist, and its record stays for the cleanup.
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    async fn wait_for_ssh(&self) -> Result<(), ServeError> {
+        let deadline = Instant::now() + SSH_TIMEOUT;
+        while !self.context.ssh.is_reachable(&self.vm).await {
+            if Instant::now() >= deadline {
+                return Err(ServeError::SshTimeout);
+            }
+            tokio::time::sleep(SSH_PROBE_INTERVAL).await;
+        }
+        Ok(())
+    }
+
+    /// Copies the runner package into the guest's home directory and returns its file name.
+    async fn copy_package(&self) -> Result<String, ServeError> {
+        let Self {
+            context,
+            repository,
+            vm,
+            ..
+        } = self;
+        let package = context
+            .packages
+            .get(&context.github, &repository.name, vm.os, vm.arch)
+            .await?;
+        let package_name = package
+            .file_name()
+            .and_then(|file_name| file_name.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        context.ssh.copy(vm, &package, &package_name).await?;
+        Ok(package_name)
+    }
+
+    /// Deletes the registration of a runner that waited long without a job, unless GitHub
+    /// refuses because a job just started; returns whether it retired.
+    async fn retire(&self, runner_id: u64) -> bool {
+        let name = self.name;
+        match self
+            .context
+            .github
+            .delete_runner(self.repository.id, runner_id)
+            .await
+        {
+            Ok(Deletion::Deleted) => {
+                if let Err(err) = self.context.records.remove_registration(name) {
+                    eprintln!("{name}: {}", error_chain(&err));
+                }
+                println!(
+                    "{name}: retired, because it waited {} minutes without a job",
+                    IDLE_LIMIT.as_secs() / 60
+                );
+                true
+            }
+            Ok(Deletion::Busy) => {
+                println!("{name}: not retired, GitHub reports it busy");
+                false
+            }
+            Err(err) => {
+                eprintln!("{name}: not retired: {}", error_chain(&err));
+                false
+            }
+        }
+    }
+
+    async fn job_state(&self) -> JobState {
+        let script = guest::job_started_script(self.vm.os);
+        match self.context.ssh.run_script(&self.vm, &script).await {
+            Ok(output) if output.trim() == guest::JOB_STARTED => JobState::Started,
+            Ok(_) => JobState::NotStarted,
+            Err(err) => {
+                eprintln!(
+                    "{}: failed to check for a started job: {}",
+                    self.name,
+                    error_chain(&err)
+                );
+                JobState::Unknown
+            }
+        }
+    }
+
+    /// Reports how the runner wrapper ended, keeping its output unless the job ran and the
+    /// wrapper succeeded.
+    fn report_exit(&self, status: ExitStatus, job_started: bool, log_path: &std::path::Path) {
+        let name = &self.name;
+        let log = log_path.display();
+        if !job_started {
+            // The wrapper also exits with 0 after some startup failures, such as an expired
+            // configuration, so only the job-started marker shows that it ran a job.
+            eprintln!(
+                "{name}: the runner exited with {status} before starting a job; its output is in {log}"
+            );
+        } else if status.success() {
+            println!("{name}: job finished");
+            if let Err(err) = std::fs::remove_file(log_path) {
+                eprintln!("{name}: failed to remove {log}: {err}");
+            }
+        } else {
+            println!(
+                "{name}: job finished, and the runner exited with {status}; its output is in {log}"
+            );
+        }
+    }
+
+    /// Asks the admission loop a question; no answer means no.
+    async fn ask(&self, kind: QuestionKind) -> bool {
+        let (reply, answer) = oneshot::channel();
+        notify(
+            self.events,
+            Event::Ask(Question {
+                id: self.id,
+                repository: self.repository.id,
+                kind,
+                asked: Instant::now(),
+                reply,
+            }),
+        );
+        answer.await.unwrap_or(false)
+    }
+}
+
+/// Runs `step` unless a shutdown comes first, which drops it and returns `None`.
+pub(crate) async fn until_shutdown<T>(
+    shutdown: &mut watch::Receiver<bool>,
+    step: impl Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        () = stopping(shutdown) => None,
+        value = step => Some(value),
+    }
+}
+
+/// Waits until the shutdown flag is set or its sender is gone, which counts as a shutdown.
+pub(crate) async fn stopping(shutdown: &mut watch::Receiver<bool>) {
+    // Either result means a shutdown.
+    shutdown.wait_for(|stopping| *stopping).await.ok();
+}
+
+/// Awaits the future in `slot`, or forever while the slot is empty.
+pub(crate) async fn poll_some<T>(slot: &mut Option<BoxFuture<'_, T>>) -> T {
+    match slot {
+        Some(future) => future.await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Sends `event` to the admission loop, which outlives every task that sends, so a failed send
+/// only happens while the process exits.
+pub(crate) fn notify(events: &mpsc::UnboundedSender<Event>, event: Event) {
+    if events.send(event).is_err() {
+        eprintln!("the admission loop has stopped");
+    }
+}
+
+/// Deletes a VM, drops its record once it is gone, and returns whether it is gone.
+pub(crate) async fn delete_vm(context: &Context, vm: &VmRecord) -> bool {
+    let name = &vm.name;
+    let provider = context.providers.get(vm.provider);
+    if let Err(err) = provider.destroy(name, vm.location.as_deref()).await {
+        eprintln!(
+            "{name}: deleting the VM failed: {}",
+            error_chain(err.as_ref())
+        );
+        return false;
+    }
+    if let Err(err) = context.records.remove_vm(name) {
+        eprintln!("{name}: {}", error_chain(&err));
+    }
+    println!("{name}: VM deleted");
+    true
+}
+
+/// How long a registration request without a known runner stays worth looking for: GitHub
+/// removes just-in-time runners that never connect, and ephemeral runners that have not
+/// connected for more than a day, as
+/// <https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/remove-runners>
+/// describes.
+const REGISTRATION_EXPIRY_SECS: u64 = 24 * 60 * 60;
+
+/// Deletes the runner a registration record names and drops the record.
+///
+/// A record with a runner id is deleted by id, and a 404 for it is conclusive.
+/// Without an id, the runner is looked up by its exact name, and a miss settles nothing: the
+/// request may still create it.
+/// Such a record is dropped once it is older than a day, `now` being seconds since the Unix
+/// epoch.
+pub(crate) async fn resolve_registration(
+    github: &GitHub,
+    records: &Records,
+    registration: &RegistrationRecord,
+    now: u64,
+) {
+    let RegistrationRecord {
+        repository,
+        name,
+        runner_id,
+        requested_at,
+    } = registration;
+    let runner_id = match runner_id {
+        Some(runner_id) => *runner_id,
+        None if now.saturating_sub(*requested_at) > REGISTRATION_EXPIRY_SECS => {
+            println!(
+                "{name}: forgetting its registration request in {} after a day; GitHub removes such runners itself",
+                repository.name
+            );
+            drop_registration(records, name);
+            return;
+        }
+        None => match github.find_runner(repository.id, name).await {
+            Ok(Some(runner_id)) => runner_id,
+            Ok(None) => {
+                eprintln!(
+                    "{name}: its runner is not listed in {} yet; trying again later",
+                    repository.name
+                );
+                return;
+            }
+            Err(err) => {
+                eprintln!(
+                    "{name}: looking up its runner failed: {}",
+                    error_chain(&err)
+                );
+                return;
+            }
+        },
+    };
+    match github.delete_runner(repository.id, runner_id).await {
+        Ok(Deletion::Deleted) => {
+            println!("{name}: runner registration deleted");
+            drop_registration(records, name);
+        }
+        Ok(Deletion::Busy) => {
+            eprintln!("{name}: GitHub reports the runner busy; trying again later");
+        }
+        Err(err) => {
+            eprintln!(
+                "{name}: deleting the runner registration failed: {}",
+                error_chain(&err)
+            );
+        }
+    }
+}
+
+fn drop_registration(records: &Records, name: &str) {
+    if let Err(err) = records.remove_registration(name) {
+        eprintln!("{name}: {}", error_chain(&err));
+    }
+}
+
+/// Returns the current time in seconds since the Unix epoch.
+pub(crate) fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
+/// Returns a new VM and runner name for a runner with `label` on `host`.
+pub(crate) fn new_name(host: &str, label: &Label) -> String {
+    runner_name(host, label, &random_suffix())
+}
+
+/// Returns `gh-runner-<host>-<label>-<suffix>`, cutting the host part short, or leaving it
+/// out, where the whole name would exceed [`MAX_NAME_LEN`].
+///
+/// The suffix alone keeps names apart, so cutting the host part never makes two runners
+/// share a name; [`Label::MAX_LEN`] makes sure the rest fits.
+fn runner_name(host: &str, label: &Label, suffix: &str) -> String {
+    let name = format!("{label}-{suffix}");
+    // The host part and the dash after it take whatever room is left.
+    let room = MAX_NAME_LEN.saturating_sub("gh-runner-".len() + name.len() + 1);
+    let host: String = host
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() {
+                character.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .take(room)
+        .collect();
+    match host.trim_matches('-') {
+        "" => format!("gh-runner-{name}"),
+        host => format!("gh-runner-{host}-{name}"),
+    }
+}
+
+/// Returns 12 random lowercase letters and digits, about 62 bits, enough to keep every
+/// runner's name unique without the host's name.
+fn random_suffix() -> String {
+    (0..12)
+        .map(|_| char::from_digit(fastrand::u32(0..36), 36).unwrap_or('0'))
+        .collect()
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::ServeError;
+    use super::{
+        Context, MAX_NAME_LEN, Providers, REGISTRATION_EXPIRY_SECS, Runner, resolve_registration,
+        run, runner_name, unix_now,
+    };
+    use crate::admission::{Admitted, RunnerId};
+    use crate::config::{Config, HostResources};
+    use crate::github::test_server::{self, Reply};
+    use crate::github::{GitHub, Repository, RepositoryId};
+    use crate::package::Packages;
+    use crate::provider::{
+        Arch, BoxFuture, GuestOs, LaunchError, Provider, ProviderError, Vm, VmSpec,
+    };
+    use crate::records::{Records, RegistrationRecord, VmRecord};
+    use crate::ssh::Ssh;
+    use googletest::prelude::*;
+    use parking_lot::Mutex;
+    use std::num::NonZeroU32;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::{mpsc, watch};
+
+    fn config(name: &str, cpus: u32, memory: &str) -> Config {
+        Config::parse(
+            &format!(
+                "[[runners]]\nrepositories = [\"o/r\"]\nprovider = \"incus\"\nimage = \"i\"\n\
+                 name = \"{name}\"\ncpus = {cpus}\nmemory = \"{memory}\"\n"
+            ),
+            HostResources {
+                cpus: NonZeroU32::new(64).unwrap(),
+                memory: "128GiB".parse().unwrap(),
+                tart_home: None,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn runner_names_are_short_hostnames() {
+        let label = config("ubuntu22", 32, "16GiB").runners[0].label.clone();
+        assert_eq!(
+            runner_name("Romans-MacBook.local", &label, "a1b2c3d4e5f6"),
+            "gh-runner-romans-macbook-local-ubuntu22-32c-16g-a1b2c3d4e5f6"
+        );
+
+        // A long host name is cut short, keeping the whole suffix.
+        let shortened = runner_name(&"h".repeat(80), &label, "a1b2c3d4e5f6");
+        assert_eq!(shortened.len(), MAX_NAME_LEN);
+        assert_that!(shortened, ends_with("-ubuntu22-32c-16g-a1b2c3d4e5f6"));
+
+        // The longest label fits without the host part.
+        let longest = config(&"x".repeat(32), 32, "16GiB").runners[0]
+            .label
+            .clone();
+        let without_host = runner_name("myhost", &longest, "a1b2c3d4e5f6");
+        assert_eq!(without_host.len(), MAX_NAME_LEN);
+        assert_that!(without_host, starts_with("gh-runner-xxx"));
+
+        // A host name without letters or digits leaves no host part.
+        assert_eq!(
+            runner_name("..", &label, "a1b2c3d4e5f6"),
+            "gh-runner-ubuntu22-32c-16g-a1b2c3d4e5f6"
+        );
+    }
+
+    /// A provider that never has capacity, records what it destroys, and fails to destroy
+    /// when told to.
+    #[derive(Default)]
+    pub(crate) struct FakeProvider {
+        destroyed: Arc<Mutex<Vec<String>>>,
+        fail_destroy: bool,
+    }
+
+    impl Provider for FakeProvider {
+        fn launch<'a>(&'a self, _vm: &'a VmSpec) -> BoxFuture<'a, Result<Vm, LaunchError>> {
+            Box::pin(async { Err(LaunchError::NoCapacity) })
+        }
+
+        fn destroy<'a>(
+            &'a self,
+            name: &'a str,
+            _location: Option<&'a str>,
+        ) -> BoxFuture<'a, Result<(), ProviderError>> {
+            Box::pin(async move {
+                self.destroyed.lock().push(name.to_owned());
+                if self.fail_destroy {
+                    Err("the VM is stuck".into())
+                } else {
+                    Ok(())
+                }
+            })
+        }
+    }
+
+    /// Builds a context whose incus provider is `provider`, with its files in `directory`.
+    pub(crate) fn context(provider: FakeProvider, github: GitHub, directory: &Path) -> Context {
+        Context {
+            config: config("small", 2, "2GiB"),
+            providers: Providers {
+                incus: Box::new(provider),
+                tart: Box::new(FakeProvider::default()),
+            },
+            github,
+            records: Records::load(directory).unwrap(),
+            // No test logs into a guest.
+            ssh: Ssh {
+                key: PathBuf::from("unused"),
+            },
+            packages: Packages::new(directory),
+            host: "host".to_owned(),
+            logs: directory.to_owned(),
+        }
+    }
+
+    /// The repository `o/r` with the id 1.
+    fn repository() -> Repository {
+        Repository {
+            id: RepositoryId(1),
+            name: "o/r".parse().unwrap(),
+        }
+    }
+
+    /// A GitHub client that no test below reaches.
+    pub(crate) fn unused_github() -> GitHub {
+        GitHub::new("unused".to_owned()).unwrap()
+    }
+
+    /// Runs one admitted runner of the context's only kind to its end and returns whether
+    /// its VM is gone.
+    async fn run_runner(context: &Context) -> bool {
+        let admitted = Admitted {
+            id: RunnerId::default(),
+            repository: repository(),
+            kind: context.config.runners[0].clone(),
+        };
+        let (events, _events) = mpsc::unbounded_channel();
+        let (_shutdown, shutdown) = watch::channel(false);
+        run(
+            context,
+            admitted,
+            "gh-runner-a".to_owned(),
+            events,
+            shutdown,
+        )
+        .await
+    }
+
+    /// A launch without capacity deletes whatever the provider may have left, drops the
+    /// record, and reports the VM gone, which frees the reservation.
+    #[tokio::test]
+    async fn no_capacity_cleans_up_and_frees_the_reservation() {
+        let directory = tempfile::tempdir().unwrap();
+        let destroyed = Arc::new(Mutex::new(Vec::new()));
+        let provider = FakeProvider {
+            destroyed: Arc::clone(&destroyed),
+            fail_destroy: false,
+        };
+        let context = context(provider, unused_github(), directory.path());
+
+        assert!(run_runner(&context).await);
+        assert_that!(*destroyed.lock(), elements_are![eq("gh-runner-a")]);
+        assert_that!(context.records.vms(), is_empty());
+    }
+
+    /// A VM that could not be deleted keeps its record and its reservation.
+    #[tokio::test]
+    async fn failed_deletion_keeps_the_record_and_the_reservation() {
+        let directory = tempfile::tempdir().unwrap();
+        let provider = FakeProvider {
+            fail_destroy: true,
+            ..FakeProvider::default()
+        };
+        let context = context(provider, unused_github(), directory.path());
+
+        assert!(!run_runner(&context).await);
+        let reloaded = Records::load(directory.path()).unwrap();
+        assert_that!(
+            reloaded.vms(),
+            elements_are![matches_pattern!(VmRecord {
+                name: eq("gh-runner-a"),
+                ..
+            })]
+        );
+    }
+
+    /// Registers the runner `gh-runner-a` against a test server that answers with `respond`.
+    async fn register(
+        respond: test_server::Respond,
+        directory: &Path,
+        shutting_down: bool,
+    ) -> (Context, Result<Option<u64>, ServeError>) {
+        let api = test_server::start(respond).await;
+        let github = GitHub::with_api(&api, "token".to_owned()).unwrap();
+        let context = context(FakeProvider::default(), github, directory);
+        let (events, _events) = mpsc::unbounded_channel();
+        let (_shutdown, mut shutdown) = watch::channel(shutting_down);
+        let runner_id = {
+            let label = context.config.runners[0].label.clone();
+            let repository = repository();
+            let runner = Runner {
+                context: &context,
+                id: RunnerId::default(),
+                name: "gh-runner-a",
+                repository: &repository,
+                label: &label,
+                vm: Vm {
+                    address: [127, 0, 0, 1].into(),
+                    os: GuestOs::Linux,
+                    arch: Arch::X64,
+                },
+                events: &events,
+            };
+            runner
+                .register(&mut shutdown)
+                .await
+                .map(|jit_config| jit_config.map(|jit_config| jit_config.runner_id))
+        };
+        (context, runner_id)
+    }
+
+    /// The answer to the check before registering: `o/r` with `id`, private and
+    /// administered.
+    fn repository_reply(id: u64) -> Reply {
+        Reply::json(
+            200,
+            &format!(
+                r#"{{"id": {id}, "full_name": "o/r", "visibility": "private", "permissions": {{"admin": true}}}}"#
+            ),
+        )
+    }
+
+    /// The registration record is on disk before GitHub sees the request, and gets the
+    /// runner's id from the answer.
+    #[tokio::test]
+    async fn the_registration_is_saved_before_the_request() {
+        let directory = tempfile::tempdir().unwrap();
+        let records_file = directory.path().join("records.json");
+        let respond: test_server::Respond = Arc::new(move |request| {
+            if request.method == "GET" {
+                assert_eq!(request.path, "/repos/o/r");
+                return Some(repository_reply(1));
+            }
+            assert_eq!(request.method, "POST");
+            assert_that!(request.path, ends_with("/generate-jitconfig"));
+            let saved = std::fs::read_to_string(&records_file).unwrap();
+            assert_that!(saved, contains_substring("gh-runner-a"));
+            Some(Reply::json(
+                201,
+                r#"{"runner": {"id": 7, "name": "gh-runner-a"}, "encoded_jit_config": "abc"}"#,
+            ))
+        });
+
+        let (context, runner_id) = register(respond, directory.path(), false).await;
+
+        assert_eq!(runner_id.unwrap(), Some(7));
+        assert_that!(
+            context.records.registration("gh-runner-a"),
+            some(field!(RegistrationRecord.runner_id, eq(&Some(7))))
+        );
+    }
+
+    /// A shutdown before the request is sent leaves no registration and sends nothing.
+    #[tokio::test]
+    async fn shutdown_before_sending_leaves_no_registration() {
+        let directory = tempfile::tempdir().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let respond: test_server::Respond = Arc::new({
+            let requests = Arc::clone(&requests);
+            move |_| {
+                requests.fetch_add(1, Ordering::Relaxed);
+                Some(Reply::json(500, "{}"))
+            }
+        });
+
+        let (context, runner_id) = register(respond, directory.path(), true).await;
+
+        assert_eq!(runner_id.unwrap(), None);
+        assert_that!(context.records.registrations(), is_empty());
+        assert_eq!(requests.load(Ordering::Relaxed), 0);
+    }
+
+    /// A repository that now has another id, as a new repository of the same name does, gets
+    /// no registration request.
+    #[tokio::test]
+    async fn a_replaced_repository_gets_no_registration() {
+        let directory = tempfile::tempdir().unwrap();
+        let respond: test_server::Respond = Arc::new(|request| {
+            assert_eq!(request.method, "GET");
+            Some(repository_reply(2))
+        });
+
+        let (context, runner_id) = register(respond, directory.path(), false).await;
+
+        assert_that!(
+            runner_id,
+            err(matches_pattern!(ServeError::Ineligible { .. }))
+        );
+        assert_that!(context.records.registrations(), is_empty());
+    }
+
+    /// Resolves the record `registration` against a test server answering with `respond`,
+    /// and returns the records left.
+    async fn resolve(
+        respond: test_server::Respond,
+        registration: RegistrationRecord,
+    ) -> Vec<RegistrationRecord> {
+        let directory = tempfile::tempdir().unwrap();
+        let api = test_server::start(respond).await;
+        let github = GitHub::with_api(&api, "token".to_owned()).unwrap();
+        let records = Records::load(directory.path()).unwrap();
+        records.add_registration(registration.clone()).unwrap();
+        resolve_registration(&github, &records, &registration, unix_now()).await;
+        records.registrations()
+    }
+
+    fn registration(runner_id: Option<u64>, age_secs: u64) -> RegistrationRecord {
+        RegistrationRecord {
+            repository: repository(),
+            name: "gh-runner-a".to_owned(),
+            runner_id,
+            requested_at: unix_now() - age_secs,
+        }
+    }
+
+    /// A runner missing from the list may still be created by a request GitHub has not
+    /// finished, so the record stays.
+    #[tokio::test]
+    async fn a_name_miss_keeps_the_registration() {
+        let respond: test_server::Respond =
+            Arc::new(|_| Some(Reply::json(200, r#"{"total_count": 0, "runners": []}"#)));
+        let left = resolve(respond, registration(None, 60)).await;
+        assert_that!(left, len(eq(1)));
+    }
+
+    /// GitHub not knowing a runner id in the repository with the recorded id is conclusive.
+    #[tokio::test]
+    async fn a_404_for_a_known_id_resolves_the_registration() {
+        let respond: test_server::Respond = Arc::new(|request| {
+            assert_eq!(request.method, "DELETE");
+            assert_eq!(request.path, "/repositories/1/actions/runners/7");
+            Some(Reply::json(404, r#"{"message": "Not Found"}"#))
+        });
+        let left = resolve(respond, registration(Some(7), 60)).await;
+        assert_that!(left, is_empty());
+    }
+
+    /// A request without a known runner is forgotten after a day, without asking GitHub.
+    #[tokio::test]
+    async fn an_unknown_runner_is_forgotten_after_a_day() {
+        let respond: test_server::Respond = Arc::new(|_| Some(Reply::json(500, "{}")));
+        let left = resolve(respond, registration(None, REGISTRATION_EXPIRY_SECS + 60)).await;
+        assert_that!(left, is_empty());
+    }
+}

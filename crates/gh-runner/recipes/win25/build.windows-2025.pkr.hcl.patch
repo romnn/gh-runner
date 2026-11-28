@@ -1,0 +1,166 @@
+The runner-images template of GitHub's windows-2025 runners, changed to provision a local VM:
+
+- It builds with packer's `null` builder over SSH, which `ssh.pkr.hcl` defines, instead of on
+  Azure.
+- Every PowerShell step that does not run as the install user runs through
+  `local.ssh_execute_command`, also from `ssh.pkr.hcl`.
+- MSYS2 installs in a step of its own as the install user, with a password logon, as the
+  template's other elevated steps do: its keyring setup cannot write its GnuPG home in a
+  key-authenticated SSH session.
+- It leaves out the software report, which only documents the image: it refuses two installed
+  versions of a module with the same major version, as PowerShellGet has once a release is newer
+  than the copy PowerShell 7 bundles.
+- It leaves out the final sysprep, which would generalize the VM for imaging.
+
+--- build.windows-2025.pkr.hcl
++++ build.windows-2025.pkr.hcl
+@@ -1,8 +1,9 @@
+ build {
+-  sources = ["source.azure-arm.image"]
++  sources = ["source.null.ssh"]
+   name = "windows-2025"
+ 
+   provisioner "powershell" {
++    execute_command = local.ssh_execute_command
+     inline = [
+       "New-Item -Path ${var.image_folder} -ItemType Directory -Force",
+       "New-Item -Path ${var.temp_dir} -ItemType Directory -Force"
+@@ -24,6 +25,7 @@
+   }
+ 
+   provisioner "powershell" {
++    execute_command = local.ssh_execute_command
+     inline = [
+       "Move-Item '${var.image_folder}\\assets\\post-gen' 'C:\\post-generation'",
+       "Remove-Item -Recurse '${var.image_folder}\\assets'",
+@@ -48,6 +50,7 @@
+   }
+ 
+   provisioner "powershell" {
++    execute_command = local.ssh_execute_command
+     inline = ["if (-not ((net localgroup Administrators) -contains '${var.install_user}')) { exit 1 }"]
+   }
+ 
+@@ -58,6 +61,7 @@
+   }
+ 
+   provisioner "powershell" {
++    execute_command = local.ssh_execute_command
+     environment_vars = ["IMAGE_VERSION=${var.image_version}", "IMAGE_OS=${var.image_os}", "AGENT_TOOLSDIRECTORY=${var.agent_tools_directory}", "IMAGEDATA_FILE=${var.imagedata_file}", "IMAGE_FOLDER=${var.image_folder}", "TEMP_DIR=${var.temp_dir}"]
+     execution_policy = "unrestricted"
+     scripts          = [
+@@ -81,10 +85,12 @@
+   }
+ 
+   provisioner "powershell" {
++    execute_command = local.ssh_execute_command
+     inline = ["Set-Service -Name wlansvc -StartupType Manual", "if ($(Get-Service -Name wlansvc).Status -eq 'Running') { Stop-Service -Name wlansvc}"]
+   }
+ 
+   provisioner "powershell" {
++    execute_command = local.ssh_execute_command
+     environment_vars = ["IMAGE_FOLDER=${var.image_folder}", "TEMP_DIR=${var.temp_dir}"]
+     scripts          = [
+       "${path.root}/../scripts/build/Install-Docker.ps1",
+@@ -116,6 +122,7 @@
+   }
+ 
+   provisioner "powershell" {
++    execute_command = local.ssh_execute_command
+     pause_before     = "2m0s"
+     environment_vars = ["IMAGE_FOLDER=${var.image_folder}", "TEMP_DIR=${var.temp_dir}"]
+     scripts          = [
+@@ -131,6 +138,7 @@
+   }
+ 
+   provisioner "powershell" {
++    execute_command = local.ssh_execute_command
+     execution_policy = "remotesigned"
+     environment_vars = ["IMAGE_FOLDER=${var.image_folder}", "TEMP_DIR=${var.temp_dir}"]
+     scripts          = ["${path.root}/../scripts/build/Install-ServiceFabricSDK.ps1"]
+@@ -141,6 +149,7 @@
+   }
+ 
+   provisioner "powershell" {
++    execute_command = local.ssh_execute_command
+     environment_vars = ["IMAGE_FOLDER=${var.image_folder}", "TEMP_DIR=${var.temp_dir}"]
+     scripts          = [
+       "${path.root}/../scripts/build/Install-ActionsCache.ps1",
+@@ -164,7 +173,22 @@
+       "${path.root}/../scripts/build/Install-IEWebDriver.ps1",
+       "${path.root}/../scripts/build/Install-Apache.ps1",
+       "${path.root}/../scripts/build/Install-Nginx.ps1",
++    ]
++  }
++
++  provisioner "powershell" {
++    elevated_user     = "${var.install_user}"
++    elevated_password = "${var.install_password}"
++    environment_vars = ["IMAGE_FOLDER=${var.image_folder}", "TEMP_DIR=${var.temp_dir}"]
++    scripts          = [
+       "${path.root}/../scripts/build/Install-Msys2.ps1",
++    ]
++  }
++
++  provisioner "powershell" {
++    execute_command = local.ssh_execute_command
++    environment_vars = ["IMAGE_FOLDER=${var.image_folder}", "TEMP_DIR=${var.temp_dir}"]
++    scripts          = [
+       "${path.root}/../scripts/build/Install-WinAppDriver.ps1",
+       "${path.root}/../scripts/build/Install-R.ps1",
+       "${path.root}/../scripts/build/Install-AWSTools.ps1",
+@@ -211,6 +235,7 @@
+   }
+ 
+   provisioner "powershell" {
++    execute_command = local.ssh_execute_command
+     pause_before     = "2m0s"
+     environment_vars = ["IMAGE_FOLDER=${var.image_folder}", "TEMP_DIR=${var.temp_dir}"]
+     scripts          = [
+@@ -221,31 +246,12 @@
+   }
+ 
+   provisioner "powershell" {
++    execute_command = local.ssh_execute_command
+     inline = ["if (-not (Test-Path ${var.image_folder}\\tests\\testResults.xml)) { throw '${var.image_folder}\\tests\\testResults.xml not found' }"]
+   }
+ 
+   provisioner "powershell" {
+-    environment_vars = ["IMAGE_VERSION=${var.image_version}", "IMAGE_FOLDER=${var.image_folder}"]
+-    inline           = ["pwsh -File '${var.image_folder}\\SoftwareReport\\Generate-SoftwareReport.ps1'"]
+-  }
+-
+-  provisioner "powershell" {
+-    inline = ["if (-not (Test-Path C:\\software-report.md)) { throw 'C:\\software-report.md not found' }", "if (-not (Test-Path C:\\software-report.json)) { throw 'C:\\software-report.json not found' }"]
+-  }
+-
+-  provisioner "file" {
+-    destination = "${path.root}/../Windows2025-Readme.md"
+-    direction   = "download"
+-    source      = "C:\\software-report.md"
+-  }
+-
+-  provisioner "file" {
+-    destination = "${path.root}/../software-report.json"
+-    direction   = "download"
+-    source      = "C:\\software-report.json"
+-  }
+-
+-  provisioner "powershell" {
++    execute_command = local.ssh_execute_command
+     environment_vars = ["INSTALL_USER=${var.install_user}"]
+     scripts          = [
+       "${path.root}/../scripts/build/Install-NativeImages.ps1",
+@@ -260,12 +266,4 @@
+     restart_timeout = "10m"
+   }
+ 
+-  provisioner "powershell" {
+-    inline = [
+-      "if( Test-Path $env:SystemRoot\\System32\\Sysprep\\unattend.xml ){ rm $env:SystemRoot\\System32\\Sysprep\\unattend.xml -Force}",
+-      "& $env:SystemRoot\\System32\\Sysprep\\Sysprep.exe /oobe /generalize /mode:vm /quiet /quit",
+-      "while($true) { $imageState = Get-ItemProperty HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Setup\\State | Select ImageState; if($imageState.ImageState -ne 'IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE') { Write-Output $imageState.ImageState; Start-Sleep -s 10 } else { break } }"
+-    ]
+-  }
+-
+ }

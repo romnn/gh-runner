@@ -1,5 +1,5 @@
 [package]
-name = "pitstop"
+name = "gh-runner"
 description = "Runs ephemeral self-hosted GitHub Actions runners on one machine."
 version.workspace = true
 edition.workspace = true
@@ -12,6 +12,11 @@ categories.workspace = true
 
 [dependencies]
 clap.workspace = true
+color-eyre.workspace = true
+gh-runner-core.workspace = true
+gh-runner-incus.workspace = true
+gh-runner-tart.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true

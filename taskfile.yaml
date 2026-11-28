@@ -60,6 +60,11 @@ tasks:
         cmds:
             - actionlint {{.CLI_ARGS}}
 
+    lint:shell:
+        desc: "lint the image recipe scripts"
+        cmds:
+            - shellcheck -x crates/gh-runner/recipes/*.sh {{.CLI_ARGS}}
+
     audit:
         desc: "audit dependencies for security advisories"
         cmds:

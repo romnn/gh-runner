@@ -7,14 +7,34 @@ version = "0.0.0"
 edition = "2024"
 authors = ["romnn <contact@romnn.com>"]
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/romnn/pitstop"
+repository = "https://github.com/romnn/gh-runner"
 readme = "README.md"
-keywords = ["github-actions", "ci", "runner", "incus"]
+keywords = ["github-actions", "ci", "runner", "incus", "tart"]
 categories = ["command-line-utilities", "development-tools"]
 
 [workspace.dependencies]
-pitstop-core = { path = "crates/pitstop-core" }
+gh-runner-core = { path = "crates/gh-runner-core" }
+gh-runner-incus = { path = "crates/gh-runner-incus" }
+gh-runner-tart = { path = "crates/gh-runner-tart" }
+bytes = "1.12.1"
 clap = { version = "4.6.7", features = ["derive"] }
+color-eyre = { version = "0.6.5", default-features = false }
+dirs = "7.0.0"
+fastrand = "2.5.0"
+googletest = "0.14.4"
+http = "1.5.0"
+http-body-util = "0.1.5"
+indoc = "2.0.7"
+octocrab = { version = "0.54.9", default-features = false, features = ["default-client", "follow-redirect", "rustls", "rustls-ring", "timeout"] }
+parking_lot = "0.13.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.1"
+sysinfo = { version = "0.40.3", default-features = false, features = ["system"] }
+tempfile = "3.27.0"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["fs", "io-util", "macros", "process", "rt", "signal", "sync", "time"] }
+toml = { version = "1.2.1", default-features = false, features = ["parse", "serde", "std"] }
 
 [workspace.lints.rust]
 warnings = { level = "warn", priority = -1 }

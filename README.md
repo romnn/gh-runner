@@ -1,100 +1,95 @@
-# pitstop
+# gh-runner
 
-pitstop runs ephemeral self-hosted GitHub Actions runners on one machine.
-It asks GitHub for queued jobs, starts a fresh VM for each job, registers it as a single-job
-runner, and deletes the VM when the job ends.
-Stopping pitstop deletes its VMs and runner registrations.
+gh-runner is the simplest way to run a few GitHub Actions jobs on your own machine.
+It is for a single developer who wants some jobs on a specific self-hosted runner, at low
+concurrency.
+It is not for production: there is no cluster, no autoscaling, no load balancing, and nothing
+persistent.
+`gh-runner up` reads a local config file, runs each queued job in a fresh VM and deletes the VM
+afterwards.
+After Ctrl-C, every VM and runner registration is gone.
+A job that was running fails once GitHub notices its runner is gone, and GitHub refuses to delete
+that runner until then; the next `gh-runner up` deletes it.
 
-pitstop is early work.
-The command line exists, but `pitstop up` does not run runners yet.
+## Install
 
-## How it works
+```bash
+brew install --cask romnn/tap/gh-runner
+gh extension install romnn/gh-runner    # runs as `gh runner`
+cargo install gh-runner
+```
 
-- GitHub access uses your `gh` login: the token comes from `gh auth token`, or from `GH_TOKEN` where
-  `gh` is not installed.
-- pitstop polls GitHub for queued jobs, so the machine needs no public endpoint.
-- Every job gets a fresh VM from its base image, and the VM is deleted afterwards.
-- VMs are created by a provider.
-  The first provider is incus, which pitstop drives through the `incus` command line, so your incus
-  remotes, projects and permissions apply.
-- The config sets a CPU budget and a memory budget.
-  VMs run at the same time only while the sum of their configured CPUs and memory fits both budgets.
-- Each runner's label is derived from its image and size as `<image name>-<cpus>c-<memory>g`, for
-  example `ubuntu22-32c-16g`.
+## Setup
 
-The design decisions are recorded in [`adr/`](adr/).
+1. Write `gh-runner.toml` in the directory you run gh-runner from, as in the example below.
+2. Build a base image: `gh-runner image build ubuntu22` or `win25` for the incus images
+   `gh-runner/ubuntu22` and `gh-runner/win25` on Linux, or `macos-sequoia` for the tart VM
+   `gh-runner-macos-sequoia` on a Mac.
+   A build takes hours and tens of gigabytes, and puts the image where `gh-runner.toml` says.
+   The incus recipes need packer, patch, git and curl, and `win25` also xorriso.
+   `ubuntu22` also needs the GitHub token of step 4, for GitHub's API while it provisions.
+3. Select a runner in a workflow by its label, `<name>-<cpus>c-<memory in GiB>g`:
+   `runs-on: ubuntu22-32c-16g`.
+   The label stands alone: gh-runner's runners carry no `self-hosted` label, so
+   `runs-on: [self-hosted, ubuntu22-32c-16g]` never runs on them.
+4. Run `gh-runner up`.
+   It takes its GitHub token from `gh auth token`, or from `GH_TOKEN`.
+
+gh-runner logs into each VM over SSH with a key in its data directory, `~/.local/state/gh-runner`
+on Linux and `~/Library/Application Support/gh-runner` on macOS.
+An image of your own works too when it authorizes `id_ed25519.pub` from there for `runner` on
+Linux, `Administrator` on Windows, and `admin` on macOS, and accepts no SSH passwords.
+Linux and macOS guests need `sh` and `tar`, Windows guests the OpenSSH server and PowerShell, and
+an incus image of Windows the property `os=Windows`.
 
 ## Configuration
 
-pitstop reads `pitstop.toml`.
-The intended format, not parsed yet:
-
 ```toml
-cpu_budget = 48
-memory_budget = "20GiB"
+cpu_budget = 48              # optional, default: this machine's logical CPUs
+memory_budget = "64GiB"      # optional, default: this machine's physical memory
+
+[incus]
+# Optional, default: incus's default pool. The pool must exist, for example from
+# `incus storage create gh-runner dir source=/mnt/ssd/gh-runner`.
+storage_pool = "gh-runner"
+
+[tart]
+home = "/Volumes/SSD/tart"   # optional, default: tart's own home
 
 [[runners]]
-provider = "incus"
-image = "airtype-ci/runner-ubuntu22"
+repositories = ["owner/*"]   # "*", "owner/*" or "owner/repo"
+provider = "incus"           # "incus" or "tart"
+image = "gh-runner/ubuntu22" # an incus image alias, or a tart VM or image
+name = "ubuntu22"            # optional, default: the image name's last part, without tag
 cpus = 32
 memory = "16GiB"
-disk = "300GiB"
+disk = "300GiB"              # optional, incus only: grows the root disk
 
 [[runners]]
-provider = "incus"
-image = "airtype-ci/runner-win25"
-cpus = 32
-memory = "16GiB"
+repositories = ["owner/app", "other-owner/*"]
+provider = "tart"
+image = "gh-runner-macos-sequoia"
+name = "macos-sequoia"
+cpus = 4
+memory = "8GiB"
 ```
 
-## Installation
+A runner's `repositories` choose among the repositories the `gh` login can see and administer:
+`*` means all of them, `owner/*` those of one user or organization, and `owner/repo` exactly one,
+which must exist, be private and be administered by the login.
+Names compare without regard to case, and gh-runner reads the list of repositories again every
+30 seconds, so a new repository that matches gets runners without a restart.
 
-```bash
-cargo install pitstop
-```
+VMs run together only while their CPUs and memory fit both budgets, and tart runs at most two.
+Sizes take `GiB`, `MiB`, `GB` and `MB`, and unknown keys are errors.
+Using incus needs membership in the `incus-admin` group.
 
-This installs two binaries with the same command line: `pitstop` and `gh-runner`.
-Each release also has prebuilt archives for Linux, macOS and Windows.
+## Security
 
-On macOS and Linux, Homebrew installs `pitstop` from a cask:
-
-```bash
-brew install --cask romnn/tap/pitstop
-```
-
-## Use as a GitHub CLI extension
-
-`gh-runner` is also published as a GitHub CLI extension binary, so the command line runs as
-`gh runner`:
-
-```bash
-gh runner up
-```
-
-The GitHub CLI installs extensions only from repositories whose name starts with `gh-`, so
-`gh extension install romnn/pitstop` does not work.
-Each release instead carries the extension binaries as `gh-runner-<os>-<arch>`, such as
-`gh-runner-linux-amd64` or `gh-runner-darwin-arm64`.
-On Linux and macOS, put one of them into a directory named `gh-runner` as an executable named
-`gh-runner`, and install that directory as a local extension:
-
-```bash
-mkdir -p ~/.local/share/pitstop/gh-runner
-cd ~/.local/share/pitstop/gh-runner
-curl -fsSL -o gh-runner \
-  https://github.com/romnn/pitstop/releases/latest/download/gh-runner-linux-amd64
-chmod +x gh-runner
-gh extension install .
-```
-
-The GitHub CLI links to this directory, so keep it in place.
-To update, download the new binary into the same directory.
-
-## License
-
-Licensed under either of
-
-- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
-- MIT license ([LICENSE-MIT](LICENSE-MIT))
-
-at your option.
+Use gh-runner with private repositories only.
+Anyone who can open a pull request on a public repository could run code on your machine, so
+gh-runner serves private repositories only and skips public ones that a wildcard matches.
+When a repository it serves or has runners for turns public, or one named exactly is public,
+`gh-runner up` stops and cleans up as on Ctrl-C.
+It does the same when a repository with runners is no longer private or administered by the
+`gh` login, and when it cannot list the repositories for 5 minutes while runners exist.

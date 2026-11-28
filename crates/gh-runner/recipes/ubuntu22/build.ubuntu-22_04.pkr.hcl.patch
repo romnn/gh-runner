@@ -1,0 +1,23 @@
+The runner-images template of GitHub's ubuntu-22.04 runners, changed to provision a local VM:
+it builds with packer's `null` builder over SSH, which `ssh.pkr.hcl` defines, instead of on Azure,
+and leaves out the final Azure agent deprovisioning, which deletes the `runner` user.
+
+--- build.ubuntu-22_04.pkr.hcl
++++ build.ubuntu-22_04.pkr.hcl
+@@ -1,5 +1,5 @@
+ build {
+-  sources = ["source.azure-arm.image"]
++  sources = ["source.null.ssh"]
+   name = "ubuntu-22_04"
+ 
+   provisioner "shell" {
+@@ -248,9 +248,4 @@
+     scripts          = ["${path.root}/../scripts/build/post-build-validation.sh"]
+   }
+ 
+-  provisioner "shell" {
+-    execute_command = "sudo sh -c '{{ .Vars }} {{ .Path }}'"
+-    inline          = ["sleep 30", "/usr/sbin/waagent -force -deprovision+user && export HISTSIZE=0 && sync"]
+-  }
+-
+ }

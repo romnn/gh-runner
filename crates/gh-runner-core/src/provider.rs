@@ -1,0 +1,103 @@
+//! The provider abstraction: what the core needs from the crate that creates and deletes VMs.
+
+use crate::config::Size;
+use std::error::Error;
+use std::future::Future;
+use std::net::IpAddr;
+use std::num::NonZeroU32;
+use std::pin::Pin;
+
+/// A boxed future, which keeps [`Provider`] usable as a trait object.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// A provider's own error, which the core reports but never inspects.
+pub type ProviderError = Box<dyn Error + Send + Sync>;
+
+/// Creates and deletes the VMs that run jobs.
+pub trait Provider: Send + Sync {
+    /// Creates the VM `vm` describes from its image, starts it, and returns once it runs and
+    /// has an address.
+    ///
+    /// The core never cancels a launch, so an implementation may leave a half-created VM
+    /// behind on failure: the core always calls [`Provider::destroy`] after a failed launch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LaunchError::NoCapacity`] when the provider cannot run another VM right now,
+    /// whatever the budgets allow, and [`LaunchError::Other`] for every other failure.
+    fn launch<'a>(&'a self, vm: &'a VmSpec) -> BoxFuture<'a, Result<Vm, LaunchError>>;
+
+    /// Force-stops and deletes the VM named `name` in `location`.
+    ///
+    /// A VM that does not exist counts as deleted, so destroying twice succeeds.
+    /// `location` is the [`VmSpec::location`] the VM was launched with.
+    ///
+    /// # Errors
+    ///
+    /// Returns the provider's error when the VM exists but could not be deleted.
+    fn destroy<'a>(
+        &'a self,
+        name: &'a str,
+        location: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<(), ProviderError>>;
+}
+
+/// The VM to launch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VmSpec {
+    /// The VM's name, which is also its runner's name on GitHub.
+    pub name: String,
+    /// The local base image to create the VM from.
+    pub image: String,
+    /// The VM's CPUs.
+    pub cpus: NonZeroU32,
+    /// The VM's memory.
+    pub memory: Size,
+    /// The size of the root disk, or `None` for the image's own size.
+    pub disk: Option<Size>,
+    /// Where the provider keeps the VM, such as an incus storage pool or tart's home, or
+    /// `None` for the provider's default.
+    pub location: Option<String>,
+}
+
+/// A running VM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Vm {
+    /// The address the host reaches the VM's SSH server at.
+    pub address: IpAddr,
+    /// The guest's operating system.
+    pub os: GuestOs,
+    /// The guest's CPU architecture.
+    pub arch: Arch,
+}
+
+/// A guest operating system, which decides the runner package and how commands run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuestOs {
+    /// Linux, with a POSIX shell.
+    Linux,
+    /// macOS, with a POSIX shell.
+    MacOs,
+    /// Windows, with PowerShell.
+    Windows,
+}
+
+/// A guest CPU architecture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Arch {
+    /// 64-bit x86.
+    X64,
+    /// 64-bit ARM.
+    Arm64,
+}
+
+/// A launch that failed.
+#[derive(Debug, thiserror::Error)]
+pub enum LaunchError {
+    /// The provider cannot run another VM right now; the core retries on a later poll.
+    #[error("the provider has no capacity for another VM")]
+    NoCapacity,
+    /// Any other failure.
+    #[error(transparent)]
+    Other(ProviderError),
+}

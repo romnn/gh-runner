@@ -25,7 +25,7 @@ jobs:
             - run:
                   mise install task zig github:romnn/cargo-feature-combinations
                   aqua:rustsec/rustsec/cargo-audit github:est31/cargo-udeps
-                  github:rust-cross/cargo-zigbuild ast-grep
+                  github:rust-cross/cargo-zigbuild ast-grep shellcheck
             - name: Install Rust nightly
               uses: dtolnay/rust-toolchain@nightly
             - name: Install Rust stable
@@ -42,6 +42,8 @@ jobs:
               run: task unused-dependencies
             - name: Lint (all feature combinations × targets)
               run: task lint:fc
+            - name: Lint the image recipes
+              run: task lint:shell
 
     spellcheck:
         runs-on: ubuntu-24.04

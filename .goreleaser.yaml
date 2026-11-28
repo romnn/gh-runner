@@ -1,34 +1,26 @@
 # yaml-language-server: $schema=https://goreleaser.com/static/schema.json
 version: 2
-project_name: pitstop
+project_name: gh-runner
 dist: goreleaser-dist
 
 builds:
-    - id: &pitstop pitstop
+    - id: &gh-runner gh-runner
       builder: rust
-      binary: pitstop
+      binary: gh-runner
       tool: cargo
       command: zigbuild
-      targets: &targets
+      targets:
           - x86_64-unknown-linux-musl
           - aarch64-unknown-linux-musl
           - x86_64-apple-darwin
           - aarch64-apple-darwin
           - x86_64-pc-windows-gnu
           - aarch64-pc-windows-gnullvm
-      flags: ["--release", "--package=pitstop", "--bin=pitstop"]
-
-    - id: &gh-runner gh-runner
-      builder: rust
-      binary: gh-runner
-      tool: cargo
-      command: zigbuild
-      targets: *targets
-      flags: ["--release", "--package=pitstop", "--bin=gh-runner"]
+      flags: ["--release", "--package=gh-runner", "--bin=gh-runner"]
 
 archives:
-    - id: *pitstop
-      ids: [*pitstop]
+    - id: &archive archive
+      ids: [*gh-runner]
       formats: ["tar.gz"]
       name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
       files: [LICENSE-MIT, LICENSE-APACHE, README.md]
@@ -39,7 +31,7 @@ archives:
     # `gh extension install` downloads the release asset whose name ends in
     # `<os>-<arch>[.exe]`, with Go's os and architecture names, and uses it as the extension
     # executable, so these assets are bare binaries rather than archives.
-    - id: *gh-runner
+    - id: extension
       ids: [*gh-runner]
       formats: ["binary"]
       name_template: "gh-runner-{{ .Os }}-{{ .Arch }}"
@@ -53,10 +45,10 @@ changelog:
         exclude: ["^ci:", "^docs:", "^test:"]
 
 homebrew_casks:
-    - name: *pitstop
-      ids: [*pitstop]
+    - name: gh-runner
+      ids: [*archive]
       description: "Runs ephemeral self-hosted GitHub Actions runners on one machine."
-      homepage: "https://github.com/romnn/pitstop"
+      homepage: "https://github.com/romnn/gh-runner"
       custom_block: |
           os macos: "darwin", linux: "linux"
       hooks:
@@ -65,7 +57,7 @@ homebrew_casks:
                   on_macos do
                     if_path_exists "/usr/bin/xattr" do
                       run "/usr/bin/xattr",
-                          args:         ["-dr", "com.apple.quarantine", "{{ .StagedPath }}/pitstop"],
+                          args:         ["-dr", "com.apple.quarantine", "{{ .StagedPath }}/gh-runner"],
                           must_succeed: false
                     end
                   end

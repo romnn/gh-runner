@@ -1,0 +1,215 @@
+//! Demand: the queued jobs per route, counted from GitHub's job lists.
+
+use crate::config::Label;
+use crate::github::{Repository, RepositoryId};
+use serde::Deserialize;
+use std::collections::{HashMap, HashSet};
+
+/// Where a queued job can run: a repository and the label of a runner kind.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct Route {
+    pub(crate) repository: RepositoryId,
+    pub(crate) label: Label,
+}
+
+/// A workflow job as GitHub lists it.
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct Job {
+    pub(crate) id: u64,
+    pub(crate) status: String,
+    pub(crate) labels: Vec<String>,
+    /// An RFC 3339 timestamp in UTC, such as `2026-11-28T03:00:00Z`.
+    pub(crate) created_at: String,
+}
+
+/// The queued jobs of one route.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RouteDemand {
+    pub(crate) queued: usize,
+    /// When the oldest queued job was created, as GitHub writes it.
+    pub(crate) oldest: String,
+}
+
+/// The queued jobs of one repository per runner label, from one complete read of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RepositoryDemand {
+    pub(crate) repository: Repository,
+    pub(crate) routes: HashMap<Label, RouteDemand>,
+}
+
+impl RepositoryDemand {
+    /// Counts the distinct queued jobs of `repository` whose labels match one of `labels`, the
+    /// labels of the runner kinds that serve it.
+    ///
+    /// `jobs` may contain a job twice, as pages of a changing list can overlap.
+    pub(crate) fn new(repository: Repository, jobs: &[Job], labels: &[Label]) -> Self {
+        let mut routes: HashMap<Label, RouteDemand> = HashMap::new();
+        let mut seen = HashSet::new();
+        for job in jobs {
+            if job.status != "queued" || !seen.insert(job.id) {
+                continue;
+            }
+            let Some(label) = matching_label(&job.labels, labels) else {
+                continue;
+            };
+            let entry = routes.entry(label.clone()).or_insert_with(|| RouteDemand {
+                queued: 0,
+                oldest: job.created_at.clone(),
+            });
+            entry.queued += 1;
+            // GitHub writes every timestamp in the same UTC format, so the strings order
+            // like the times they name.
+            if job.created_at < entry.oldest {
+                entry.oldest.clone_from(&job.created_at);
+            }
+        }
+        Self { repository, routes }
+    }
+
+    /// Returns the number of queued jobs for `label`.
+    pub(crate) fn queued(&self, label: &Label) -> usize {
+        self.routes.get(label).map_or(0, |demand| demand.queued)
+    }
+}
+
+/// Returns the runner label a job with `job_labels` runs on: the job asks for exactly one
+/// label, a runner kind's, compared case-insensitively as GitHub does.
+///
+/// A just-in-time runner carries only the label it was registered with, without `self-hosted`,
+/// so a job that also asks for `self-hosted` would never run on it.
+fn matching_label<'a>(job_labels: &[String], labels: &'a [Label]) -> Option<&'a Label> {
+    let [requested] = job_labels else {
+        return None;
+    };
+    labels
+        .iter()
+        .find(|label| label.as_str().eq_ignore_ascii_case(requested))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Job, RepositoryDemand, RouteDemand};
+    use crate::config::{Config, HostResources, Label};
+    use crate::github::{Repository, RepositoryId};
+    use googletest::prelude::*;
+    use std::num::NonZeroU32;
+
+    fn labels() -> Vec<Label> {
+        let config = Config::parse(
+            r#"
+                [[runners]]
+                repositories = ["o/r"]
+                provider = "incus"
+                image = "ubuntu22"
+                cpus = 4
+                memory = "8GiB"
+                [[runners]]
+                repositories = ["o/r"]
+                provider = "incus"
+                image = "win25"
+                cpus = 8
+                memory = "16GiB"
+            "#,
+            HostResources {
+                cpus: NonZeroU32::new(64).unwrap(),
+                memory: "128GiB".parse().unwrap(),
+                tart_home: None,
+            },
+        )
+        .unwrap();
+        config
+            .runners
+            .into_iter()
+            .map(|runner| runner.label)
+            .collect()
+    }
+
+    fn job(id: u64, status: &str, labels: &[&str], created_at: &str) -> Job {
+        Job {
+            id,
+            status: status.to_owned(),
+            labels: labels.iter().map(|&label| label.to_owned()).collect(),
+            created_at: created_at.to_owned(),
+        }
+    }
+
+    fn label(label: &str) -> Label {
+        labels()
+            .into_iter()
+            .find(|candidate| candidate.as_str() == label)
+            .unwrap()
+    }
+
+    fn demand(jobs: &[Job]) -> RepositoryDemand {
+        let repository = Repository {
+            id: RepositoryId(1),
+            name: "o/r".parse().unwrap(),
+        };
+        RepositoryDemand::new(repository, jobs, &labels())
+    }
+
+    #[test]
+    fn counts_distinct_queued_jobs_per_label() {
+        let demand = demand(&[
+            job(1, "queued", &["ubuntu22-4c-8g"], "2026-11-28T03:00:05Z"),
+            // The same job again, from an overlapping page
+            job(1, "queued", &["ubuntu22-4c-8g"], "2026-11-28T03:00:05Z"),
+            job(2, "queued", &["Ubuntu22-4C-8G"], "2026-11-28T03:00:01Z"),
+            job(3, "queued", &["win25-8c-16g"], "2026-11-28T03:00:09Z"),
+            // Not queued
+            job(
+                4,
+                "in_progress",
+                &["ubuntu22-4c-8g"],
+                "2026-11-28T02:00:00Z",
+            ),
+            job(5, "completed", &["win25-8c-16g"], "2026-11-28T02:00:00Z"),
+        ]);
+
+        assert_that!(
+            demand.routes.get(&label("ubuntu22-4c-8g")),
+            some(eq(&RouteDemand {
+                queued: 2,
+                oldest: "2026-11-28T03:00:01Z".to_owned(),
+            }))
+        );
+        assert_eq!(demand.queued(&label("win25-8c-16g")), 1);
+        assert_eq!(demand.routes.len(), 2);
+    }
+
+    /// Only a job asking for exactly one label, a runner kind's, counts; extra labels, even
+    /// `self-hosted` or the same label again, mean the job is not ours.
+    #[test]
+    fn ignores_jobs_with_other_labels() {
+        let demand = demand(&[
+            job(1, "queued", &["ubuntu-latest"], "2026-11-28T03:00:00Z"),
+            job(
+                2,
+                "queued",
+                &["self-hosted", "linux", "ubuntu22-4c-8g"],
+                "2026-11-28T03:00:00Z",
+            ),
+            job(
+                3,
+                "queued",
+                &["ubuntu22-4c-8g", "win25-8c-16g"],
+                "2026-11-28T03:00:00Z",
+            ),
+            job(4, "queued", &["self-hosted"], "2026-11-28T03:00:00Z"),
+            job(
+                5,
+                "queued",
+                &["self-hosted", "ubuntu22-4c-8g"],
+                "2026-11-28T03:00:00Z",
+            ),
+            job(6, "queued", &[], "2026-11-28T03:00:00Z"),
+            job(
+                7,
+                "queued",
+                &["ubuntu22-4c-8g", "ubuntu22-4c-8g"],
+                "2026-11-28T03:00:00Z",
+            ),
+        ]);
+        assert_that!(demand.routes, is_empty());
+    }
+}

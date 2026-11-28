@@ -1,6 +1,6 @@
 [package]
-name = "pitstop-incus"
-description = "The incus provider of pitstop, which runs each job in a fresh incus VM."
+name = "gh-runner-incus"
+description = "The incus provider of gh-runner, which runs each job in a fresh incus VM."
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
@@ -11,7 +11,11 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
-pitstop-core.workspace = true
+gh-runner-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true

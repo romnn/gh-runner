@@ -1,0 +1,26 @@
+The runner-images helper that asks GitHub's API for releases, changed to send the authorization
+header the recipe leaves in the build VM, since requests without a token are limited to 60 per
+hour for the host's address.
+
+--- install.sh
++++ install.sh
+@@ -59,12 +59,18 @@
+     local url="https://api.github.com/${api_path}"
+     local response_path
+     local http_code
++    local auth_header=()
++
++    # The gh-runner recipe leaves an authorization header here for the build
++    if [[ -r /run/gh-runner/github-auth ]]; then
++        auth_header=(-H @/run/gh-runner/github-auth)
++    fi
+ 
+     response_path=$(mktemp)
+     interval=15
+ 
+     for ((retries=5; retries>0; retries--)); do
+-        if http_code=$(curl -sSL -o "$response_path" -w '%{http_code}' "$url"); then
++        if http_code=$(curl "${auth_header[@]}" -sSL -o "$response_path" -w '%{http_code}' "$url"); then
+             if [ "$http_code" -eq 200 ]; then
+                 cat "$response_path"
+                 rm -f "$response_path"
