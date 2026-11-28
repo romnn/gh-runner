@@ -163,4 +163,4 @@ memory = "8GiB"
 
 ## License
 
-`MIT OR Apache-2.0`
+Licensed under either [MIT](https://github.com/romnn/gh-runner/blob/main/LICENSE-MIT) or [Apache-2.0](https://github.com/romnn/gh-runner/blob/main/LICENSE-APACHE), at your option.
