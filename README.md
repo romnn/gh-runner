@@ -147,6 +147,7 @@ name = "ubuntu22"
 # CPUs and memory of each VM. Together with the name they make the label
 # ubuntu22-32c-64g, which jobs use alone in runs-on, without self-hosted.
 cpus = 32
+
 memory = "64GiB"
 
 # The root disk of each VM, incus only; default: the image's own size.
@@ -159,3 +160,8 @@ image = "gh-runner-macos-sequoia"
 cpus = 4
 memory = "8GiB"
 ```
+
+## Feedback and license
+
+Questions and bug reports go to [issues](https://github.com/romnn/gh-runner/issues); pull requests
+are welcome. Licensed under `MIT OR Apache-2.0`.
