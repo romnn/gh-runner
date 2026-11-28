@@ -1,9 +1,7 @@
 <h1 align="center">gh-runner</h1>
 
 <p align="center">
-  Offload GitHub Actions jobs that are too heavy or too costly for hosted runners to your own
-  machine, each in a fresh VM.<br>
-  No billed minutes, no 6-hour job limit, no runner tokens to manage.
+  Self-hosted GitHub Actions runners, one fresh VM per job.
 </p>
 
 <p align="center">
@@ -18,19 +16,20 @@
   <a href="https://deps.rs/repo/github/romnn/gh-runner"><img alt="dependency status" src="https://deps.rs/repo/github/romnn/gh-runner/status.svg"></a>
 </p>
 
+Offload heavy or costly GitHub Actions jobs to your own machine. No hosted-runner minutes, no
+6-hour job limit, no runner tokens to manage.
+
 **Good for**
 
 - jobs that need more CPUs, memory or disk than GitHub's standard runners
-- jobs that run longer than the 6 hours GitHub-hosted runners allow, up to 5 days
-- Linux, Windows and macOS jobs, as many at a time as the machine's CPUs and memory allow
+- jobs that run for hours, up to the 5 days GitHub allows self-hosted jobs
+- Linux, Windows and macOS jobs
 
 **Not for**
 
-- runners at scale: many machines, cloud provisioning and autoscaling, which
-  [GARM](https://github.com/cloudbase/garm) and
-  [actions-runner-controller](https://github.com/actions/actions-runner-controller) do
-- public repositories: a pull request from a fork could run its code on the machine, so gh-runner
-  refuses them
+- runners at scale across machines and clouds, which [GARM](https://github.com/cloudbase/garm)
+  is for
+- public repositories (refused): a fork's pull request could run code on the machine
 - GPU jobs: the VMs have no GPU
 - a quick try: the first base image takes one to several hours to build
 
@@ -51,43 +50,43 @@ gh-runner uses the `gh` login, or `GH_TOKEN`. Linux and Windows VMs need a Linux
 
 A build needs 32 CPUs and 64 GiB of memory, more than GitHub's standard runners have.
 
-Build a base image once, which takes tens of gigabytes:
+1. Build a base image once, which takes one to several hours and tens of gigabytes:
 
-```bash
-gh-runner image build ubuntu22
-```
+   ```bash
+   gh-runner image build ubuntu22
+   ```
 
-Describe the runner in `gh-runner.toml`:
+2. Describe the runner in `gh-runner.toml`:
 
-```toml
-[[runners]]
-repositories = ["owner/*"]
-provider = "incus"
-image = "gh-runner/ubuntu22"
-cpus = 32
-memory = "64GiB"
-```
+   ```toml
+   [[runners]]
+   repositories = ["owner/*"]
+   provider = "incus"
+   image = "gh-runner/ubuntu22"
+   cpus = 32
+   memory = "64GiB"
+   ```
 
-Request it in the workflow by its label:
+3. Request it in the workflow by its label:
 
-```yaml
-jobs:
-  build:
-    runs-on: ubuntu22-32c-64g
-```
+   ```yaml
+   jobs:
+     build:
+       runs-on: ubuntu22-32c-64g
+   ```
 
-Start gh-runner and keep it running. Each queued job gets a new VM, deleted when the job ends.
-Ctrl-C stops gh-runner and removes what it started.
+4. Start gh-runner and keep it running. Each queued job gets a new VM, deleted when the job ends;
+   Ctrl-C stops gh-runner and removes what it started.
 
-```console
-$ gh-runner up
-serving owner/app, runs-on: ubuntu22-32c-64g
-waiting for queued jobs; press Ctrl-C to stop
-gh-runner-host-ubuntu22-32c-64g-n2l5owzhhwe1: launched at 10.144.119.184
-gh-runner-host-ubuntu22-32c-64g-n2l5owzhhwe1: job started
-gh-runner-host-ubuntu22-32c-64g-n2l5owzhhwe1: job finished
-gh-runner-host-ubuntu22-32c-64g-n2l5owzhhwe1: VM deleted
-```
+   ```text
+   $ gh-runner up
+   serving owner/app, runs-on: ubuntu22-32c-64g
+   waiting for queued jobs; press Ctrl-C to stop
+   gh-runner-host-ubuntu22-32c-64g-n2l5owzhhwe1: launched at 10.144.119.184
+   gh-runner-host-ubuntu22-32c-64g-n2l5owzhhwe1: job started
+   gh-runner-host-ubuntu22-32c-64g-n2l5owzhhwe1: job finished
+   gh-runner-host-ubuntu22-32c-64g-n2l5owzhhwe1: VM deleted
+   ```
 
 ## Configuration
 
