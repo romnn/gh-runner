@@ -51,12 +51,13 @@ It needs the `gh` login, or `GH_TOKEN`, and one of the [providers](#providers).
 
 ## Providers
 
-A provider backend starts and deletes the VMs; each runner in the config names one.
+A provider backend starts and deletes the VMs, and an image recipe builds the base image they boot from.
 
-| Provider                                    | Host              | Runners        | Image recipes                                                                                                                                                                                                                                                                 |
-| ------------------------------------------- | ----------------- | -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [incus](https://linuxcontainers.org/incus/) | Linux             | Linux, Windows | [`ubuntu22`](https://github.com/romnn/gh-runner/blob/main/crates/gh-runner/recipes/ubuntu22.sh): Ubuntu 22.04, like GitHub's runners<br>[`win25`](https://github.com/romnn/gh-runner/blob/main/crates/gh-runner/recipes/win25.sh): Windows Server 2025, like GitHub's runners |
-| [tart](https://tart.run)                    | Apple Silicon Mac | macOS          | [`macos-sequoia`](https://github.com/romnn/gh-runner/blob/main/crates/gh-runner/recipes/macos-sequoia.sh): macOS 15, from [Cirrus Labs' image](https://github.com/cirruslabs/macos-image-templates)                                                                           |
+| Image recipe                                                                                              | Runners             | Provider                                    | Host              | Based on                                                                         |
+| --------------------------------------------------------------------------------------------------------- | ------------------- | ------------------------------------------- | ----------------- | -------------------------------------------------------------------------------- |
+| [`ubuntu22`](https://github.com/romnn/gh-runner/blob/main/crates/gh-runner/recipes/ubuntu22.sh)           | Ubuntu 22.04        | [incus](https://linuxcontainers.org/incus/) | Linux             | [GitHub's runner images](https://github.com/actions/runner-images)               |
+| [`win25`](https://github.com/romnn/gh-runner/blob/main/crates/gh-runner/recipes/win25.sh)                 | Windows Server 2025 | [incus](https://linuxcontainers.org/incus/) | Linux             | [GitHub's runner images](https://github.com/actions/runner-images)               |
+| [`macos-sequoia`](https://github.com/romnn/gh-runner/blob/main/crates/gh-runner/recipes/macos-sequoia.sh) | macOS 15            | [tart](https://tart.run)                    | Apple Silicon Mac | [Cirrus Labs' runner image](https://github.com/cirruslabs/macos-image-templates) |
 
 - The incus recipes build with [packer](https://developer.hashicorp.com/packer); `win25` also
   needs `xorriso`.
