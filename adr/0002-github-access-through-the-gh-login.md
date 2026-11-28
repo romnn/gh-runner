@@ -4,20 +4,20 @@
 
 ## Context
 
-pitstop needs a GitHub token to find queued jobs and register runners.
+gh-runner needs a GitHub token to find queued jobs and register runners.
 Personal access tokens and GitHub Apps are extra credentials a user has to create, store and
 rotate.
 
 ## Decision
 
-pitstop takes its token from `gh auth token`, the user's existing `gh` login.
+gh-runner takes its token from `gh auth token`, the user's existing `gh` login.
 Where `gh` is absent, the token comes from the `GH_TOKEN` environment variable instead.
 There are no personal access tokens or GitHub Apps to manage.
 The GitHub client is `octocrab`.
 
 ## Consequences
 
-pitstop acts with the permissions of the user's `gh` login.
+gh-runner acts with the permissions of the user's `gh` login.
 
 ## References
 

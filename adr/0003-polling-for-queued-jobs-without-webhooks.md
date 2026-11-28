@@ -1,4 +1,4 @@
-# 3. pitstop polls GitHub for queued jobs and uses no webhooks
+# 3. gh-runner polls GitHub for queued jobs and uses no webhooks
 
 **Status:** accepted · **Date:** 2026-11-28
 
@@ -8,7 +8,7 @@ GitHub can announce queued jobs through webhooks, which need an endpoint GitHub 
 
 ## Decision
 
-pitstop asks GitHub for queued jobs by polling.
+gh-runner asks GitHub for queued jobs by polling.
 It does not receive webhooks.
 
 ## Consequences

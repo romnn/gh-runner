@@ -8,9 +8,9 @@ A workflow selects a runner by its labels, and the label has to describe the VM 
 
 ## Decision
 
-A runner's label is `<image name>-<cpus>c-<memory>g`, derived from its configured image, CPUs and
-memory.
-For example, a runner with the `ubuntu22` image, 32 CPUs and 16 GiB of memory gets the label
+A runner's label is `<name>-<cpus>c-<memory>g`, derived from its configured name, CPUs and memory.
+The name is optional and defaults to the last part of the runner's image name.
+For example, a runner named `ubuntu22` with 32 CPUs and 16 GiB of memory gets the label
 `ubuntu22-32c-16g`.
 
 ## Consequences
@@ -19,4 +19,4 @@ A label never disagrees with the VM it gets.
 
 ## References
 
-- `[[runners]]` in `pitstop.toml`, described in the README.
+- `[[runners]]` in `gh-runner.toml`, described in the README.

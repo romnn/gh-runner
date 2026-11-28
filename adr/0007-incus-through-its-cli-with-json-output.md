@@ -9,7 +9,7 @@ Users already have incus remotes, projects and permissions set up for the comman
 
 ## Decision
 
-`pitstop-incus` runs the `incus` command line with `--format json` for now.
+`gh-runner-incus` runs the `incus` command line with `--format json` for now.
 
 ## Consequences
 
@@ -18,5 +18,5 @@ A generated REST client may replace the command line later, behind the same prov
 
 ## References
 
-- `crates/pitstop-incus`
+- `crates/gh-runner-incus`
 - [ADR 1](0001-providers-are-pluggable-crates.md)

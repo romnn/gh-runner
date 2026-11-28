@@ -1,17 +1,17 @@
-# 4. Every job runs in a fresh VM that is deleted afterwards, and nothing outlives pitstop
+# 4. Every job runs in a fresh VM that is deleted afterwards, and nothing outlives gh-runner
 
 **Status:** accepted · **Date:** 2026-11-28
 
 ## Context
 
-pitstop runs ephemeral runners, so no job sees state left by an earlier one.
+gh-runner runs ephemeral runners, so no job sees state left by an earlier one.
 
 ## Decision
 
 Every job gets a fresh VM created from its base image.
 The VM registers through a just-in-time, single-job runner configuration.
 The VM is deleted after its job.
-Stopping pitstop deletes its VMs and their runner registrations, so nothing is left behind.
+Stopping gh-runner deletes its VMs and their runner registrations, so nothing is left behind.
 
 ## Consequences
 

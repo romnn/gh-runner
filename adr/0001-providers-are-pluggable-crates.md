@@ -4,15 +4,15 @@
 
 ## Context
 
-pitstop runs ephemeral self-hosted GitHub Actions runners on one machine, as a simpler GARM.
+gh-runner runs ephemeral self-hosted GitHub Actions runners on one machine, as a simpler GARM.
 GARM supports several providers that create the machines runners live on.
-incus is the first provider pitstop needs, and others, such as a Kubernetes one, may follow.
+incus is the first provider gh-runner needs, and others, such as a Kubernetes one, may follow.
 
 ## Decision
 
 Providers are pluggable crates from day one, as in GARM.
-The provider abstraction lives in the core crate, `pitstop-core`.
-incus is the first provider, in the crate `pitstop-incus`, which depends on `pitstop-core`.
+The provider abstraction lives in the core crate, `gh-runner-core`.
+incus is the first provider, in the crate `gh-runner-incus`, which depends on `gh-runner-core`.
 A later provider, such as a Kubernetes one, comes as a crate of its own.
 
 ## Consequences
@@ -22,6 +22,6 @@ Adding a provider means adding a crate, not changing the existing providers.
 
 ## References
 
-- `crates/pitstop-core`
-- `crates/pitstop-incus`
+- `crates/gh-runner-core`
+- `crates/gh-runner-incus`
 - [GARM](https://github.com/cloudbase/garm)
