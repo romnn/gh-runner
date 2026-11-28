@@ -33,10 +33,17 @@ Offload heavy or costly GitHub Actions jobs to your own machine. No hosted-runne
 
 ## Install
 
+Pick one:
+
 ```bash
+# As a GitHub CLI extension, run as `gh runner`
+gh extension install romnn/gh-runner
+
+# With Homebrew
 brew install --cask romnn/tap/gh-runner
-gh extension install romnn/gh-runner    # also available as `gh runner`
-cargo install gh-runner
+
+# From source, which compiles it and takes a few minutes
+cargo install --locked gh-runner
 ```
 
 gh-runner uses the `gh` login, or `GH_TOKEN`. Linux and Windows VMs need a Linux host with
