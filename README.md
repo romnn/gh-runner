@@ -1,15 +1,20 @@
-# gh-runner
+## gh-runner
 
-gh-runner is the simplest way to run a few GitHub Actions jobs on your own machine.
-It is for a single developer who wants some jobs on a specific self-hosted runner, at low
-concurrency.
-It is not for production: there is no cluster, no autoscaling, no load balancing, and nothing
-persistent.
-`gh-runner up` reads a local config file, runs each queued job in a fresh VM and deletes the VM
-afterwards.
-After Ctrl-C, every VM and runner registration is gone.
-A job that was running fails once GitHub notices its runner is gone, and GitHub refuses to delete
-that runner until then; the next `gh-runner up` deletes it.
+[<img alt="build status" src="https://img.shields.io/github/actions/workflow/status/romnn/gh-runner/build.yaml?branch=main&label=build">](https://github.com/romnn/gh-runner/actions/workflows/build.yaml)
+[<img alt="test status" src="https://img.shields.io/github/actions/workflow/status/romnn/gh-runner/test.yaml?branch=main&label=test">](https://github.com/romnn/gh-runner/actions/workflows/test.yaml)
+[![dependency status](https://deps.rs/repo/github/romnn/gh-runner/status.svg)](https://deps.rs/repo/github/romnn/gh-runner)
+[<img alt="docs.rs" src="https://img.shields.io/docsrs/gh-runner/latest?label=docs.rs">](https://docs.rs/gh-runner)
+[<img alt="crates.io" src="https://img.shields.io/crates/v/gh-runner">](https://crates.io/crates/gh-runner)
+
+The simplest way to run a few GitHub Actions jobs on your own machine.
+
+| gh-runner is                                         | gh-runner is not                      |
+| ---------------------------------------------------- | ------------------------------------- |
+| for one developer and a few jobs at a time           | for production or teams               |
+| one command, `gh-runner up`, stopped with Ctrl-C     | a service, cluster or daemon          |
+| a fresh VM for every job, deleted afterwards         | persistent runners                    |
+| Linux and Windows VMs with incus, macOS VMs with tart | autoscaling or load balancing         |
+| a local config file and your `gh` login              | token or webhook setup                |
 
 ## Install
 
@@ -19,54 +24,47 @@ gh extension install romnn/gh-runner    # runs as `gh runner`
 cargo install gh-runner
 ```
 
-## Setup
+## Quick start
 
-1. Write `gh-runner.toml` in the directory you run gh-runner from, as in the example below.
-2. Build a base image: `gh-runner image build ubuntu22` or `win25` for the incus images
-   `gh-runner/ubuntu22` and `gh-runner/win25` on Linux, or `macos-sequoia` for the tart VM
-   `gh-runner-macos-sequoia` on a Mac.
-   A build takes hours and tens of gigabytes, and puts the image where `gh-runner.toml` says.
-   The incus recipes need packer, patch, git and curl, and `win25` also xorriso.
-   `ubuntu22` also needs the GitHub token of step 4, for GitHub's API while it provisions.
-3. Select a runner in a workflow by its label, `<name>-<cpus>c-<memory in GiB>g`:
-   `runs-on: ubuntu22-32c-16g`.
-   The label stands alone: gh-runner's runners carry no `self-hosted` label, so
-   `runs-on: [self-hosted, ubuntu22-32c-16g]` never runs on them.
+1. Build a base image, once: `gh-runner image build ubuntu22` (or `win25`, or `macos-sequoia` on
+   a Mac). This takes a few hours.
+2. Write a `gh-runner.toml`:
+
+   ```toml
+   [[runners]]
+   repositories = ["your-name/*"]
+   provider = "incus"
+   image = "gh-runner/ubuntu22"
+   cpus = 16
+   memory = "16GiB"
+   ```
+
+3. Use the runner's label in a workflow: `runs-on: ubuntu22-16c-16g`.
 4. Run `gh-runner up`.
-   It takes its GitHub token from `gh auth token`, or from `GH_TOKEN`.
-
-gh-runner logs into each VM over SSH with a key in its data directory, `~/.local/state/gh-runner`
-on Linux and `~/Library/Application Support/gh-runner` on macOS.
-An image of your own works too when it authorizes `id_ed25519.pub` from there for `runner` on
-Linux, `Administrator` on Windows, and `admin` on macOS, and accepts no SSH passwords.
-Linux and macOS guests need `sh` and `tar`, Windows guests the OpenSSH server and PowerShell, and
-an incus image of Windows the property `os=Windows`.
 
 ## Configuration
 
 ```toml
-cpu_budget = 48              # optional, default: this machine's logical CPUs
-memory_budget = "64GiB"      # optional, default: this machine's physical memory
+cpu_budget = 48              # optional, default: all CPUs
+memory_budget = "64GiB"      # optional, default: all memory
 
 [incus]
-# Optional, default: incus's default pool. The pool must exist, for example from
-# `incus storage create gh-runner dir source=/mnt/ssd/gh-runner`.
-storage_pool = "gh-runner"
+storage_pool = "gh-runner"   # optional, an existing pool
 
 [tart]
-home = "/Volumes/SSD/tart"   # optional, default: tart's own home
+home = "/Volumes/SSD/tart"   # optional, where tart keeps its VMs
 
 [[runners]]
 repositories = ["owner/*"]   # "*", "owner/*" or "owner/repo"
 provider = "incus"           # "incus" or "tart"
-image = "gh-runner/ubuntu22" # an incus image alias, or a tart VM or image
-name = "ubuntu22"            # optional, default: the image name's last part, without tag
+image = "gh-runner/ubuntu22"
+name = "ubuntu22"            # optional, default: from the image name
 cpus = 32
 memory = "16GiB"
-disk = "300GiB"              # optional, incus only: grows the root disk
+disk = "300GiB"              # optional, incus only
 
 [[runners]]
-repositories = ["owner/app", "other-owner/*"]
+repositories = ["owner/app"]
 provider = "tart"
 image = "gh-runner-macos-sequoia"
 name = "macos-sequoia"
@@ -74,22 +72,24 @@ cpus = 4
 memory = "8GiB"
 ```
 
-A runner's `repositories` choose among the repositories the `gh` login can see and administer:
-`*` means all of them, `owner/*` those of one user or organization, and `owner/repo` exactly one,
-which must exist, be private and be administered by the login.
-Names compare without regard to case, and gh-runner reads the list of repositories again every
-30 seconds, so a new repository that matches gets runners without a restart.
+- **Labels** are `<name>-<cpus>c-<memory>g`, such as `ubuntu22-32c-16g`. Use the label alone,
+  without `self-hosted`.
+- **Repositories**: `*` is every repository your `gh` login administers, `owner/*` those of one
+  user or organization. New repositories are picked up while `gh-runner up` runs.
+- **Budgets**: VMs run side by side only while their CPUs and memory fit the budgets.
 
-VMs run together only while their CPUs and memory fit both budgets, and tart runs at most two.
-Sizes take `GiB`, `MiB`, `GB` and `MB`, and unknown keys are errors.
-Using incus needs membership in the `incus-admin` group.
+## Private repositories only
 
-## Security
+Anyone who can open a pull request on a public repository could run code on your machine.
+gh-runner skips public repositories, and stops if one it serves becomes public.
 
-Use gh-runner with private repositories only.
-Anyone who can open a pull request on a public repository could run code on your machine, so
-gh-runner serves private repositories only and skips public ones that a wildcard matches.
-When a repository it serves or has runners for turns public, or one named exactly is public,
-`gh-runner up` stops and cleans up as on Ctrl-C.
-It does the same when a repository with runners is no longer private or administered by the
-`gh` login, and when it cannot list the repositories for 5 minutes while runners exist.
+<details>
+<summary>Using your own images</summary>
+
+An image works when it authorizes gh-runner's SSH key, `id_ed25519.pub` in
+`~/.local/state/gh-runner` on Linux or `~/Library/Application Support/gh-runner` on macOS, for
+`runner` on Linux, `Administrator` on Windows or `admin` on macOS, and accepts no SSH passwords.
+Linux and macOS guests need `sh` and `tar`; Windows guests need the OpenSSH server, PowerShell
+and, as an incus image, the property `os=Windows`.
+
+</details>
