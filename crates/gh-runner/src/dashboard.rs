@@ -142,9 +142,11 @@ pub(crate) fn draw(frame: &mut Frame, snapshot: Option<&Snapshot>, notice: Optio
         .border_style(dim)
         .title(Span::styled(" messages ", bold));
     // The newest lines that fit, oldest first; a message of several lines takes a row each.
-    let lines: Vec<Line> = status
+    let shown = usize::from(block.inner(log).height);
+    let mut lines: Vec<Line> = status
         .messages
         .iter()
+        .rev()
         .flat_map(|message| {
             let style = if message.error {
                 Style::new().fg(Color::Red)
@@ -154,15 +156,13 @@ pub(crate) fn draw(frame: &mut Frame, snapshot: Option<&Snapshot>, notice: Optio
             message
                 .text
                 .lines()
+                .rev()
                 .map(move |line| Line::styled(line, style))
         })
+        .take(shown)
         .collect();
-    let shown = usize::from(block.inner(log).height);
-    let newest = lines.len().saturating_sub(shown);
-    frame.render_widget(
-        Paragraph::new(lines.get(newest..).unwrap_or_default().to_vec()).block(block),
-        log,
-    );
+    lines.reverse();
+    frame.render_widget(Paragraph::new(lines).block(block), log);
 }
 
 /// Returns the title: `notice` when there is one, else `stage`, and the keys that quit.

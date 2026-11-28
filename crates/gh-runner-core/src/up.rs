@@ -1282,4 +1282,81 @@ mod tests {
             "{messages:#?}"
         );
     }
+
+    /// Runs only the signal watcher, for [`a_second_sigterm_exits_at_once_with_stderr_full`],
+    /// with a stop under way that never ends on its own.
+    #[test]
+    #[ignore = "the signal test runs it in a child process"]
+    fn signal_child() {
+        let Ok(ready) = std::env::var("GH_RUNNER_SIGNAL_READY") else {
+            return;
+        };
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                super::watch_signals(watch::Sender::new(false)).unwrap();
+                std::fs::write(ready, "").unwrap();
+                std::future::pending::<()>().await;
+            });
+    }
+
+    /// A second SIGTERM exits the process at once with status 130, even with its standard
+    /// error full, as the watcher writes nothing first.
+    #[cfg(unix)]
+    #[test]
+    fn a_second_sigterm_exits_at_once_with_stderr_full() {
+        use rustix::process::{Pid, Signal, kill_process};
+
+        let directory = tempfile::tempdir().unwrap();
+        let ready = directory.path().join("ready");
+        // Large writes first, then single bytes, so not even a short line fits
+        let (reader, writer) = std::io::pipe().unwrap();
+        let flags = rustix::fs::fcntl_getfl(&writer).unwrap();
+        rustix::fs::fcntl_setfl(&writer, flags | rustix::fs::OFlags::NONBLOCK).unwrap();
+        while rustix::io::write(&writer, &[0; 4096]).is_ok() {}
+        while rustix::io::write(&writer, &[0]).is_ok() {}
+        rustix::fs::fcntl_setfl(&writer, flags).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "up::tests::signal_child",
+                "--exact",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("GH_RUNNER_SIGNAL_READY", &ready)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(writer)
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !ready.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the watcher did not start"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let pid = Pid::from_child(&child);
+        kill_process(pid, Signal::TERM).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        kill_process(pid, Signal::TERM).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break Some(status);
+            }
+            if std::time::Instant::now() >= deadline {
+                child.kill().ok();
+                child.wait().ok();
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        drop(reader);
+        assert_eq!(status.and_then(|status| status.code()), Some(130));
+    }
 }

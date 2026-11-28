@@ -289,6 +289,55 @@ mod tests {
         );
     }
 
+    /// An `up` that accepts the connection but never answers, and a socket whose backlog takes
+    /// no more connections, both fail the read within its deadline.
+    #[tokio::test]
+    async fn a_silent_or_full_socket_fails_within_the_deadline() {
+        let deadline = Duration::from_millis(300);
+        let silent = tempfile::tempdir().unwrap();
+        let listener = tokio::net::UnixListener::bind(socket(silent.path())).unwrap();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        let full = tempfile::tempdir().unwrap();
+        let backlog = tokio::net::UnixSocket::new_stream().unwrap();
+        backlog.bind(socket(full.path())).unwrap();
+        let _backlog = backlog.listen(1).unwrap();
+        let mut queued = Vec::new();
+        for _ in 0..16 {
+            match tokio::net::UnixStream::connect(socket(full.path())).await {
+                Ok(stream) => queued.push(stream),
+                Err(_) => break,
+            }
+        }
+        assert!(queued.len() < 16, "a backlog of one took 16 connections");
+
+        for directory in [silent.path(), full.path()] {
+            let started = std::time::Instant::now();
+            // Bounded here too, so a read that ignores its deadline fails instead of hanging
+            let read = tokio::time::timeout(2 * deadline, read_from(directory, deadline))
+                .await
+                .expect("the read outlived its deadline");
+            assert_that!(
+                read,
+                err(any![
+                    matches_pattern!(PsError::TimedOut { .. }),
+                    matches_pattern!(PsError::Connect { .. })
+                ])
+            );
+            assert!(started.elapsed() < deadline + Duration::from_millis(200));
+        }
+        assert_that!(
+            tokio::time::timeout(2 * deadline, read_from(silent.path(), deadline))
+                .await
+                .expect("the read outlived its deadline"),
+            err(matches_pattern!(PsError::TimedOut { .. }))
+        );
+    }
+
     /// A socket in a directory that does not exist cannot be bound, which is an error.
     #[tokio::test]
     async fn an_unbindable_socket_is_an_error() {

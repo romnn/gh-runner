@@ -7,8 +7,10 @@
 //! Leader and viewer write what the test checks into a directory of the test's: the viewer's
 //! process id, and the terminal's settings as the leader acquired it, as the viewer found it
 //! before it took it, while the viewer was stopped and once the viewer ended.
-//! The test types into the terminal, signals the viewer and reads what it draws, and serves the
-//! snapshots the viewer reads on a socket in the same directory.
+//! The test types into the terminal, signals the viewer and reads what it draws.
+//! The viewer reads its snapshots through [`scripted_read`], which answers as the file `up` in
+//! the same directory says, so the test can make `up` answer, fall silent or go away; the
+//! socket and its deadline are core's, and its tests cover them.
 
 use super::{Screen, TICK, watch_with};
 use gh_runner_core::Message;
@@ -17,7 +19,6 @@ use gh_runner_core::status::{Snapshot, Stage};
 use rustix::fd::OwnedFd;
 use rustix::process::{Pid, Signal, WaitOptions, kill_process, waitpid};
 use std::io::{self, Write as _};
-use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -130,12 +131,7 @@ fn view(scenario: &str, directory: &Path) -> i32 {
     )
     .unwrap();
     write_settings(directory, "entry");
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let socket = directory.join("ps.sock");
-    let watch = || match watch_with(|| read(&runtime, &socket)) {
+    let watch = || match watch_with(scripted_read(directory)) {
         Ok(()) => 0,
         Err(err) => {
             writeln!(io::stderr(), "error: {err:#}").ok();
@@ -189,35 +185,37 @@ fn view(scenario: &str, directory: &Path) -> i32 {
     }
 }
 
-/// Reads a snapshot from the test's `socket`, as `gh_runner_core::ps::read` does from the
-/// runtime directory.
-fn read(runtime: &tokio::runtime::Runtime, socket: &Path) -> Result<Snapshot, PsError> {
-    use tokio::io::AsyncReadExt as _;
-
-    let path = socket.to_owned();
-    let exchange = async {
-        let mut stream = tokio::net::UnixStream::connect(socket)
-            .await
-            .map_err(|source| PsError::Connect {
-                path: path.clone(),
-                source,
-            })?;
-        let mut reply = Vec::new();
-        stream
-            .read_to_end(&mut reply)
-            .await
-            .map_err(|source| PsError::Read {
-                path: path.clone(),
-                source,
-            })?;
-        serde_json::from_slice(&reply).map_err(|source| PsError::Invalid {
-            path: path.clone(),
-            source,
+/// Returns the viewer's read, which answers as the file `up` in `directory` says: `serving`
+/// with a serving snapshot whose message counts the answers, `steady` with one that never
+/// changes, and `silent` with no answer within the tick, as an `up` that accepted the
+/// connection but does not write; without the file, nothing answers.
+fn scripted_read(directory: &Path) -> impl FnMut() -> Result<Snapshot, PsError> {
+    let path = directory.join("up");
+    let mut answers = 0;
+    move || {
+        let text = match std::fs::read_to_string(&path) {
+            Ok(script) if script == "silent" => {
+                std::thread::sleep(TICK);
+                return Err(PsError::TimedOut { path: path.clone() });
+            }
+            Ok(script) if script == "steady" => "answer".to_owned(),
+            Ok(_) => {
+                answers += 1;
+                format!("answer {answers}")
+            }
+            Err(source) => {
+                return Err(PsError::Connect {
+                    path: path.clone(),
+                    source,
+                });
+            }
+        };
+        Ok(Snapshot {
+            stage: Stage::Serving,
+            messages: vec![Message { text, error: false }],
+            ..Snapshot::default()
         })
-    };
-    runtime
-        .block_on(async { tokio::time::timeout(TICK, exchange).await })
-        .unwrap_or_else(|_| Err(PsError::TimedOut { path: path.clone() }))
+    }
 }
 
 /// Writes the settings of the terminal on standard input to the file `name`, unless the
@@ -278,8 +276,13 @@ impl Pty {
         }
     }
 
-    fn socket(&self) -> PathBuf {
-        self.directory.path().join("ps.sock")
+    /// Makes the viewer's `up` answer as `script` says, or go away when it is `None`.
+    fn answer(&self, script: Option<&str>) {
+        let path = self.directory.path().join("up");
+        match script {
+            Some(script) => std::fs::write(path, script).unwrap(),
+            None => std::fs::remove_file(path).unwrap(),
+        }
     }
 
     fn file(&self, name: &str) -> Option<String> {
@@ -428,34 +431,10 @@ impl Pty {
     }
 }
 
-/// Answers every connection on `socket` with a serving snapshot, whose message counts the
-/// answers when `counting`, until the test process ends.
-fn serve(socket: &Path, counting: bool) {
-    let listener = UnixListener::bind(socket).unwrap();
-    std::thread::spawn(move || {
-        for (answer, stream) in listener.incoming().enumerate() {
-            let text = if counting {
-                format!("answer {answer}")
-            } else {
-                "answer".to_owned()
-            };
-            let snapshot = Snapshot {
-                stage: Stage::Serving,
-                messages: vec![Message { text, error: false }],
-                ..Snapshot::default()
-            };
-            if let Ok(mut stream) = stream {
-                stream
-                    .write_all(&serde_json::to_vec(&snapshot).unwrap())
-                    .ok();
-            }
-        }
-    });
-}
-
-/// Starts `scenario` against [`serve`] and waits until the viewer shows its snapshot.
+/// Starts `scenario` with `up` answering, a new message each time when `counting`, and waits
+/// until the viewer shows the snapshot.
 fn serving(pty: &mut Pty, scenario: &str, counting: bool) -> Child {
-    serve(&pty.socket(), counting);
+    pty.answer(Some(if counting { "serving" } else { "steady" }));
     let leader = pty.spawn(scenario);
     assert!(
         pty.shows("serving", 0, Duration::from_secs(5)),
@@ -524,63 +503,31 @@ fn a_failure_or_a_panic_restores_the_terminal() {
     }
 }
 
-/// While `up` answers nothing, whether it accepted the connection or its socket's backlog is
-/// full, the viewer says so over several ticks and still quits within about a second of `q`.
+/// While `up` does not answer, each read taking its whole tick, the viewer says so over
+/// several ticks and still quits within about a second of `q`.
 #[test]
 fn quits_within_about_a_second_while_up_does_not_answer() {
-    // Accepted connections that get no answer
-    let mut silent = Pty::open();
-    let listener = UnixListener::bind(silent.socket()).unwrap();
-    std::thread::spawn(move || {
-        let mut held = Vec::new();
-        for stream in listener.incoming() {
-            held.push(stream);
-        }
-    });
-    // A backlog of one connection, filled
-    let mut full = Pty::open();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let socket = full.socket();
-    let (backlog, queued) = runtime.block_on(async {
-        let backlog = tokio::net::UnixSocket::new_stream().unwrap();
-        backlog.bind(&socket).unwrap();
-        let backlog = backlog.listen(1).unwrap();
-        let mut queued = Vec::new();
-        for _ in 0..16 {
-            match tokio::net::UnixStream::connect(&socket).await {
-                Ok(stream) => queued.push(stream),
-                Err(_) => return (backlog, queued),
-            }
-        }
-        panic!("a backlog of one took 16 connections");
-    });
+    let mut pty = Pty::open();
+    pty.answer(Some("silent"));
+    let mut leader = pty.spawn("watch");
+    assert!(
+        pty.shows("no answer in time", 0, Duration::from_secs(5)),
+        "{}",
+        pty.text()
+    );
+    // Several ticks of reads that fail
+    pty.read_for(3 * TICK);
 
-    for (pty, notice) in [(&mut silent, "no answer in time"), (&mut full, "no answer")] {
-        let mut leader = pty.spawn("watch");
-        assert!(
-            pty.shows(notice, 0, Duration::from_secs(5)),
-            "{}",
-            pty.text()
-        );
-        // Several ticks of reads that fail
-        pty.read_for(3 * TICK);
+    let asked = Instant::now();
+    pty.send(b"q");
+    let status = pty.exit_status(&mut leader, Duration::from_secs(3));
 
-        let asked = Instant::now();
-        pty.send(b"q");
-        let status = pty.exit_status(&mut leader, Duration::from_secs(3));
-
-        assert_eq!(status.and_then(|status| status.code()), Some(0), "{notice}");
-        assert!(
-            asked.elapsed() < TICK + Duration::from_millis(500),
-            "{notice}: {:?}",
-            asked.elapsed()
-        );
-    }
-    assert!(!full.text().contains("in time"), "{}", full.text());
-    drop((backlog, queued));
+    assert_eq!(status.and_then(|status| status.code()), Some(0));
+    assert!(
+        asked.elapsed() < TICK + Duration::from_millis(500),
+        "{:?}",
+        asked.elapsed()
+    );
 }
 
 /// Started before `up`, the viewer says that nothing answers, without the age of an answer it
@@ -593,14 +540,14 @@ fn shows_no_answer_then_recovers() {
     pty.read_for(2 * TICK);
     assert!(!pty.text().contains("last status"), "{}", pty.text());
 
-    serve(&pty.socket(), true);
+    pty.answer(Some("serving"));
     assert!(
         pty.shows("serving", 0, Duration::from_secs(3)),
         "{}",
         pty.text()
     );
     let since = pty.output.len();
-    std::fs::remove_file(pty.socket()).unwrap();
+    pty.answer(None);
     assert!(
         pty.shows("no answer, last status", since, Duration::from_secs(3)),
         "{}",
@@ -666,7 +613,7 @@ fn refuses_other_output_and_the_background() {
         ("background", "runs only in the foreground of its terminal"),
     ] {
         let mut pty = Pty::open();
-        serve(&pty.socket(), true);
+        pty.answer(Some("serving"));
         let mut leader = pty.spawn(scenario);
         let status = pty.exit_status(&mut leader, Duration::from_secs(5));
 
@@ -705,13 +652,7 @@ fn takes_the_terminal_under_dev_tty() {
 #[test]
 fn a_viewer_continued_in_the_background_during_its_first_read_refuses() {
     let mut pty = Pty::open();
-    let listener = UnixListener::bind(pty.socket()).unwrap();
-    std::thread::spawn(move || {
-        let mut held = Vec::new();
-        for stream in listener.incoming() {
-            held.push(stream);
-        }
-    });
+    pty.answer(Some("silent"));
     let mut leader = pty.spawn("stop and bg");
 
     let viewer = pty.viewer();

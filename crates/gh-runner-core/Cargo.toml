@@ -36,5 +36,9 @@ rustix.workspace = true
 googletest.workspace = true
 tempfile.workspace = true
 
+[target.'cfg(unix)'.dev-dependencies]
+# The signal test fills a pipe for its child's standard error.
+rustix = { workspace = true, features = ["fs"] }
+
 [lints]
 workspace = true

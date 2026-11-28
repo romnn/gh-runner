@@ -4,7 +4,6 @@
 #![cfg(unix)]
 
 use rustix::process::{Pid, Signal, kill_process, test_kill_process};
-use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
@@ -49,17 +48,6 @@ mod setup {
             let path = self.bin().join(name);
             std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-
-        /// The data directory of `up`, as the platform's conventions place it under the home and
-        /// state directories `up` gets.
-        pub(crate) fn data_directory(&self) -> PathBuf {
-            if cfg!(target_os = "macos") {
-                self.path()
-                    .join("home/Library/Application Support/gh-runner")
-            } else {
-                self.path().join("state/gh-runner")
-            }
         }
 
         pub(crate) fn up(&self, stderr: Stdio) -> Child {
@@ -133,55 +121,4 @@ fn sigterm_during_the_token_lookup_kills_gh() {
         assert!(Instant::now() < deadline, "`gh` outlived `up`");
         std::thread::sleep(Duration::from_millis(20));
     }
-}
-
-/// A second SIGTERM while `up` stops exits it with status 130 at once, even with its standard
-/// error full, as it writes nothing first.
-///
-/// `up` takes its lock and binds its socket in this user's runtime directory before it gets
-/// that far, so the test skips, saying so, while another `up` of this user answers there.
-#[test]
-fn a_second_sigterm_exits_at_once_with_stderr_full() {
-    let temporary = if cfg!(target_os = "macos") {
-        "/private/tmp"
-    } else {
-        "/tmp"
-    };
-    let euid = rustix::process::geteuid().as_raw();
-    let socket = Path::new(temporary).join(format!("gh-runner-{euid}/ps.sock"));
-    if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
-        eprintln!("skipped: a `gh-runner up` of this user runs");
-        return;
-    }
-    let setup = Setup::new();
-    setup.command("gh", "echo a-token");
-    let data_directory = setup.data_directory();
-    std::fs::create_dir_all(&data_directory).unwrap();
-
-    // A full standard error, and `up` held up by the lock of the SSH key it prepares
-    let (reader, writer) = std::io::pipe().unwrap();
-    let flags = rustix::fs::fcntl_getfl(&writer).unwrap();
-    rustix::fs::fcntl_setfl(&writer, flags | rustix::fs::OFlags::NONBLOCK).unwrap();
-    // Large writes first, then single bytes, so not even a short line fits
-    while rustix::io::write(&writer, &[0; 4096]).is_ok() {}
-    while rustix::io::write(&writer, &[0]).is_ok() {}
-    rustix::fs::fcntl_setfl(&writer, flags).unwrap();
-    let key_lock = std::fs::File::create(data_directory.join("id_ed25519.lock")).unwrap();
-    key_lock.lock().unwrap();
-    let mut up = setup.up(Stdio::from(writer));
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while std::os::unix::net::UnixStream::connect(&socket).is_err() {
-        assert!(Instant::now() < deadline, "`up` did not serve its socket");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-
-    kill_process(Pid::from_child(&up), Signal::TERM).unwrap();
-    std::thread::sleep(Duration::from_millis(200));
-    kill_process(Pid::from_child(&up), Signal::TERM).unwrap();
-    let status = exit_status(&mut up, Duration::from_secs(3));
-
-    // The forced exit leaves its socket, which the next `up` would replace.
-    std::fs::remove_file(&socket).ok();
-    drop((reader, key_lock));
-    assert_eq!(status.and_then(|status| status.code()), Some(130));
 }
