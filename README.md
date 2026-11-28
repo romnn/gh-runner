@@ -59,6 +59,11 @@ A provider backend starts and deletes the VMs, and an image recipe builds the ba
 | [`win25`](https://github.com/romnn/gh-runner/blob/main/crates/gh-runner/recipes/win25.sh)                 | Windows Server 2025 | [incus](https://linuxcontainers.org/incus/) | Linux             | [GitHub's runner images](https://github.com/actions/runner-images)               |
 | [`macos-sequoia`](https://github.com/romnn/gh-runner/blob/main/crates/gh-runner/recipes/macos-sequoia.sh) | macOS 15            | [tart](https://tart.run)                    | Apple Silicon Mac | [Cirrus Labs' runner image](https://github.com/cirruslabs/macos-image-templates) |
 
+Build one with `gh-runner image build <recipe>`, [or build your own image](https://github.com/romnn/gh-runner/blob/main/docs/images.md).
+
+- incus keeps built images in its image store, `/var/lib/incus/images`, and runs the VMs on its
+  default storage pool; `storage_pool` in the [config](#configuration) picks another pool.
+- tart keeps them in `~/.tart`; `home` in the config, or `TART_HOME`, picks another directory.
 - The incus recipes build with [packer](https://developer.hashicorp.com/packer); `win25` also
   needs `xorriso`.
 - tart runs at most two macOS VMs at a time, a limit of Apple's virtualization.
@@ -110,23 +115,42 @@ A build needs 32 CPUs and 64 GiB of memory, more than GitHub's standard runners 
 gh-runner reads `./gh-runner.toml`, or the file `--config <path>` names:
 
 ```toml
-cpu_budget = 48              # default: all CPUs
-memory_budget = "96GiB"      # default: all memory
+# CPUs all VMs together may use; default: all of the host's.
+# 48 runs one 32-CPU VM at a time, 64 runs two, 16 is refused since none would fit.
+cpu_budget = 48
+
+# Memory all VMs together may use; default: all of the host's.
+# Two 64 GiB VMs at once need "128GiB" here, as well as the CPUs above.
+memory_budget = "96GiB"
 
 [incus]
-storage_pool = "gh-runner"   # default: incus's default pool
+# The storage pool that holds the VMs and their disks; default: incus's default pool.
+storage_pool = "gh-runner"
 
 [tart]
-home = "/Volumes/SSD/tart"   # default: tart's own home
-
+# The directory that holds the macOS VMs and base images; default: TART_HOME or ~/.tart.
+home = "/Volumes/SSD/tart"
 [[runners]]
-repositories = ["owner/*"]   # "*", "owner/*" or "owner/repo"
-provider = "incus"           # "incus" or "tart"
-image = "gh-runner/ubuntu22" # "gh-runner/win25" for Windows
-name = "ubuntu22"            # default: from the image name
+# The repositories it serves: "owner/repo", every repository of "owner/*",
+# or "*" for every repository the gh login administers. New ones are picked up live.
+repositories = ["owner/*"]
+
+# "incus" on a Linux host, "tart" on a Mac.
+provider = "incus"
+
+# The base image each VM boots from, by its incus alias or tart VM name.
+image = "gh-runner/ubuntu22"
+
+# The first part of the label; default: the image name without path and tag.
+name = "ubuntu22"
+
+# CPUs and memory of each VM. Together with the name they make the label
+# ubuntu22-32c-64g, which jobs use alone in runs-on, without self-hosted.
 cpus = 32
 memory = "64GiB"
-disk = "300GiB"              # incus only
+
+# The root disk of each VM, incus only; default: the image's own size.
+disk = "300GiB"
 
 [[runners]]
 repositories = ["owner/app"]
@@ -135,19 +159,3 @@ image = "gh-runner-macos-sequoia"
 cpus = 4
 memory = "8GiB"
 ```
-
-- The label is `<name>-<cpus>c-<memory>g`, used alone in `runs-on`, without `self-hosted`.
-- `*` means every repository the `gh` login administers, `owner/*` those of one user or
-  organization. New repositories are picked up while gh-runner runs.
-- VMs run side by side while their CPUs and memory fit the budgets.
-
-<details>
-<summary>Using other images</summary>
-
-An image works when it authorizes gh-runner's SSH key, `id_ed25519.pub` in
-`~/.local/state/gh-runner` on Linux or `~/Library/Application Support/gh-runner` on macOS, for
-`runner` on Linux, `Administrator` on Windows or `admin` on macOS, and accepts no SSH passwords.
-Linux and macOS guests need `sh` and `tar`; Windows guests need the OpenSSH server, PowerShell
-and, as an incus image, the property `os=Windows`.
-
-</details>
