@@ -13,13 +13,17 @@ workstation has 48 threads sitting idle. Start `gh-runner up`, set `runs-on: ubu
 and the job runs in a new VM on your machine in a fraction of the time. Press Ctrl-C when you are
 done.
 
-| gh-runner is                                          | gh-runner is not                 |
-| ----------------------------------------------------- | -------------------------------- |
-| for one developer and a few jobs at a time            | for teams or production          |
-| one command in a terminal, stopped with Ctrl-C        | a service, daemon or cluster     |
-| a fresh VM for every job, deleted afterwards          | a pool of long-lived runners     |
-| Linux and Windows VMs with incus, macOS VMs with tart | autoscaling or load balancing    |
-| a config file and your existing `gh` login            | tokens, webhooks or a GitHub App |
+**Good for**
+
+- one developer and a few jobs at a time
+- jobs that need more CPUs, memory or disk than GitHub's runners
+- Linux and Windows VMs with incus, macOS VMs with tart
+
+**Not for**
+
+- teams, production or autoscaling
+- public repositories
+- long-lived runners: every job gets a fresh VM, deleted afterwards
 
 ## Install
 
