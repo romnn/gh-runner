@@ -46,10 +46,14 @@ brew install --cask romnn/tap/gh-runner
 cargo install --locked gh-runner
 ```
 
-gh-runner uses the `gh` login, or `GH_TOKEN`. Linux and Windows VMs need a Linux host with
-[incus](https://linuxcontainers.org/incus/); macOS VMs need a Mac with
-[tart](https://tart.run), which runs at most two at a time. Building base images also needs
-[packer](https://developer.hashicorp.com/packer).
+What it needs depends on the runners you want:
+
+- **Any runner:** the `gh` login, or `GH_TOKEN`.
+- **Linux and Windows runners:** a Linux host with the [incus](https://linuxcontainers.org/incus/)
+  provider backend, and [packer](https://developer.hashicorp.com/packer) to build the images
+  (`xorriso` too for Windows).
+- **macOS runners:** a Mac with the [tart](https://tart.run) provider backend, which runs at most
+  two VMs at a time.
 
 ## Example
 
