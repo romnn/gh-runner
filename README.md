@@ -130,6 +130,7 @@ storage_pool = "gh-runner"
 [tart]
 # The directory that holds the macOS VMs and base images; default: TART_HOME or ~/.tart.
 home = "/Volumes/SSD/tart"
+
 [[runners]]
 # The repositories it serves: "owner/repo", every repository of "owner/*",
 # or "*" for every repository the gh login administers. New ones are picked up live.
@@ -147,7 +148,6 @@ name = "ubuntu22"
 # CPUs and memory of each VM. Together with the name they make the label
 # ubuntu22-32c-64g, which jobs use alone in runs-on, without self-hosted.
 cpus = 32
-
 memory = "64GiB"
 
 # The root disk of each VM, incus only; default: the image's own size.
