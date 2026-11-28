@@ -6,28 +6,33 @@
 [<img alt="docs.rs" src="https://img.shields.io/docsrs/gh-runner/latest?label=docs.rs">](https://docs.rs/gh-runner)
 [<img alt="crates.io" src="https://img.shields.io/crates/v/gh-runner">](https://crates.io/crates/gh-runner)
 
-The simplest way to run a few GitHub Actions jobs on your own machine.
+Run the GitHub Actions jobs of your private repositories in fresh VMs on your own machine.
 
-| gh-runner is                                         | gh-runner is not                      |
-| ---------------------------------------------------- | ------------------------------------- |
-| for one developer and a few jobs at a time           | for production or teams               |
-| one command, `gh-runner up`, stopped with Ctrl-C     | a service, cluster or daemon          |
-| a fresh VM for every job, deleted afterwards         | persistent runners                    |
-| Linux and Windows VMs with incus, macOS VMs with tart | autoscaling or load balancing         |
-| a local config file and your `gh` login              | token or webhook setup                |
+Your release build takes five hours on GitHub's 2-vCPU runners and runs out of disk, while your
+workstation has 48 threads sitting idle. Start `gh-runner up`, set `runs-on: ubuntu22-32c-16g`,
+and the job runs in a new VM on your machine in a fraction of the time. Press Ctrl-C when you are
+done.
+
+| gh-runner is                                          | gh-runner is not                 |
+| ----------------------------------------------------- | -------------------------------- |
+| for one developer and a few jobs at a time            | for teams or production          |
+| one command in a terminal, stopped with Ctrl-C        | a service, daemon or cluster     |
+| a fresh VM for every job, deleted afterwards          | a pool of long-lived runners     |
+| Linux and Windows VMs with incus, macOS VMs with tart | autoscaling or load balancing    |
+| a config file and your existing `gh` login            | tokens, webhooks or a GitHub App |
 
 ## Install
 
 ```bash
 brew install --cask romnn/tap/gh-runner
-gh extension install romnn/gh-runner    # runs as `gh runner`
+gh extension install romnn/gh-runner    # then use it as `gh runner`
 cargo install gh-runner
 ```
 
 ## Quick start
 
-1. Build a base image, once: `gh-runner image build ubuntu22` (or `win25`, or `macos-sequoia` on
-   a Mac). This takes a few hours.
+1. Build a base image once, which takes a few hours:
+   `gh-runner image build ubuntu22` (or `win25`, or `macos-sequoia` on a Mac).
 2. Write a `gh-runner.toml`:
 
    ```toml
@@ -40,48 +45,44 @@ cargo install gh-runner
    ```
 
 3. Use the runner's label in a workflow: `runs-on: ubuntu22-16c-16g`.
-4. Run `gh-runner up`.
+4. Run `gh-runner up` and leave it running.
 
-## Configuration
+## Good to know
+
+- **Private repositories only.** A pull request to a public repository could run code on your
+  machine, so gh-runner skips public repositories and stops if one it serves turns public.
+- **Labels.** A runner's label is `<name>-<cpus>c-<memory>g`. Use it alone, without `self-hosted`.
+- **Repositories.** `*` means every repository your `gh` login administers, `owner/*` those of one
+  user or organization. New repositories are picked up while gh-runner runs.
+- **Budgets.** VMs run side by side only while their CPUs and memory fit the budgets, which
+  default to the whole machine.
+- **Requirements.** incus on Linux for Linux and Windows VMs, tart on a Mac for macOS VMs.
+  Images take tens of gigabytes each.
+
+<details>
+<summary>All configuration options</summary>
 
 ```toml
-cpu_budget = 48              # optional, default: all CPUs
-memory_budget = "64GiB"      # optional, default: all memory
+cpu_budget = 48              # default: all CPUs
+memory_budget = "64GiB"      # default: all memory
 
 [incus]
-storage_pool = "gh-runner"   # optional, an existing pool
+storage_pool = "gh-runner"   # default: incus's default pool
 
 [tart]
-home = "/Volumes/SSD/tart"   # optional, where tart keeps its VMs
+home = "/Volumes/SSD/tart"   # default: tart's own home
 
 [[runners]]
 repositories = ["owner/*"]   # "*", "owner/*" or "owner/repo"
 provider = "incus"           # "incus" or "tart"
 image = "gh-runner/ubuntu22"
-name = "ubuntu22"            # optional, default: from the image name
+name = "ubuntu22"            # default: from the image name
 cpus = 32
 memory = "16GiB"
-disk = "300GiB"              # optional, incus only
-
-[[runners]]
-repositories = ["owner/app"]
-provider = "tart"
-image = "gh-runner-macos-sequoia"
-name = "macos-sequoia"
-cpus = 4
-memory = "8GiB"
+disk = "300GiB"              # incus only
 ```
 
-- **Labels** are `<name>-<cpus>c-<memory>g`, such as `ubuntu22-32c-16g`. Use the label alone,
-  without `self-hosted`.
-- **Repositories**: `*` is every repository your `gh` login administers, `owner/*` those of one
-  user or organization. New repositories are picked up while `gh-runner up` runs.
-- **Budgets**: VMs run side by side only while their CPUs and memory fit the budgets.
-
-## Private repositories only
-
-Anyone who can open a pull request on a public repository could run code on your machine.
-gh-runner skips public repositories, and stops if one it serves becomes public.
+</details>
 
 <details>
 <summary>Using your own images</summary>
