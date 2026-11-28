@@ -45,6 +45,9 @@ Conditional requests revalidate the demand lists that fit on one page.
 Demand reads stop while 500 requests or fewer of the rate limit are left, until it resets, so the
 listing, registrations and cleanup keep that reserve.
 
+At startup, `up` makes one pass over the records an earlier run left before it checks the listing,
+so a leftover registration it could not delete there can stop it before admission opens.
+
 `up` stops and cleans up as on Ctrl-C when the listing or a check before registering shows a
 repository public that a kind without its id serves, holds a runner task or record of without
 consent, or names exactly; when a complete listing shows a repository with runners missing or no
@@ -56,12 +59,15 @@ A runner kind can serve every private repository of an owner, including ones cre
 without a config change.
 Patterns that match nothing are fine; a public repository that a kind does not list is skipped.
 A public repository needs the user to look up and copy its id once, which `up` prints.
-Each job of a public repository still runs in a fresh VM that is deleted afterwards, which keeps
-the host's files and later jobs out of its reach, but the job reaches the host's network and uses
-its CPUs and memory.
+Each job of a public repository still runs in a fresh VM whose disk is deleted afterwards, but the
+job reaches the host's network, uses its CPUs and memory, and sees any host directory that an incus
+profile shares into the VMs.
 GitHub can change a repository's visibility between the check and the registration request, or
 while a registered runner waits; polling cannot close that window, and the next listing or check
 stops `up`.
+The check before registering confirms the id, but the registration request addresses the
+repository by name, so a name that passes to another repository the login administers between the
+two requests registers the runner there; the cleanup record still names the original id.
 
 ## References
 

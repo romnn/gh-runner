@@ -215,10 +215,10 @@ memory = "8GiB"
 
 gh-runner serves only private repositories unless a runner lists a public one's id in
 `public_repositories`; `up` prints the id when its patterns match a public repository. This is not
-recommended: a pull request from a fork can run any code in the VM. Each job gets a fresh VM that
-is deleted afterwards, so the host's files and later jobs stay out of its reach, but the job still
-reaches the host's network and uses its CPUs and memory. Require approval for fork pull requests in
-the repository's Actions settings.
+recommended: a pull request from a fork can run any code in the VM. Each job gets a fresh VM whose
+disk is deleted afterwards, but the job still reaches the host's network, uses its CPUs and memory,
+and sees any host directory that an incus profile shares into the VMs. In the repository's Actions
+settings, require approval for all external contributors.
 
 ## License
 

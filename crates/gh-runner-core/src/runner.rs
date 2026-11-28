@@ -1,7 +1,7 @@
 //! One runner's life: launch its VM, register it, run its job, and delete everything again.
 
 use crate::admission::{Admitted, RunnerId};
-use crate::config::{Config, Label, ProviderKind, RepositoryName};
+use crate::config::{Config, Label, ProviderKind, RepositoryName, RunnerKind};
 use crate::error_chain;
 use crate::github::{
     Deletion, GitHub, GitHubError, JitConfig, ListedRepository, Listing, Repository, RepositoryId,
@@ -191,7 +191,7 @@ pub(crate) async fn run(
                 id,
                 name: &name,
                 repository: &repository,
-                label: &kind.label,
+                kind: &kind,
                 vm,
                 events: &events,
             };
@@ -242,7 +242,7 @@ struct Runner<'a> {
     /// The name of the VM and of the runner on GitHub.
     name: &'a str,
     repository: &'a Repository,
-    label: &'a Label,
+    kind: &'a RunnerKind,
     vm: Vm,
     events: &'a mpsc::UnboundedSender<Event>,
 }
@@ -367,10 +367,10 @@ impl Runner<'_> {
             context,
             name,
             repository,
-            label,
+            kind,
             ..
         } = self;
-        let kind = context.config.kind(label);
+        let label = &kind.label;
         // The check waits for a rate-limit backoff, which a shutdown ends.
         // The request goes without waiting after the check, so a backoff that began during the
         // check is waited for and the check repeated.
@@ -384,7 +384,7 @@ impl Runner<'_> {
             };
             let unchanged = listed.id == repository.id
                 && listed.full_name.eq_ignore_ascii_case(&repository.name)
-                && listed.is_eligible_for(kind);
+                && listed.is_eligible_for(Some(kind));
             // The loop applies the safety rule to the answer before the request goes, as
             // another kind may still serve or hold a repository that turned public.
             let (reply, decision) = oneshot::channel();
@@ -410,7 +410,7 @@ impl Runner<'_> {
             runner_id: None,
             requested_at: unix_now(),
             label: Some(label.as_str().to_owned()),
-            public_consent: kind.is_some_and(|kind| kind.allows_public(repository.id.0)),
+            public_consent: kind.allows_public(repository.id.0),
         })?;
         // The last moment a shutdown wins: the request is not sent yet.
         if *shutdown.borrow() {
@@ -969,14 +969,14 @@ pub(crate) mod tests {
         });
         let (_shutdown, mut shutdown) = watch::channel(shutting_down);
         let runner_id = {
-            let label = context.config.runners[0].label.clone();
+            let kind = context.config.runners[0].clone();
             let repository = repository();
             let runner = Runner {
                 context: &context,
                 id: RunnerId::default(),
                 name: "gh-runner-a",
                 repository: &repository,
-                label: &label,
+                kind: &kind,
                 vm: Vm {
                     address: [127, 0, 0, 1].into(),
                     os: GuestOs::Linux,

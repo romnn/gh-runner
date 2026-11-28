@@ -181,9 +181,14 @@ impl ListedRepository {
     /// Without a kind, as for a registration record whose kind the config no longer has, only a
     /// private repository qualifies.
     pub(crate) fn is_eligible_for(&self, kind: Option<&RunnerKind>) -> bool {
+        self.is_eligible_with(kind.is_some_and(|kind| kind.allows_public(self.id.0)))
+    }
+
+    /// Returns whether runners may run jobs of this repository when they have `public_consent`
+    /// for it, as [`ListedRepository::is_eligible_for`] decides for a kind.
+    pub(crate) fn is_eligible_with(&self, public_consent: bool) -> bool {
         self.permissions.admin
-            && (self.visibility == "private"
-                || (self.is_public() && kind.is_some_and(|kind| kind.allows_public(self.id.0))))
+            && (self.visibility == "private" || (self.is_public() && public_consent))
     }
 
     pub(crate) fn repository(&self) -> Repository {

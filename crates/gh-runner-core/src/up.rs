@@ -30,12 +30,15 @@ pub enum UpError {
     /// A repository that a runner kind without consent serves, holds or names exactly is
     /// public, at startup or since.
     #[error(
-        "{repository} is public, and a runner that does not list it in `public_repositories` \
-         serves it; pull requests from forks could run code on this machine"
+        "{repository} is public, and a runner that does not list its id {id} in \
+         `public_repositories` names, serves or holds it; pull requests from forks could run \
+         code on this machine"
     )]
     PublicRepository {
         /// The public repository.
         repository: RepositoryName,
+        /// Its id, which `public_repositories` takes.
+        id: u64,
     },
     /// A repository named exactly, or one with runners, is missing from the repositories the
     /// `gh` login can see, or is not private, or the login does not administer it.
@@ -726,8 +729,10 @@ impl<'a> Admitter<'a> {
                 if let Err(err) = self.scope.check(&rows, false, &self.held()) {
                     self.stop(err);
                 }
+                // `stop` sets the shutdown flag at once, while `stopping` follows on the next turn
+                // of the loop.
                 if let Some(reply) = reply {
-                    answer(reply, !self.stopping);
+                    answer(reply, !*self.shutdown.borrow());
                 }
             }
             Event::Listed(listing) => self.listed(&listing),
@@ -1392,5 +1397,44 @@ mod tests {
         };
         drop(reader);
         assert_eq!(status.and_then(|status| status.code()), Some(130));
+    }
+
+    /// A runner's check that shows a repository turned public under a kind without consent
+    /// stops `up`, and the runner is refused at once.
+    #[tokio::test]
+    async fn a_check_that_stops_up_refuses_the_runner() {
+        let directory = tempfile::tempdir().unwrap();
+        let context = Arc::new(context(
+            FakeProvider::default(),
+            unused_github(),
+            directory.path(),
+        ));
+        let config = Config::parse(
+            "[[runners]]\nrepositories = [\"o/*\"]\nprovider = \"incus\"\nimage = \"i\"\n\
+             cpus = 2\nmemory = \"2GiB\"\n",
+            HostResources {
+                cpus: NonZeroU32::new(4).unwrap(),
+                memory: "8GiB".parse().unwrap(),
+                tart_home: None,
+            },
+        )
+        .unwrap();
+        let shutdown = watch::Sender::new(false);
+        let (events, _events) = mpsc::unbounded_channel();
+        let now = Instant::now();
+        let mut scope = Scope::new(&config.runners, &context.reporter, now);
+        assert!(scope.apply(&listing(&[(1, "o/r")]), &[], now).unwrap());
+        let mut state = Admitter::new(&context, &shutdown, events, scope);
+        let mut public = listing(&[(1, "o/r")]).rows;
+        public[0].visibility = "public".to_owned();
+        let (reply, decision) = oneshot::channel();
+
+        state.handle_event(Event::Checked {
+            rows: public,
+            reply: Some(reply),
+        });
+
+        assert_eq!(decision.await, Ok(false));
+        assert!(*shutdown.borrow());
     }
 }

@@ -81,7 +81,7 @@ impl Held {
         Self {
             repository: repository.clone(),
             public_consent: config
-                .kind(label)
+                .kind(label.as_str())
                 .is_some_and(|kind| kind.allows_public(repository.id.0)),
         }
     }
@@ -89,21 +89,15 @@ impl Held {
     /// The repository a registration record holds.
     /// A record written before records named their kind never has consent.
     pub(crate) fn record(config: &Config, record: &RegistrationRecord) -> Self {
-        let consented_now = config
-            .runners
-            .iter()
-            .find(|kind| record.label.as_deref() == Some(kind.label.as_str()))
+        let consented_now = record
+            .label
+            .as_deref()
+            .and_then(|label| config.kind(label))
             .is_some_and(|kind| kind.allows_public(record.repository.id.0));
         Self {
             repository: record.repository.clone(),
             public_consent: record.public_consent && consented_now,
         }
-    }
-
-    /// Returns whether `row`, a listing's row for this repository, may stay held.
-    fn is_eligible(&self, row: &ListedRepository) -> bool {
-        row.permissions.admin
-            && (row.visibility == "private" || (row.is_public() && self.public_consent))
     }
 }
 
@@ -128,8 +122,9 @@ pub(crate) struct Scope<'a> {
     reporter: &'a Reporter,
     served: BTreeMap<RepositoryId, Served>,
     listed_at: Instant,
-    /// The public repositories a kind matches without consent that were reported, each once.
-    refused: BTreeSet<RepositoryId>,
+    /// The public repositories that a kind matches without consent, each reported once per
+    /// kind.
+    refused: BTreeSet<(Label, RepositoryId)>,
 }
 
 impl<'a> Scope<'a> {
@@ -175,14 +170,15 @@ impl<'a> Scope<'a> {
             if served || named || held {
                 return Err(UpError::PublicRepository {
                     repository: row.full_name.clone(),
+                    id: row.id.0,
                 });
             }
         }
         if complete {
             for held in held {
-                let eligible = rows
-                    .iter()
-                    .any(|row| row.id == held.repository.id && held.is_eligible(row));
+                let eligible = rows.iter().any(|row| {
+                    row.id == held.repository.id && row.is_eligible_with(held.public_consent)
+                });
                 if !eligible {
                     return Err(UpError::IneligibleRepository {
                         repository: held.repository.name.clone(),
@@ -357,7 +353,8 @@ impl<'a> Scope<'a> {
             });
             let (eligible, refusing): (Vec<&RunnerKind>, Vec<&RunnerKind>) =
                 matching.partition(|kind| row.is_eligible_for(Some(kind)));
-            if row.is_public() && row.permissions.admin && !refusing.is_empty() {
+            // Only an administered public repository could be served with consent.
+            if row.is_public() && row.permissions.admin {
                 self.report_refused(row, &refusing);
             }
             let labels: Vec<Label> = eligible.iter().map(|kind| kind.label.clone()).collect();
@@ -406,11 +403,15 @@ impl<'a> Scope<'a> {
         changed
     }
 
-    /// Says once that the public repository `row` is not served by the kinds `refusing`,
-    /// whose patterns match it, with the id that would let them.
+    /// Says once per kind that the public repository `row` is not served by the kinds
+    /// `refusing`, whose patterns match it, with the id that would let them.
     fn report_refused(&mut self, row: &ListedRepository, refusing: &[&RunnerKind]) {
-        if self.refused.insert(row.id) {
-            let labels: Vec<&str> = refusing.iter().map(|kind| kind.label.as_str()).collect();
+        let labels: Vec<&str> = refusing
+            .iter()
+            .filter(|kind| self.refused.insert((kind.label.clone(), row.id)))
+            .map(|kind| kind.label.as_str())
+            .collect();
+        if !labels.is_empty() {
             self.reporter.print(format!(
                 "not serving {}, a public repository; to serve it with {}, add its id {} to \
                  `public_repositories`",

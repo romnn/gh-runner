@@ -550,10 +550,12 @@ impl Config {
         })
     }
 
-    /// Returns the runner kind with `label`, if the config has one.
+    /// Returns the runner kind with the label `label`, if the config has one.
     #[must_use]
-    pub fn kind(&self, label: &Label) -> Option<&RunnerKind> {
-        self.runners.iter().find(|kind| &kind.label == label)
+    pub fn kind(&self, label: &str) -> Option<&RunnerKind> {
+        self.runners
+            .iter()
+            .find(|kind| kind.label.as_str() == label)
     }
 
     /// Returns where `provider` keeps its VMs: the incus storage pool or tart's home, or `None`
