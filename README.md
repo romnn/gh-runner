@@ -29,9 +29,7 @@ Offload heavy or costly GitHub Actions jobs to your own machine. No hosted-runne
 
 - runners at scale across machines and clouds, which [GARM](https://github.com/cloudbase/garm)
   is for
-- public repositories (refused): a fork's pull request could run code on the machine
 - GPU jobs: the VMs have no GPU
-- a quick try: the first base image takes one to several hours to build
 
 ## Install
 
