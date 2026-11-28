@@ -1,0 +1,17 @@
+[package]
+name = "pitstop"
+description = "Runs ephemeral self-hosted GitHub Actions runners on one machine."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+clap.workspace = true
+
+[lints]
+workspace = true

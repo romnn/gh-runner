@@ -1,0 +1,14 @@
+[package]
+name = "pitstop-core"
+description = "Configuration, budgets, scheduling and the provider abstraction of pitstop."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true

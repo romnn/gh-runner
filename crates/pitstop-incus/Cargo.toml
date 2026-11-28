@@ -1,0 +1,17 @@
+[package]
+name = "pitstop-incus"
+description = "The incus provider of pitstop, which runs each job in a fresh incus VM."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+pitstop-core.workspace = true
+
+[lints]
+workspace = true
