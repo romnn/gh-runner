@@ -6,6 +6,7 @@
 
 <p align="center">
   <a href="#install">Install</a> ·
+  <a href="#providers">Providers</a> ·
   <a href="#example">Example</a> ·
   <a href="#configuration">Configuration</a>
 </p>
@@ -46,14 +47,28 @@ brew install --cask romnn/tap/gh-runner
 cargo install --locked gh-runner
 ```
 
-What it needs depends on the runners you want:
+Prerequisites, depending on the runners you want:
 
 - **Any runner:** the `gh` login, or `GH_TOKEN`.
-- **Linux and Windows runners:** a Linux host with the [incus](https://linuxcontainers.org/incus/)
-  provider backend, and [packer](https://developer.hashicorp.com/packer) to build the images
-  (`xorriso` too for Windows).
-- **macOS runners:** a Mac with the [tart](https://tart.run) provider backend, which runs at most
-  two VMs at a time.
+- **Linux and Windows runners:** a Linux host with [incus](https://linuxcontainers.org/incus/), and
+  [packer](https://developer.hashicorp.com/packer) to build the base images (`xorriso` too for
+  `win25`).
+- **macOS runners:** an Apple Silicon Mac with [tart](https://tart.run).
+
+## Providers
+
+A provider backend starts and deletes the VMs; each runner in the config names one.
+
+<div align="center">
+
+| Provider | Runs                  | Image recipes       | Options                |
+| -------- | --------------------- | ------------------- | ---------------------- |
+| `incus`  | Linux and Windows VMs | `ubuntu22`, `win25` | `storage_pool`, `disk` |
+| `tart`   | macOS VMs             | `macos-sequoia`     | `home`                 |
+
+</div>
+
+tart runs at most two macOS VMs at a time, a limit of Apple's virtualization.
 
 ## Example
 
