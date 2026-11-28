@@ -161,7 +161,6 @@ cpus = 4
 memory = "8GiB"
 ```
 
-## Feedback and license
+## License
 
-Questions and bug reports go to [issues](https://github.com/romnn/gh-runner/issues); pull requests
-are welcome. Licensed under `MIT OR Apache-2.0`.
+`MIT OR Apache-2.0`
