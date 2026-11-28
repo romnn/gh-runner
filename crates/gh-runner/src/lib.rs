@@ -6,11 +6,16 @@
 use clap::{Parser, Subcommand};
 use color_eyre::eyre::{self, WrapErr as _};
 use gh_runner_core::config::HostResources;
-use gh_runner_core::{Config, Providers};
+use gh_runner_core::{Config, Providers, Reporter};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
+#[cfg(unix)]
+mod dashboard;
 mod image;
+#[cfg(unix)]
+mod ps;
 
 /// Runs ephemeral self-hosted GitHub Actions runners on one machine.
 #[derive(Debug, Parser)]
@@ -28,7 +33,13 @@ enum Command {
         #[arg(long, default_value = "gh-runner.toml")]
         config: PathBuf,
     },
-    /// Build base images.
+    /// Show what the running `gh-runner up` is doing.
+    Ps {
+        /// Show it in a dashboard that follows it until `q`, Esc or Ctrl-C.
+        #[arg(long)]
+        watch: bool,
+    },
+    /// Build and list base images.
     Image {
         #[command(subcommand)]
         command: ImageCommand,
@@ -45,6 +56,13 @@ enum ImageCommand {
         #[arg(long, default_value = "gh-runner.toml")]
         config: PathBuf,
     },
+    /// List the base images this machine's recipes built.
+    Ls {
+        /// The config file, which names the tart home on a Mac [default: gh-runner.toml if it
+        /// exists]
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
 }
 
 /// Parses the process arguments and runs the requested command.
@@ -56,9 +74,20 @@ pub fn run() -> ExitCode {
 
     let result = match cli.command {
         Command::Up { config } => up(&config),
+        #[cfg(unix)]
+        Command::Ps { watch: false } => ps::print(),
+        #[cfg(unix)]
+        Command::Ps { watch: true } => ps::watch(),
+        #[cfg(not(unix))]
+        Command::Ps { .. } => Err(eyre::eyre!(
+            "`gh-runner ps` needs Unix sockets, which this system does not have"
+        )),
         Command::Image {
             command: ImageCommand::Build { recipe, config },
         } => image::build(recipe, &config),
+        Command::Image {
+            command: ImageCommand::Ls { config },
+        } => image::list(config.as_deref()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -77,12 +106,12 @@ fn up(config_path: &std::path::Path) -> eyre::Result<()> {
         .build()
         .wrap_err("failed to start the async runtime")?;
     runtime.block_on(async {
-        let token = gh_runner_core::github::token(std::env::var("GH_TOKEN").ok()).await?;
+        let reporter = Arc::new(Reporter::new());
         let providers = Providers {
             incus: Box::new(gh_runner_incus::Incus),
-            tart: Box::new(gh_runner_tart::Tart::default()),
+            tart: Box::new(gh_runner_tart::Tart::new(Arc::clone(&reporter))),
         };
-        gh_runner_core::up(config, providers, token).await?;
+        gh_runner_core::up(config, providers, std::env::var("GH_TOKEN").ok(), reporter).await?;
         Ok(())
     })
 }

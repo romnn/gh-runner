@@ -200,13 +200,19 @@ impl fmt::Display for Label {
 /// An amount of memory or disk, in bytes.
 ///
 /// In TOML, a size is a string such as `"16GiB"`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
-#[serde(try_from = "String")]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, Deserialize,
+)]
+#[serde(try_from = "String", into = "String")]
 pub struct Size(u64);
 
 impl Size {
     const MIB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;
+
+    pub(crate) fn from_bytes(bytes: u64) -> Self {
+        Self(bytes)
+    }
 
     /// Returns the size in bytes.
     #[must_use]
@@ -257,6 +263,12 @@ impl TryFrom<String> for Size {
 
     fn try_from(input: String) -> Result<Self, Self::Error> {
         input.parse()
+    }
+}
+
+impl From<Size> for String {
+    fn from(size: Size) -> Self {
+        size.to_string()
     }
 }
 
@@ -456,22 +468,11 @@ impl Config {
     /// when a relative tart home cannot be resolved, and the errors of [`Config::parse`]
     /// otherwise.
     pub fn load(path: &Path, host: HostResources) -> Result<Self, ConfigError> {
-        let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
-            path: path.to_owned(),
-            source,
-        })?;
-        let mut config = Self::parse(&text, host)?;
-        // A relative tart home is relative to the config file.
-        if let Some(home) = &config.tart_home
-            && Path::new(home).is_relative()
-        {
-            let directory = path.parent().unwrap_or(Path::new(""));
-            let absolute = std::path::absolute(directory.join(home))
-                .ok()
-                .and_then(|home| home.into_os_string().into_string().ok())
-                .ok_or_else(|| ConfigError::TartHome { home: home.clone() })?;
-            config.tart_home = Some(absolute);
-        }
+        let mut config = Self::parse(&read(path)?, host)?;
+        config.tart_home = config
+            .tart_home
+            .map(|home| absolute_tart_home(path, home))
+            .transpose()?;
         Ok(config)
     }
 
@@ -554,6 +555,48 @@ impl Config {
     }
 }
 
+/// Reads only tart's home from the config file at `path`, which needs no runners for it, or
+/// takes it from `host` when the file names none.
+///
+/// # Errors
+///
+/// Returns [`ConfigError::Read`] when the file cannot be read, [`ConfigError::Parse`] for
+/// invalid TOML or a malformed `[tart]` table, and [`ConfigError::TartHome`] when a relative
+/// tart home cannot be resolved.
+pub fn load_tart_home(path: &Path, host: HostResources) -> Result<Option<String>, ConfigError> {
+    /// The `[tart]` table, among keys this ignores.
+    #[derive(Deserialize)]
+    struct RawTartOnly {
+        #[serde(default)]
+        tart: RawTart,
+    }
+    let raw: RawTartOnly = toml::from_str(&read(path)?)?;
+    match raw.tart.home {
+        Some(home) => absolute_tart_home(path, home).map(Some),
+        None => Ok(host.tart_home),
+    }
+}
+
+fn read(path: &Path) -> Result<String, ConfigError> {
+    std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+        path: path.to_owned(),
+        source,
+    })
+}
+
+/// Returns `home` as an absolute path, a relative one being relative to the config file at
+/// `path`.
+fn absolute_tart_home(path: &Path, home: String) -> Result<String, ConfigError> {
+    if Path::new(&home).is_absolute() {
+        return Ok(home);
+    }
+    let directory = path.parent().unwrap_or(Path::new(""));
+    std::path::absolute(directory.join(&home))
+        .ok()
+        .and_then(|home| home.into_os_string().into_string().ok())
+        .ok_or(ConfigError::TartHome { home })
+}
+
 /// Derives `<name>-<cpus>c-<memory in whole GiB>g`, where the name defaults to the last path
 /// part of the image without its tag.
 fn derive_label(
@@ -583,7 +626,7 @@ fn derive_label(
 mod tests {
     use super::{
         Config, ConfigError, HostResources, Label, ProviderKind, RepositoryName, RepositoryPattern,
-        Size,
+        Size, load_tart_home,
     };
     use googletest::prelude::*;
     use indoc::indoc;
@@ -929,5 +972,30 @@ mod tests {
         let relative = Config::load(&path, host).unwrap();
         let expected = std::path::absolute(directory.path().join("vms")).unwrap();
         assert_eq!(relative.location(ProviderKind::Tart), expected.to_str());
+    }
+
+    /// `gh-runner image ls` reads tart's home from a config of only a `[tart]` table, or from
+    /// the host when the config names none.
+    #[test]
+    fn the_tart_home_alone_needs_no_runners() {
+        let host = HostResources {
+            tart_home: Some("/Users/u/.tart".to_owned()),
+            ..host()
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("gh-runner.toml");
+
+        std::fs::write(&path, "[tart]\nhome = \"vms\"\n").unwrap();
+        let expected = std::path::absolute(directory.path().join("vms")).unwrap();
+        assert_eq!(
+            load_tart_home(&path, host.clone()).unwrap().as_deref(),
+            expected.to_str()
+        );
+
+        std::fs::write(&path, "cpu_budget = 8\n").unwrap();
+        assert_eq!(
+            load_tart_home(&path, host).unwrap().as_deref(),
+            Some("/Users/u/.tart")
+        );
     }
 }

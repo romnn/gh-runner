@@ -74,8 +74,11 @@ A build needs 32 CPUs and 64 GiB of memory, more than GitHub's standard runners 
 
 1. Build a base image once, which takes one to several hours and tens of gigabytes:
 
-   ```bash
-   gh-runner image build ubuntu22
+   ```text
+   $ gh-runner image build ubuntu22
+   $ gh-runner image ls
+   IMAGE               SIZE     CREATED
+   gh-runner/ubuntu22  27.9 GB  2026-11-28
    ```
 
 2. Describe the runner in `./gh-runner.toml`, in the directory you start gh-runner from:
@@ -109,6 +112,23 @@ A build needs 32 CPUs and 64 GiB of memory, more than GitHub's standard runners 
    gh-runner-host-ubuntu22-32c-64g-n2l5owzhhwe1: job finished
    gh-runner-host-ubuntu22-32c-64g-n2l5owzhhwe1: VM deleted
    ```
+
+5. See what it is doing from another terminal, once with `gh-runner ps`, or in a dashboard that
+   follows it until <kbd>q</kbd> with `gh-runner ps --watch`:
+
+   ```text
+   $ gh-runner ps
+   gh-runner up: serving
+   reserved: 32 of 48 CPUs, 64GiB of 96GiB memory
+   queued: ubuntu22-32c-64g 0 (read 12s ago)
+   GitHub: 4873 requests left, resets in 41m
+
+   NAME                                          REPOSITORY  LABEL             PHASE    AGE
+   gh-runner-host-ubuntu22-32c-64g-n2l5owzhhwe1  owner/app   ubuntu22-32c-64g  running  14m
+   ```
+
+   Both reach `gh-runner up` through `/tmp`, so they do not see one that runs as a service with a
+   private `/tmp`.
 
 ## Configuration
 

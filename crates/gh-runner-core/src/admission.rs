@@ -6,33 +6,25 @@
 //! Every decision comes from the complete read of one repository that just finished, and
 //! concerns that repository's routes only.
 
-use crate::config::{Config, RunnerKind};
+use crate::config::{Config, RepositoryName, RunnerKind, Size};
 use crate::demand::{RepositoryDemand, Route};
 use crate::github::Repository;
+use crate::runner;
+use crate::status::{Phase, VmStatus};
 use std::collections::BTreeMap;
+use tokio::time::Instant;
 
 /// Identifies one reservation, from admission until its VM is deleted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(test, derive(Default))]
 pub(crate) struct RunnerId(u64);
 
-/// Where a runner is in its life.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Phase {
-    /// The VM is launching or booting, or the runner is not registered yet.
-    Starting,
-    /// The runner is registered and waits for its first job.
-    Waiting,
-    /// The runner has started a job.
-    Running,
-    /// The VM and the registration are being deleted.
-    Removing,
-}
-
 /// A runner admission started, with its reservation already held.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Admitted {
     pub(crate) id: RunnerId,
+    /// The name of its VM and of its runner on GitHub.
+    pub(crate) name: String,
     pub(crate) repository: Repository,
     pub(crate) kind: RunnerKind,
 }
@@ -43,6 +35,11 @@ struct Reservation {
     cpus: u64,
     memory: u64,
     phase: Phase,
+    /// The VM's name, the repository by the name it was admitted under, and when, for the
+    /// status.
+    name: String,
+    repository: RepositoryName,
+    admitted_at: Instant,
 }
 
 /// The budgets and every runner's reservation.
@@ -64,15 +61,17 @@ impl Admission {
         }
     }
 
-    /// Reserves and returns the runners to start now for `demand`, among the runner `kinds`.
+    /// Reserves and returns the runners to start now for `demand`, among the runner `kinds`,
+    /// each with a new VM name for `host`.
     ///
     /// The repository's routes are walked oldest queued job first.
-    /// A route gets a runner for each queued job not yet covered by one of its starting or
-    /// waiting runners, as long as the runner's CPUs and memory fit what the budgets have left.
+    /// A route gets a runner for each queued job not yet covered by one of its pending runners,
+    /// as long as the runner's CPUs and memory fit what the budgets have left.
     pub(crate) fn admit(
         &mut self,
         demand: &RepositoryDemand,
         kinds: &[RunnerKind],
+        host: &str,
     ) -> Vec<Admitted> {
         let mut routes: Vec<_> = demand.routes.iter().collect();
         routes.sort_by(|(left, left_demand), (right, right_demand)| {
@@ -93,17 +92,22 @@ impl Admission {
             while self.unmet(&route, demand) > 0 && self.fits(cpus, memory) {
                 let id = RunnerId(self.next_id);
                 self.next_id += 1;
+                let name = runner::new_name(host, &kind.label);
                 self.reservations.insert(
                     id,
                     Reservation {
                         route: route.clone(),
                         cpus,
                         memory,
-                        phase: Phase::Starting,
+                        phase: Phase::Launching,
+                        name: name.clone(),
+                        repository: demand.repository.name.clone(),
+                        admitted_at: Instant::now(),
                     },
                 );
                 admitted.push(Admitted {
                     id,
+                    name,
                     repository: demand.repository.clone(),
                     kind: kind.clone(),
                 });
@@ -112,26 +116,28 @@ impl Admission {
         admitted
     }
 
-    /// Decides from `demand`, a read of its repository, whether a starting runner still has a
-    /// job to take, right before it registers.
+    /// Decides from `demand`, a read of its repository, whether an unconfirmed runner still has
+    /// a job to take, right before it registers.
     ///
-    /// Registered runners come first: the runner may register only while its route has more
-    /// queued jobs than registered runners waiting for one.
-    /// A confirmed runner is waiting from then on.
+    /// Confirmed runners come first: the runner may register only while its route has more
+    /// queued jobs than confirmed runners without a job.
+    /// A confirmed runner is registering from then on.
     pub(crate) fn confirm(&mut self, id: RunnerId, demand: &RepositoryDemand) -> bool {
         let Some(Reservation {
             route,
-            phase: Phase::Starting,
+            phase: Phase::Launching | Phase::Confirming,
             ..
         }) = self.reservations.get(&id)
         else {
             return false;
         };
-        let waiting = self.count(route, |phase| phase == Phase::Waiting);
-        let confirmed =
-            route.repository == demand.repository.id && demand.queued(&route.label) > waiting;
+        let confirmed_without_job = self.count(route, |phase| {
+            matches!(phase, Phase::Registering | Phase::Waiting)
+        });
+        let confirmed = route.repository == demand.repository.id
+            && demand.queued(&route.label) > confirmed_without_job;
         if confirmed {
-            self.set_phase(id, Phase::Waiting);
+            self.set_phase(id, Phase::Registering);
         }
         confirmed
     }
@@ -156,11 +162,46 @@ impl Admission {
         self.reservations.remove(&id);
     }
 
-    /// Returns the queued jobs of `route` in `demand` that none of its starting or waiting
-    /// runners covers.
+    /// Returns the VMs of the reservations, oldest first, for the status.
+    pub(crate) fn vms(&self) -> Vec<VmStatus> {
+        self.reservations
+            .values()
+            .map(|reservation| VmStatus {
+                name: reservation.name.clone(),
+                repository: Some(reservation.repository.clone()),
+                label: Some(reservation.route.label.clone()),
+                phase: reservation.phase,
+                admitted_at: Some(reservation.admitted_at),
+            })
+            .collect()
+    }
+
+    /// Returns the CPUs the reservations hold.
+    pub(crate) fn reserved_cpus(&self) -> u64 {
+        self.reservations
+            .values()
+            .map(|reservation| reservation.cpus)
+            .sum()
+    }
+
+    /// Returns the memory the reservations hold.
+    pub(crate) fn reserved_memory(&self) -> Size {
+        Size::from_bytes(
+            self.reservations
+                .values()
+                .map(|reservation| reservation.memory)
+                .sum(),
+        )
+    }
+
+    /// Returns the queued jobs of `route` in `demand` that none of its pending runners covers:
+    /// those without a job yet, confirmed or not.
     fn unmet(&self, route: &Route, demand: &RepositoryDemand) -> usize {
         let pending = self.count(route, |phase| {
-            matches!(phase, Phase::Starting | Phase::Waiting)
+            matches!(
+                phase,
+                Phase::Launching | Phase::Confirming | Phase::Registering | Phase::Waiting
+            )
         });
         demand.queued(&route.label).saturating_sub(pending)
     }
@@ -173,26 +214,18 @@ impl Admission {
     }
 
     fn fits(&self, cpus: u64, memory: u64) -> bool {
-        let used_cpus: u64 = self
-            .reservations
-            .values()
-            .map(|reservation| reservation.cpus)
-            .sum();
-        let used_memory: u64 = self
-            .reservations
-            .values()
-            .map(|reservation| reservation.memory)
-            .sum();
-        used_cpus + cpus <= self.cpu_budget && used_memory + memory <= self.memory_budget
+        self.reserved_cpus() + cpus <= self.cpu_budget
+            && self.reserved_memory().bytes() + memory <= self.memory_budget
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Admission, Admitted, Phase};
+    use super::{Admission, Admitted};
     use crate::config::{Config, HostResources, RunnerKind};
     use crate::demand::{Job, RepositoryDemand};
     use crate::github::{Repository, RepositoryId};
+    use crate::status::Phase;
     use googletest::prelude::*;
     use std::num::NonZeroU32;
 
@@ -259,6 +292,10 @@ mod tests {
         RepositoryDemand::new(repository, &jobs, &labels)
     }
 
+    fn admit(admission: &mut Admission, demand: &RepositoryDemand) -> Vec<Admitted> {
+        admission.admit(demand, &kinds(), "host")
+    }
+
     fn labels(admitted: &[Admitted]) -> Vec<&str> {
         admitted
             .iter()
@@ -274,7 +311,7 @@ mod tests {
             ("small-4c-8g", "2026-11-28T03:00:01Z"),
         ]);
         assert_eq!(
-            labels(&admission.admit(&demand, &kinds())),
+            labels(&admit(&mut admission, &demand)),
             ["small-4c-8g", "small-4c-8g"]
         );
     }
@@ -284,12 +321,12 @@ mod tests {
     fn no_double_launch_while_a_launch_is_in_flight() {
         let mut admission = admission();
         let queued = demand(&[("small-4c-8g", "2026-11-28T03:00:00Z")]);
-        let [first] = admission.admit(&queued, &kinds()).try_into().unwrap();
-        assert_that!(admission.admit(&queued, &kinds()), is_empty());
+        let [first] = admit(&mut admission, &queued).try_into().unwrap();
+        assert_that!(admit(&mut admission, &queued), is_empty());
 
         // A registered runner waiting for its job still covers it.
         assert!(admission.confirm(first.id, &queued));
-        assert_that!(admission.admit(&queued, &kinds()), is_empty());
+        assert_that!(admit(&mut admission, &queued), is_empty());
     }
 
     /// Routes are served oldest job first, and a runner that does not fit what is left is
@@ -305,7 +342,7 @@ mod tests {
         ]);
         // One big runner (12 CPUs, 24 GiB) leaves 4 CPUs and 8 GiB: one small runner.
         assert_eq!(
-            labels(&admission.admit(&demand, &kinds())),
+            labels(&admit(&mut admission, &demand)),
             ["big-12c-24g", "small-4c-8g"]
         );
     }
@@ -316,26 +353,26 @@ mod tests {
     fn reservations_are_held_until_release() {
         let mut admission = admission();
         let first_demand = demand(&[("big-12c-24g", "2026-11-28T03:00:00Z")]);
-        let [first] = admission.admit(&first_demand, &kinds()).try_into().unwrap();
+        let [first] = admit(&mut admission, &first_demand).try_into().unwrap();
 
         // The job started; another repository has a big job.
         admission.set_phase(first.id, Phase::Running);
         let other = demand_of(2, &[("big-12c-24g", "2026-11-28T03:01:00Z")]);
         assert_that!(
-            admission.admit(&other, &kinds()),
+            admit(&mut admission, &other),
             is_empty(),
             "the running VM still holds 12 CPUs"
         );
 
         admission.set_phase(first.id, Phase::Removing);
         assert_that!(
-            admission.admit(&other, &kinds()),
+            admit(&mut admission, &other),
             is_empty(),
             "the VM being removed still holds 12 CPUs"
         );
 
         admission.release(first.id);
-        assert_eq!(labels(&admission.admit(&other, &kinds())), ["big-12c-24g"]);
+        assert_eq!(labels(&admit(&mut admission, &other)), ["big-12c-24g"]);
     }
 
     /// Before registering, a runner rechecks that its job is still queued in a read of its own
@@ -347,7 +384,7 @@ mod tests {
             ("small-4c-8g", "2026-11-28T03:00:00Z"),
             ("small-4c-8g", "2026-11-28T03:00:01Z"),
         ]);
-        let [first, second] = admission.admit(&both, &kinds()).try_into().unwrap();
+        let [first, second] = admit(&mut admission, &both).try_into().unwrap();
 
         // A read of another repository decides nothing for these runners.
         let other = demand_of(2, &[("small-4c-8g", "2026-11-28T03:00:01Z")]);
@@ -366,7 +403,7 @@ mod tests {
     fn may_retire_only_without_unmet_demand() {
         let mut admission = admission();
         let one_job = demand(&[("small-4c-8g", "2026-11-28T03:00:00Z")]);
-        let [first] = admission.admit(&one_job, &kinds()).try_into().unwrap();
+        let [first] = admit(&mut admission, &one_job).try_into().unwrap();
         assert!(admission.confirm(first.id, &one_job));
 
         // The runner covers the one queued job.

@@ -7,3 +7,6 @@
   `macos-sequoia` for tart.
 - Each `[[runners]]` entry names its own `repositories`, as `*`, `owner/*` or `owner/repo`, among
   the private repositories the `gh` login administers.
+- `gh-runner ps` prints the VMs, queued jobs, budgets, GitHub rate limit and latest messages of
+  the running `gh-runner up`, `gh-runner ps --watch` shows them in a dashboard, and
+  `gh-runner image ls` lists the base images built on the machine.

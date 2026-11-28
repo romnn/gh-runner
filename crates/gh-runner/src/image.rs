@@ -1,12 +1,15 @@
-//! `gh-runner image build`: runs one of the recipe scripts embedded in the binary.
+//! `gh-runner image build`, which runs one of the recipe scripts embedded in the binary, and
+//! `gh-runner image ls`, which lists the images they built.
 
 use clap::ValueEnum;
 use color_eyre::eyre::{self, OptionExt as _, WrapErr as _};
 use gh_runner_core::Config;
-use gh_runner_core::config::{HostResources, ProviderKind};
+use gh_runner_core::config::{self, HostResources, ProviderKind};
+use serde::Deserialize;
 use std::fs::File;
 use std::path::Path;
 use std::process::Command;
+use std::time::SystemTime;
 
 /// A base image gh-runner has a recipe for.
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -33,11 +36,27 @@ const INCUS_HELPERS: RecipeFile = RecipeFile {
     contents: include_str!("../recipes/incus.sh"),
 };
 
+/// The provider whose recipes this host builds: tart on a Mac, incus elsewhere.
+const HOST_PROVIDER: ProviderKind = if cfg!(target_os = "macos") {
+    ProviderKind::Tart
+} else {
+    ProviderKind::Incus
+};
+
 impl Recipe {
     fn provider(self) -> ProviderKind {
         match self {
             Self::Ubuntu22 | Self::Win25 => ProviderKind::Incus,
             Self::MacosSequoia => ProviderKind::Tart,
+        }
+    }
+
+    /// Returns the name of the image the recipe builds: an incus alias or a tart VM.
+    fn image(self) -> &'static str {
+        match self {
+            Self::Ubuntu22 => "gh-runner/ubuntu22",
+            Self::Win25 => "gh-runner/win25",
+            Self::MacosSequoia => "gh-runner-macos-sequoia",
         }
     }
 
@@ -136,6 +155,172 @@ pub(crate) fn build(recipe: Recipe, config_path: &Path) -> eyre::Result<()> {
         command.env(variable, location);
     }
     run(command, name.get_name(), recipe.needs_github_token())
+}
+
+/// A built base image.
+#[derive(Debug, PartialEq, Eq)]
+struct Image {
+    name: String,
+    /// The size in bytes, if the provider reports it.
+    size: Option<u64>,
+    /// The UTC date it was built, as `YYYY-MM-DD`, if known.
+    created: Option<String>,
+}
+
+/// An image as `incus image list --format json` describes it.
+#[derive(Deserialize)]
+struct IncusImage {
+    aliases: Vec<IncusAlias>,
+    size: u64,
+    /// An RFC 3339 timestamp in UTC.
+    uploaded_at: String,
+}
+
+#[derive(Deserialize)]
+struct IncusAlias {
+    name: String,
+}
+
+/// A local VM as `tart list --source local --format json` describes it.
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct TartVm {
+    name: String,
+    /// The space it takes on disk, in GB.
+    size: Option<u64>,
+}
+
+/// The config file `gh-runner image ls` reads when it is given none, if it exists.
+const DEFAULT_CONFIG: &str = "gh-runner.toml";
+
+/// Prints the base images this host's recipes built, with their sizes and dates.
+///
+/// On a Mac, tart's home comes from the config at `config_path`, or at [`DEFAULT_CONFIG`] if
+/// that exists, and otherwise is tart's own.
+pub(crate) fn list(config_path: Option<&Path>) -> eyre::Result<()> {
+    let names: Vec<&str> = Recipe::value_variants()
+        .iter()
+        .filter(|recipe| recipe.provider() == HOST_PROVIDER)
+        .map(|recipe| recipe.image())
+        .collect();
+    let images = match HOST_PROVIDER {
+        ProviderKind::Incus => {
+            let json = output(Command::new("incus").args(["image", "list", "--format", "json"]))?;
+            incus_images(&json, &names)?
+        }
+        ProviderKind::Tart => {
+            let host = HostResources::detect()?;
+            let home = match config_path {
+                Some(path) => config::load_tart_home(path, host)?,
+                None if Path::new(DEFAULT_CONFIG).exists() => {
+                    config::load_tart_home(Path::new(DEFAULT_CONFIG), host)?
+                }
+                None => host.tart_home,
+            };
+            let home = home.as_deref();
+            let mut command = Command::new("tart");
+            command.args(["list", "--source", "local", "--format", "json"]);
+            if let Some(home) = home {
+                command.env("TART_HOME", home);
+            }
+            let mut images = tart_images(&output(&mut command)?, &names)?;
+            for image in &mut images {
+                // tart lists no creation time, but its VM directory has one.
+                image.created = home
+                    .and_then(|home| {
+                        std::fs::metadata(Path::new(home).join("vms").join(&image.name)).ok()
+                    })
+                    .and_then(|metadata| metadata.created().ok())
+                    .map(utc_date);
+            }
+            images
+        }
+    };
+    if images.is_empty() {
+        println!("no base images built yet; build one with `gh-runner image build <recipe>`");
+        return Ok(());
+    }
+    let unknown = || "unknown".to_owned();
+    let rows: Vec<[String; 3]> = images
+        .into_iter()
+        .map(|image| {
+            [
+                image.name,
+                image.size.map_or_else(unknown, gigabytes),
+                image.created.unwrap_or_else(unknown),
+            ]
+        })
+        .collect();
+    print!(
+        "{}",
+        gh_runner_core::status::table(["IMAGE", "SIZE", "CREATED"], &rows)
+    );
+    Ok(())
+}
+
+/// Returns the images among `json`, the output of `incus image list --format json`, with one
+/// of the aliases `names`, in the order of `names`.
+fn incus_images(json: &str, names: &[&str]) -> eyre::Result<Vec<Image>> {
+    let listed: Vec<IncusImage> =
+        serde_json::from_str(json).wrap_err("unexpected output from `incus image list`")?;
+    Ok(names
+        .iter()
+        .filter_map(|name| {
+            let image = listed
+                .iter()
+                .find(|image| image.aliases.iter().any(|alias| alias.name == *name))?;
+            Some(Image {
+                name: (*name).to_owned(),
+                size: Some(image.size),
+                created: image.uploaded_at.get(..10).map(str::to_owned),
+            })
+        })
+        .collect())
+}
+
+/// Returns the VMs among `json`, the output of `tart list --source local --format json`, named
+/// one of `names`, in the order of `names`, without their dates.
+fn tart_images(json: &str, names: &[&str]) -> eyre::Result<Vec<Image>> {
+    let listed: Vec<TartVm> =
+        serde_json::from_str(json).wrap_err("unexpected output from `tart list`")?;
+    Ok(names
+        .iter()
+        .filter_map(|name| {
+            let vm = listed.iter().find(|vm| vm.name == *name)?;
+            Some(Image {
+                name: vm.name.clone(),
+                size: vm.size.map(|gigabytes| gigabytes * 1_000_000_000),
+                created: None,
+            })
+        })
+        .collect())
+}
+
+/// Runs `command` and returns its standard output.
+fn output(command: &mut Command) -> eyre::Result<String> {
+    let program = command.get_program().to_string_lossy().into_owned();
+    let output = command
+        .stdin(std::process::Stdio::null())
+        .output()
+        .wrap_err_with(|| format!("failed to run {program}; is it installed?"))?;
+    if !output.status.success() {
+        eyre::bail!(
+            "{program} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    String::from_utf8(output.stdout).wrap_err_with(|| format!("{program} printed invalid UTF-8"))
+}
+
+/// Formats `bytes` in GB with one decimal, such as `27.9 GB`.
+fn gigabytes(bytes: u64) -> String {
+    let tenths = bytes / 100_000_000;
+    format!("{}.{} GB", tenths / 10, tenths % 10)
+}
+
+/// Returns the UTC date of `time` as `YYYY-MM-DD`.
+fn utc_date(time: SystemTime) -> String {
+    time::OffsetDateTime::from(time).date().to_string()
 }
 
 /// Takes the lock that keeps a second build of the same recipe from deleting this build's VM and
@@ -262,17 +447,71 @@ fn run(_command: Command, _name: &str, _github_token: bool) -> eyre::Result<()> 
     eyre::bail!("image recipes run on Linux and macOS")
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
-    use super::run;
+    use super::{Image, incus_images, tart_images, utc_date};
     use color_eyre::eyre;
-    use std::process::Command;
-    use std::time::{Duration, Instant};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    /// Only the final aliases count: the staged `-new` alias of a build, the Windows base
+    /// install and other projects' images do not.
+    #[test]
+    fn incus_lists_the_final_aliases_only() -> eyre::Result<()> {
+        let json = r#"[
+            {"aliases": [{"name": "gh-runner/ubuntu22-new", "description": ""}], "size": 1, "uploaded_at": "2026-11-28T19:00:00Z"},
+            {"aliases": [{"name": "gh-runner/win25-base", "description": ""}], "size": 2, "uploaded_at": "2026-11-27T10:00:00Z"},
+            {"aliases": [{"name": "other/ubuntu22", "description": ""}], "size": 3, "uploaded_at": "2026-11-26T10:00:00Z"},
+            {"aliases": [], "size": 4, "uploaded_at": "2026-11-25T10:00:00Z"},
+            {"aliases": [{"name": "gh-runner/ubuntu22", "description": ""}], "size": 27943643188, "uploaded_at": "2026-11-28T19:15:26.879621148Z"}
+        ]"#;
+        assert_eq!(
+            incus_images(json, &["gh-runner/ubuntu22", "gh-runner/win25"])?,
+            [Image {
+                name: "gh-runner/ubuntu22".to_owned(),
+                size: Some(27_943_643_188),
+                created: Some("2026-11-28".to_owned()),
+            }]
+        );
+        Ok(())
+    }
+
+    /// Only the finished VM counts: not a runner VM cloned from it, the build VM, or the
+    /// earlier VM a build moves aside.
+    #[test]
+    fn tart_lists_the_finished_vm_only() -> eyre::Result<()> {
+        let json = r#"[
+            {"Source": "local", "Name": "gh-runner-build-macos-sequoia", "Disk": 220, "Size": 110, "State": "running"},
+            {"Source": "local", "Name": "gh-runner-macos-sequoia-earlier", "Disk": 220, "Size": 100, "State": "stopped"},
+            {"Source": "local", "Name": "gh-runner-mac-macos-sequoia-8c-16g-a1b2c3d4e5f6", "Disk": 220, "Size": 5, "State": "running"},
+            {"Source": "local", "Name": "gh-runner-macos-sequoia", "Disk": 220, "Size": 105, "State": "stopped"}
+        ]"#;
+        assert_eq!(
+            tart_images(json, &["gh-runner-macos-sequoia"])?,
+            [Image {
+                name: "gh-runner-macos-sequoia".to_owned(),
+                size: Some(105_000_000_000),
+                created: None,
+            }]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dates_are_utc_calendar_days() {
+        // 2026-11-28T19:15:26Z
+        let built = UNIX_EPOCH + Duration::from_secs(1_795_893_326);
+        assert_eq!(utc_date(built), "2026-11-28");
+    }
 
     /// A command the script leaves running keeps the build waiting, and so holding its lock,
     /// after the script itself has exited.
+    #[cfg(unix)]
     #[test]
     fn the_build_waits_for_commands_that_outlive_the_script() -> eyre::Result<()> {
+        use super::run;
+        use std::process::Command;
+        use std::time::Instant;
+
         let mut command = Command::new("bash");
         command.args(["-c", "sleep 1 &"]);
         let started = Instant::now();

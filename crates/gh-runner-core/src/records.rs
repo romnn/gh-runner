@@ -1,5 +1,6 @@
-//! The data directory, its lock, and the cleanup records that let a later start delete
-//! whatever a run left behind: the VMs, and the runner registrations.
+//! The data directory and the runtime directory with their locks, and the cleanup records
+//! that let a later start delete whatever a run left behind: the VMs, and the runner
+//! registrations.
 
 use crate::config::ProviderKind;
 use crate::github::Repository;
@@ -50,7 +51,8 @@ pub(crate) struct Records {
     state: Mutex<State>,
 }
 
-/// The data directory could not be prepared, locked, or its records read or written.
+/// The data or runtime directory could not be prepared or locked, or the records read or
+/// written.
 #[derive(Debug, thiserror::Error)]
 pub enum RecordsError {
     /// Neither the state nor the data directory of this platform is known.
@@ -68,7 +70,15 @@ pub enum RecordsError {
     /// Another `gh-runner up` holds the lock.
     #[error("another `gh-runner up` is running on this machine (it holds {path})")]
     Locked {
-        /// The lock file.
+        /// The locked directory or file.
+        path: PathBuf,
+    },
+    /// The runtime directory exists but is not a directory that only this user may enter.
+    #[error(
+        "{path} is not a directory of this user that only this user may enter; remove it, then start again"
+    )]
+    UnsafeRuntimeDirectory {
+        /// The runtime directory.
         path: PathBuf,
     },
     /// The records file is not valid JSON of the expected shape.
@@ -110,7 +120,52 @@ pub fn data_directory() -> Result<PathBuf, RecordsError> {
     Ok(directory)
 }
 
-/// Takes the lock that keeps two `gh-runner up` runs on one machine apart.
+/// Returns the directory of the running `gh-runner up`'s lock and of the socket `gh-runner ps`
+/// reads, creating it.
+///
+/// It is `gh-runner-<effective user id>` in the sticky system temporary directory,
+/// `/tmp`, or `/private/tmp` on macOS, whose entries no other user may rename or remove.
+/// A directory already there is used only when it is a real directory, not a link, that this
+/// user owns and only this user may enter, so no other user can reach the socket or swap the
+/// directory.
+///
+/// # Errors
+///
+/// Returns [`RecordsError::UnsafeRuntimeDirectory`] when the directory exists but is not such
+/// a directory, and [`RecordsError::Io`] when it cannot be created or inspected.
+#[cfg(unix)]
+pub(crate) fn runtime_directory() -> Result<PathBuf, RecordsError> {
+    let temporary = if cfg!(target_os = "macos") {
+        "/private/tmp"
+    } else {
+        "/tmp"
+    };
+    runtime_directory_in(Path::new(temporary))
+}
+
+/// Returns the runtime directory of this user in `temporary`, as [`runtime_directory`] does.
+#[cfg(unix)]
+fn runtime_directory_in(temporary: &Path) -> Result<PathBuf, RecordsError> {
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+
+    let uid = rustix::process::geteuid().as_raw();
+    let path = temporary.join(format!("gh-runner-{uid}"));
+    match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(source) => return Err(RecordsError::Io { path, source }),
+    }
+    // The checks apply to a directory just created too, as a umask can narrow its mode.
+    let metadata = std::fs::symlink_metadata(&path).map_err(io_error(&path))?;
+    if metadata.file_type().is_dir() && metadata.uid() == uid && metadata.mode() & 0o777 == 0o700 {
+        Ok(path)
+    } else {
+        Err(RecordsError::UnsafeRuntimeDirectory { path })
+    }
+}
+
+/// Takes the lock that keeps two `gh-runner up` runs on one data directory apart, on the file
+/// `lock` in it, so its cleanup records have one writer.
 ///
 /// The lock lasts as long as the returned file is open.
 pub(crate) fn lock(data_directory: &Path) -> Result<File, RecordsError> {
@@ -121,6 +176,23 @@ pub(crate) fn lock(data_directory: &Path) -> Result<File, RecordsError> {
         .write(true)
         .open(&path)
         .map_err(io_error(&path))?;
+    try_lock(file, path)
+}
+
+/// Takes the lock on `runtime_directory` that keeps two `gh-runner up` runs of one user from
+/// serving its socket at once.
+///
+/// The lock is on the directory itself, not on a file in it: a cleaner of old temporary files,
+/// such as systemd-tmpfiles, leaves a locked directory alone, and macOS removes old regular
+/// files but no directory that still holds the socket.
+/// The lock lasts as long as the returned file is open.
+#[cfg(unix)]
+pub(crate) fn lock_runtime(runtime_directory: &Path) -> Result<File, RecordsError> {
+    let file = File::open(runtime_directory).map_err(io_error(runtime_directory))?;
+    try_lock(file, runtime_directory.to_owned())
+}
+
+fn try_lock(file: File, path: PathBuf) -> Result<File, RecordsError> {
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(std::fs::TryLockError::WouldBlock) => Err(RecordsError::Locked { path }),
@@ -154,6 +226,10 @@ impl Records {
 
     pub(crate) fn registrations(&self) -> Vec<RegistrationRecord> {
         self.state.lock().registrations.clone()
+    }
+
+    pub(crate) fn registration_count(&self) -> usize {
+        self.state.lock().registrations.len()
     }
 
     pub(crate) fn has_vm(&self, name: &str) -> bool {
@@ -246,6 +322,8 @@ impl Records {
 #[cfg(test)]
 mod tests {
     use super::{Records, RecordsError, RegistrationRecord, VmRecord, lock};
+    #[cfg(unix)]
+    use super::{lock_runtime, runtime_directory_in};
     use crate::config::ProviderKind;
     use crate::github::{Repository, RepositoryId};
     use googletest::prelude::*;
@@ -313,5 +391,70 @@ mod tests {
         );
         drop(held);
         assert!(lock(directory.path()).is_ok());
+    }
+
+    /// A second `up` on the same data directory is refused even when it uses another runtime
+    /// directory, as under `sudo` with the user's state directory, so the records keep one
+    /// writer.
+    #[cfg(unix)]
+    #[test]
+    fn the_data_directory_lock_holds_across_runtime_directories() {
+        let data = tempfile::tempdir().unwrap();
+        let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let held = [
+            lock(data.path()).unwrap(),
+            lock_runtime(first.path()).unwrap(),
+        ];
+
+        // The other runtime directory is free, the data directory is not.
+        let runtime = lock_runtime(second.path()).unwrap();
+        assert_that!(
+            lock(data.path()),
+            err(matches_pattern!(RecordsError::Locked { .. }))
+        );
+        // The same runtime directory is refused too.
+        assert_that!(
+            lock_runtime(first.path()),
+            err(matches_pattern!(RecordsError::Locked { .. }))
+        );
+        drop((held, runtime));
+    }
+
+    /// The runtime directory is created owner-only, and an entry of that name is refused
+    /// when it is a link, even to a fitting directory, or a directory others may enter.
+    #[cfg(unix)]
+    #[test]
+    fn the_runtime_directory_is_this_users_alone() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temporary = tempfile::tempdir().unwrap();
+        let path = runtime_directory_in(temporary.path()).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        // A second call reuses it.
+        assert_eq!(runtime_directory_in(temporary.path()).unwrap(), path);
+
+        // A link planted in its place, to a directory that would otherwise pass
+        let elsewhere = tempfile::tempdir().unwrap();
+        let target = runtime_directory_in(elsewhere.path()).unwrap();
+        std::fs::remove_dir(&path).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert_that!(
+            runtime_directory_in(temporary.path()),
+            err(matches_pattern!(
+                RecordsError::UnsafeRuntimeDirectory { .. }
+            ))
+        );
+
+        // A directory of the wrong mode
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_that!(
+            runtime_directory_in(temporary.path()),
+            err(matches_pattern!(
+                RecordsError::UnsafeRuntimeDirectory { .. }
+            ))
+        );
     }
 }
