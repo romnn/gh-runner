@@ -9,8 +9,7 @@
 <p align="center">
   <a href="#install">Install</a> ·
   <a href="#example">Example</a> ·
-  <a href="#configuration">Configuration</a> ·
-  <a href="#limits">Limits</a>
+  <a href="#configuration">Configuration</a>
 </p>
 
 <p align="center">
@@ -27,8 +26,11 @@
 
 **Not for**
 
-- public repositories, which gh-runner refuses
-- a shared runner service or a fleet of machines: it runs on one machine, while `gh-runner up` runs
+- runners at scale: many machines, cloud provisioning and autoscaling, which
+  [GARM](https://github.com/cloudbase/garm) and
+  [actions-runner-controller](https://github.com/actions/actions-runner-controller) do
+- public repositories: a pull request from a fork could run its code on the machine, so gh-runner
+  refuses them
 - GPU jobs: the VMs have no GPU
 - a quick try: the first base image takes one to several hours to build
 
@@ -40,11 +42,16 @@ gh extension install romnn/gh-runner    # also available as `gh runner`
 cargo install gh-runner
 ```
 
+gh-runner uses the `gh` login, or `GH_TOKEN`. Linux and Windows VMs need a Linux host with
+[incus](https://linuxcontainers.org/incus/); macOS VMs need a Mac with
+[tart](https://tart.run), which runs at most two at a time. Building base images also needs
+[packer](https://developer.hashicorp.com/packer).
+
 ## Example
 
 A build needs 32 CPUs and 64 GiB of memory, more than GitHub's standard runners have.
 
-Build a base image once:
+Build a base image once, which takes tens of gigabytes:
 
 ```bash
 gh-runner image build ubuntu22
@@ -74,15 +81,12 @@ Ctrl-C stops gh-runner and removes what it started.
 
 ```console
 $ gh-runner up
-runs-on: ubuntu22-32c-64g  (incus image gh-runner/ubuntu22, 32 CPUs, 64GiB memory)
 serving owner/app, runs-on: ubuntu22-32c-64g
 waiting for queued jobs; press Ctrl-C to stop
 gh-runner-host-ubuntu22-32c-64g-n2l5owzhhwe1: launched at 10.144.119.184
-gh-runner-host-ubuntu22-32c-64g-n2l5owzhhwe1: registered in owner/app as runner 13
 gh-runner-host-ubuntu22-32c-64g-n2l5owzhhwe1: job started
 gh-runner-host-ubuntu22-32c-64g-n2l5owzhhwe1: job finished
 gh-runner-host-ubuntu22-32c-64g-n2l5owzhhwe1: VM deleted
-gh-runner-host-ubuntu22-32c-64g-n2l5owzhhwe1: runner registration deleted
 ```
 
 ## Configuration
@@ -118,14 +122,6 @@ memory = "8GiB"
 - `*` means every repository the `gh` login administers, `owner/*` those of one user or
   organization. New repositories are picked up while gh-runner runs.
 - VMs run side by side while their CPUs and memory fit the budgets.
-
-## Limits
-
-- Linux and Windows VMs need a Linux host with incus. macOS VMs need a Mac with tart, which runs at
-  most two at a time.
-- Base images take tens of gigabytes each; `ubuntu22` is about 27 GB.
-- gh-runner stops when a repository it serves turns public, since a pull request from a fork could
-  then run code on the machine.
 
 <details>
 <summary>Using other images</summary>
