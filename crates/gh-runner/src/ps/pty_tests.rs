@@ -224,12 +224,12 @@ fn read(runtime: &tokio::runtime::Runtime, socket: &Path) -> Result<Snapshot, Ps
 /// terminal is gone.
 fn write_settings(directory: &Path, name: &str) {
     if let Ok(settings) = rustix::termios::tcgetattr(io::stdin()) {
+        // Darwin sets `PENDIN` itself when canonical mode comes back on with input pending, so
+        // it says nothing about what the viewer restored.
+        let local_modes = settings.local_modes - rustix::termios::LocalModes::PENDIN;
         let text = format!(
             "input modes {:?}\noutput modes {:?}\ncontrol modes {:?}\nlocal modes {:?}\n",
-            settings.input_modes,
-            settings.output_modes,
-            settings.control_modes,
-            settings.local_modes
+            settings.input_modes, settings.output_modes, settings.control_modes, local_modes
         );
         std::fs::write(directory.join(name), text).unwrap();
     }
