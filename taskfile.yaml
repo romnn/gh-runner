@@ -140,15 +140,18 @@ tasks:
         requires:
             vars: [GORELEASER_ARGS]
         cmds:
-            # The image ships zig, cargo-zigbuild, rust and every release target; only goreleaser
-            # is missing. safe.directory: the bind-mounted repo is owned by another uid.
+            # The image ships zig and cargo-zigbuild but not goreleaser, and its Rust lags stable:
+            # rustup installs the current stable over it, and goreleaser adds the release targets.
+            # safe.directory: the bind-mounted repo is owned by another uid.
             - >-
                 docker run --rm -e GITHUB_TOKEN -e TAP_GITHUB_TOKEN -e "HOST_UID=$(id -u)" -e
                 "HOST_GID=$(id -g)" {{.DOCKER_ENV}} -v "${PWD}:/workspace" -w /workspace
                 {{.ZIGBUILD_IMAGE}} bash -euo pipefail -c ' fix_perms() { for d in target
                 goreleaser-dist; do [ -e "$d" ] && chown -R "${HOST_UID}:${HOST_GID}" "$d" || true;
                 done; }; trap fix_perms EXIT; case "$(uname -m)" in x86_64) arch=x86_64 ;;
-                aarch64|arm64) arch=arm64 ;; *) echo "unsupported arch" >&2; exit 1 ;; esac; curl
+                aarch64|arm64) arch=arm64 ;; *) echo "unsupported arch" >&2; exit 1 ;; esac; rustup
+                toolchain install stable --profile minimal --no-self-update; rustup default stable;
+                curl
                 -sSfL
                 "https://github.com/goreleaser/goreleaser/releases/download/v{{.GORELEASER_VERSION}}/goreleaser_Linux_${arch}.tar.gz"
                 | tar -xz -C /usr/local/bin goreleaser; git config --global --add safe.directory
