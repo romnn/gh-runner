@@ -8,11 +8,6 @@
 
 Run the GitHub Actions jobs of your private repositories in fresh VMs on your own machine.
 
-Your release build takes five hours on GitHub's 2-vCPU runners and runs out of disk, while your
-workstation has 48 threads sitting idle. Start `gh-runner up`, set `runs-on: ubuntu22-32c-16g`,
-and the job runs in a new VM on your machine in a fraction of the time. Press Ctrl-C when you are
-done.
-
 **Good for**
 
 - one developer and a few jobs at a time
