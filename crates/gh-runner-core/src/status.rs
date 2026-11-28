@@ -83,8 +83,8 @@ impl Status {
                 .collect(),
             reserved_cpus: self.reserved_cpus,
             cpu_budget: self.cpu_budget,
-            reserved_memory: self.reserved_memory,
-            memory_budget: self.memory_budget,
+            reserved_memory_bytes: self.reserved_memory.bytes(),
+            memory_budget_bytes: self.memory_budget.bytes(),
             queue: self
                 .queue
                 .iter()
@@ -95,14 +95,18 @@ impl Status {
                     read_age_secs: queue.read_at.map(seconds_since),
                 })
                 .collect(),
-            rate_limit: self.rate_limit.map(|rate_limit| RateLimitSnapshot {
-                remaining: rate_limit.remaining,
-                resets_in_secs: rate_limit
-                    .resets_at
-                    .saturating_duration_since(now)
-                    .as_secs(),
-                paused: rate_limit.paused,
-            }),
+            // A limit that has reset no longer holds, whatever it said.
+            rate_limit: self
+                .rate_limit
+                .filter(|rate_limit| rate_limit.resets_at > now)
+                .map(|rate_limit| RateLimitSnapshot {
+                    remaining: rate_limit.remaining,
+                    resets_in_secs: rate_limit
+                        .resets_at
+                        .saturating_duration_since(now)
+                        .as_secs(),
+                    paused: rate_limit.paused,
+                }),
             messages,
         }
     }
@@ -194,10 +198,10 @@ pub struct Snapshot {
     pub reserved_cpus: u64,
     /// The CPUs all VMs together may use.
     pub cpu_budget: u64,
-    /// The memory the VMs' reservations hold.
-    pub reserved_memory: Size,
-    /// The memory all VMs together may use.
-    pub memory_budget: Size,
+    /// The memory the VMs' reservations hold, in bytes.
+    pub reserved_memory_bytes: u64,
+    /// The memory all VMs together may use, in bytes.
+    pub memory_budget_bytes: u64,
     /// The queued jobs per runner label, in the order of the config, while `up` serves.
     pub queue: Vec<QueueSnapshot>,
     /// The GitHub rate limit, once a response reported it and until it resets.
@@ -291,7 +295,10 @@ impl Snapshot {
     pub fn reserved_text(&self) -> String {
         format!(
             "{} of {} CPUs, {} of {} memory",
-            self.reserved_cpus, self.cpu_budget, self.reserved_memory, self.memory_budget
+            self.reserved_cpus,
+            self.cpu_budget,
+            Size::from_bytes(self.reserved_memory_bytes),
+            Size::from_bytes(self.memory_budget_bytes)
         )
     }
 
@@ -405,7 +412,8 @@ mod tests {
             reserved_cpus: 4,
             cpu_budget: 16,
             reserved_memory: "8GiB".parse().unwrap(),
-            memory_budget: "32GiB".parse().unwrap(),
+            // A decimal budget, which is not a whole number of MiB
+            memory_budget: "34GB".parse().unwrap(),
             queue: vec![
                 LabelQueue {
                     label: label("a"),
@@ -436,7 +444,7 @@ mod tests {
         let snapshot = status(now).snapshot(Vec::new(), now);
         assert_eq!(
             snapshot.reserved_text(),
-            "4 of 16 CPUs, 8GiB of 32GiB memory"
+            "4 of 16 CPUs, 8GiB of 32424MiB memory"
         );
         assert_eq!(snapshot.queue[0].text(), "a-4c-8g 2 (read 1m ago, partial)");
         assert_eq!(snapshot.queue[1].text(), "b-4c-8g not read yet");
@@ -466,6 +474,21 @@ mod tests {
         }];
         let snapshot = status(now).snapshot(messages, now);
         let json = serde_json::to_string(&snapshot).unwrap();
-        assert_eq!(serde_json::from_str::<Snapshot>(&json).unwrap(), snapshot);
+        let decoded = serde_json::from_str::<Snapshot>(&json).unwrap();
+        assert_eq!(decoded, snapshot);
+        assert_eq!(decoded.memory_budget_bytes, 34_000_000_000);
+    }
+
+    /// A rate limit that has reset is left out of the snapshot.
+    #[test]
+    fn a_reset_rate_limit_is_left_out() {
+        let now = Instant::now();
+        let mut status = status(now);
+        status.rate_limit = Some(RateLimitStatus {
+            remaining: 0,
+            resets_at: now - Duration::from_secs(1),
+            paused: true,
+        });
+        assert_eq!(status.snapshot(Vec::new(), now).rate_limit, None);
     }
 }

@@ -35,8 +35,8 @@ Every message of the session goes through one reporter, which prints it as `up` 
 keeps the latest 200.
 `up` never changes terminal modes.
 
-`up` listens for SIGINT and SIGTERM before any other work, the `gh auth token` lookup
-included, so a first signal cancels that lookup and kills `gh`.
+`up` reads its config, then listens for SIGINT and SIGTERM before it does anything else, the
+`gh auth token` lookup included, so a first signal cancels that lookup and kills `gh`.
 Once the scheduler runs, the first signal stops it, including its first listing of the
 repositories, and a later one exits at once without writing anything first.
 
@@ -65,10 +65,11 @@ Each read checks the runtime directory again.
 `gh-runner ps` prints one snapshot as text.
 `gh-runner ps --watch` is a dashboard in a process of its own, which reads a snapshot every
 second and replaces the one it shows with each answer.
-It starts only when its input and output are the same terminal and it is in that terminal's
-foreground.
+It starts only when its input and output are its controlling terminal, under any name such as
+`/dev/tty`, and it is in that terminal's foreground, which it checks again right before it
+takes the terminal.
 It takes the terminal in raw mode on the alternate screen, where Ctrl-C, Ctrl-Z and Ctrl-S
-arrive as keys; `q`, Esc or Ctrl-C quit it, and so do SIGINT, SIGTERM, SIGHUP and a hangup of
+arrive as keys; `q` or Ctrl-C quit it, and so do SIGINT, SIGTERM, SIGHUP and a hangup of
 the terminal.
 A SIGTSTP from outside restores the terminal before the viewer stops.
 It restores the terminal on every way out, a failed setup and a panic included, as far as the

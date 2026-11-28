@@ -141,21 +141,28 @@ pub(crate) fn draw(frame: &mut Frame, snapshot: Option<&Snapshot>, notice: Optio
         .borders(Borders::TOP)
         .border_style(dim)
         .title(Span::styled(" messages ", bold));
-    let shown = usize::from(block.inner(log).height);
-    let messages = &status.messages;
-    let lines: Vec<Line> = messages
+    // The newest lines that fit, oldest first; a message of several lines takes a row each.
+    let lines: Vec<Line> = status
+        .messages
         .iter()
-        .skip(messages.len().saturating_sub(shown))
-        .map(|message| {
+        .flat_map(|message| {
             let style = if message.error {
                 Style::new().fg(Color::Red)
             } else {
                 Style::new()
             };
-            Line::styled(message.text.as_str(), style)
+            message
+                .text
+                .lines()
+                .map(move |line| Line::styled(line, style))
         })
         .collect();
-    frame.render_widget(Paragraph::new(lines).block(block), log);
+    let shown = usize::from(block.inner(log).height);
+    let newest = lines.len().saturating_sub(shown);
+    frame.render_widget(
+        Paragraph::new(lines.get(newest..).unwrap_or_default().to_vec()).block(block),
+        log,
+    );
 }
 
 /// Returns the title: `notice` when there is one, else `stage`, and the keys that quit.
@@ -321,8 +328,8 @@ mod tests {
             }],
             reserved_cpus: 16,
             cpu_budget: 48,
-            reserved_memory: "16GiB".parse().unwrap(),
-            memory_budget: "64GiB".parse().unwrap(),
+            reserved_memory_bytes: 16 << 30,
+            memory_budget_bytes: 64 << 30,
             queue: vec![QueueSnapshot {
                 label: "ubuntu22-16c-16g".to_owned(),
                 queued: 1,
@@ -391,19 +398,16 @@ mod tests {
     /// first.
     #[test]
     fn a_missing_answer_replaces_the_stage() {
-        let notice = "no `gh-runner up` answers (last status 5s ago)";
+        let notice = "no answer, last status 5s ago";
         let screen = drawn(Some(&serving()), Some(notice), 96, 14);
         assert_eq!(
             screen[0],
-            "gh-runner up  no `gh-runner up` answers (last status 5s ago)  q quits"
+            "gh-runner up  no answer, last status 5s ago  q quits"
         );
         assert_eq!(screen[1], "reserved  16 of 48 CPUs, 16GiB of 64GiB memory");
 
-        let screen = drawn(None, Some("no `gh-runner up` answers"), 96, 14);
-        assert_eq!(
-            screen[0],
-            "gh-runner up  no `gh-runner up` answers  q quits"
-        );
+        let screen = drawn(None, Some("no answer"), 96, 14);
+        assert_eq!(screen[0], "gh-runner up  no answer  q quits");
         assert!(screen[1..].iter().all(String::is_empty), "{screen:#?}");
     }
 
@@ -453,5 +457,35 @@ mod tests {
                     == "3 more VMs, 5 more labels, cells cut short; `gh-runner ps` shows all"),
             "{screen:#?}"
         );
+    }
+
+    /// With more messages than its rows, the pane shows the newest that fit, oldest first, and
+    /// a message of several lines takes a row for each.
+    #[test]
+    fn shows_the_newest_messages_that_fit() {
+        let mut snapshot = serving();
+        snapshot.messages = (0..29)
+            .map(|number| Message {
+                text: format!("message {number}"),
+                error: false,
+            })
+            .collect();
+        snapshot.messages.push(Message {
+            text: "message 29\nmessage 30".to_owned(),
+            error: true,
+        });
+
+        let screen = drawn(Some(&snapshot), None, 120, 22);
+
+        let messages: Vec<&String> = screen
+            .iter()
+            .skip_while(|row| !row.starts_with(" messages "))
+            .skip(1)
+            .collect();
+        let expected: Vec<String> = (31 - messages.len()..31)
+            .map(|number| format!("message {number}"))
+            .collect();
+        assert!(messages.len() > 1, "{screen:#?}");
+        assert_eq!(messages, expected.iter().collect::<Vec<_>>(), "{screen:#?}");
     }
 }

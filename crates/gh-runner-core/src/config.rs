@@ -200,10 +200,8 @@ impl fmt::Display for Label {
 /// An amount of memory or disk, in bytes.
 ///
 /// In TOML, a size is a string such as `"16GiB"`.
-#[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, Deserialize,
-)]
-#[serde(try_from = "String", into = "String")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[serde(try_from = "String")]
 pub struct Size(u64);
 
 impl Size {
@@ -263,12 +261,6 @@ impl TryFrom<String> for Size {
 
     fn try_from(input: String) -> Result<Self, Self::Error> {
         input.parse()
-    }
-}
-
-impl From<Size> for String {
-    fn from(size: Size) -> Self {
-        size.to_string()
     }
 }
 

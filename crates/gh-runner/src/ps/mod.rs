@@ -76,7 +76,7 @@ pub(crate) fn render(snapshot: &Snapshot) -> String {
     text
 }
 
-/// Shows the status of this user's running `gh-runner up` in a dashboard until `q`, Esc or
+/// Shows the status of this user's running `gh-runner up` in a dashboard until `q` or
 /// Ctrl-C, a SIGINT, SIGTERM or SIGHUP, or a hangup of the terminal.
 ///
 /// A SIGTSTP from outside restores the terminal and stops the process, which ends once
@@ -96,6 +96,9 @@ fn watch_with(mut read: impl FnMut() -> Result<Snapshot, PsError>) -> eyre::Resu
         first => first,
     };
     let signals = Signals::register().wrap_err("failed to listen for signals")?;
+    // The read may have taken a second, in which the viewer can have been stopped and continued
+    // in the background; from here on, a stop is a signal it handles.
+    check_terminal()?;
     let screen = Screen::enter(ratatui::try_init).wrap_err("failed to set up the terminal")?;
     if show(screen, &signals, first, read)? == Leave::Stop {
         signal_hook::low_level::emulate_default_handler(signal_hook::consts::SIGTSTP)
@@ -104,21 +107,22 @@ fn watch_with(mut read: impl FnMut() -> Result<Snapshot, PsError>) -> eyre::Resu
     Ok(())
 }
 
-/// Fails unless standard input and output are the same terminal and this process is in its
-/// foreground, so the viewer changes no terminal it does not own.
+/// Fails unless standard input and output are this process's controlling terminal, under any
+/// of its names such as `/dev/tty`, and this process is in its foreground, so the viewer
+/// changes no terminal it does not own.
 fn check_terminal() -> eyre::Result<()> {
-    use rustix::termios::{isatty, tcgetpgrp};
+    use rustix::termios::tcgetpgrp;
 
-    let (input, output) = (io::stdin(), io::stdout());
-    let same = isatty(&input)
-        && isatty(&output)
-        && rustix::fs::fstat(&input)?.st_rdev == rustix::fs::fstat(&output)?.st_rdev;
+    // Only the controlling terminal has a foreground process group to report.
+    let (input, output) = (tcgetpgrp(io::stdin()), tcgetpgrp(io::stdout()));
+    let (Ok(input), Ok(output)) = (input, output) else {
+        eyre::bail!(
+            "`gh-runner ps --watch` needs its terminal for its input and output; `gh-runner ps` prints the status once"
+        );
+    };
+    let group = rustix::process::getpgrp();
     eyre::ensure!(
-        same,
-        "`gh-runner ps --watch` needs a terminal for its input and output; `gh-runner ps` prints the status once"
-    );
-    eyre::ensure!(
-        tcgetpgrp(&input)? == rustix::process::getpgrp(),
+        input == group && output == group,
         "`gh-runner ps --watch` runs only in the foreground of its terminal"
     );
     Ok(())
@@ -212,7 +216,7 @@ struct View {
     /// The latest answer and when it came.
     latest: Option<(Snapshot, Instant)>,
     /// Why the latest read got no answer, if it did not.
-    failure: Option<String>,
+    failure: Option<&'static str>,
 }
 
 impl View {
@@ -222,19 +226,17 @@ impl View {
                 self.latest = Some((snapshot, Instant::now()));
                 self.failure = None;
             }
-            Err(err) => self.failure = Some(err.to_string()),
+            Err(err) => self.failure = Some(err.reason()),
         }
     }
 
-    /// Describes the failure of the latest read, with the age of the latest answer.
+    /// Describes the failure of the latest read and the age of the latest answer, short enough
+    /// for the title of an 80-column screen.
     fn notice(&self) -> Option<String> {
-        let failure = self.failure.as_ref()?;
+        let failure = self.failure?;
         Some(match &self.latest {
-            Some((_, at)) => format!(
-                "{failure} (last status {} ago)",
-                age(at.elapsed().as_secs())
-            ),
-            None => failure.clone(),
+            Some((_, at)) => format!("{failure}, last status {} ago", age(at.elapsed().as_secs())),
+            None => failure.to_owned(),
         })
     }
 }
@@ -281,7 +283,10 @@ fn show(
 }
 
 /// Waits up to `timeout` for keys on standard input and returns whether they quit the viewer,
-/// as `q`, Esc and Ctrl-C do, or the terminal hung up.
+/// as `q` and Ctrl-C do, or the terminal hung up.
+///
+/// Both keys are single bytes, so no read can split them; Esc is no quit key, as it starts the
+/// sequences of other keys, which can arrive split across reads.
 ///
 /// It waits on the terminal itself, which reports a hangup, where a read loop that takes an
 /// empty read for no input would spin.
@@ -289,7 +294,6 @@ fn quit_key(timeout: Duration) -> io::Result<bool> {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
     use rustix::io::Errno;
 
-    const ESCAPE: u8 = 0x1b;
     const CTRL_C: u8 = 0x03;
 
     let input = io::stdin();
@@ -310,8 +314,7 @@ fn quit_key(timeout: Duration) -> io::Result<bool> {
         Ok(0) => Ok(true),
         Ok(count) => {
             let keys = keys.get(..count).unwrap_or_default();
-            // A lone escape is the key; the escape sequences of other keys come in one read.
-            Ok(keys.contains(&b'q') || keys.contains(&CTRL_C) || keys == [ESCAPE])
+            Ok(keys.contains(&b'q') || keys.contains(&CTRL_C))
         }
         Err(Errno::INTR | Errno::AGAIN) => Ok(false),
         Err(err) => Err(err.into()),
@@ -323,4 +326,49 @@ fn runtime() -> eyre::Result<tokio::runtime::Runtime> {
         .enable_all()
         .build()
         .wrap_err("failed to start the async runtime")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::View;
+    use gh_runner_core::ps::PsError;
+    use gh_runner_core::status::{Snapshot, Stage};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use std::time::Duration;
+
+    /// The notice of an `up` that stopped answering fits an 80-column title with its age,
+    /// however long the socket's path.
+    #[test]
+    fn a_notice_fits_an_80_column_title() {
+        let mut view = View::default();
+        let snapshot = Snapshot {
+            stage: Stage::Serving,
+            ..Snapshot::default()
+        };
+        view.update(Ok(snapshot));
+        if let Some((_, at)) = &mut view.latest {
+            *at -= Duration::from_secs(12);
+        }
+        let path = "/private/var/folders/x8/a-long-temporary-directory/T/gh-runner-501/ps.sock";
+        view.update(Err(PsError::TimedOut { path: path.into() }));
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 14)).unwrap();
+        let notice = view.notice();
+        terminal
+            .draw(|frame| {
+                let snapshot = view.latest.as_ref().map(|(snapshot, _)| snapshot);
+                crate::dashboard::draw(frame, snapshot, notice.as_deref());
+            })
+            .unwrap();
+
+        let title: String = terminal.backend().buffer().content()[..80]
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        assert_eq!(
+            title.trim_end(),
+            "gh-runner up  no answer in time, last status 12s ago  q quits"
+        );
+    }
 }

@@ -73,6 +73,22 @@ pub enum PsError {
     },
 }
 
+impl PsError {
+    /// Says in a few words, without the socket's path, why `gh-runner up` gave no status, for
+    /// a notice next to its name that must fit one line.
+    #[must_use]
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Self::RuntimeDirectory(_) => "unusable runtime directory",
+            Self::Connect { .. } => "no answer",
+            Self::Read { .. } => "reading failed",
+            Self::TimedOut { .. } => "no answer in time",
+            Self::Incomplete { .. } => "incomplete answer",
+            Self::Invalid { .. } => "invalid answer, maybe from another version",
+        }
+    }
+}
+
 /// Asks this user's running `gh-runner up` for its status, connecting and reading within
 /// `deadline`.
 ///
@@ -91,11 +107,7 @@ pub async fn read(deadline: Duration) -> Result<Snapshot, PsError> {
 
 /// Asks the `gh-runner up` whose socket is in `runtime_directory` for its status, as
 /// [`read`] does, without checking the directory, which the caller vouches for.
-///
-/// # Errors
-///
-/// Returns the errors of [`read`] other than [`PsError::RuntimeDirectory`].
-pub async fn read_from(runtime_directory: &Path, deadline: Duration) -> Result<Snapshot, PsError> {
+async fn read_from(runtime_directory: &Path, deadline: Duration) -> Result<Snapshot, PsError> {
     use tokio::io::AsyncReadExt as _;
 
     let path = socket(runtime_directory);
@@ -134,8 +146,7 @@ fn decode(path: PathBuf, reply: &[u8]) -> Result<Snapshot, PsError> {
 }
 
 /// Returns the path of the socket in `runtime_directory`.
-#[must_use]
-pub fn socket(runtime_directory: &Path) -> PathBuf {
+pub(crate) fn socket(runtime_directory: &Path) -> PathBuf {
     runtime_directory.join("ps.sock")
 }
 
@@ -342,16 +353,34 @@ mod tests {
         let started = std::time::Instant::now();
         let snapshot = read_from(directory.path(), DEADLINE).await.unwrap();
         assert_eq!(snapshot.messages.len(), 200);
-        assert!(started.elapsed() < WRITE_TIMEOUT + Duration::from_millis(500));
+        // It waited for the stalled write to give up, which shows the write did stall.
+        let waited = started.elapsed();
+        assert!(
+            waited + Duration::from_millis(300) > WRITE_TIMEOUT,
+            "{waited:?}"
+        );
+        assert!(
+            waited < WRITE_TIMEOUT + Duration::from_millis(500),
+            "{waited:?}"
+        );
 
         // A second stalled client, and the endpoint dropped while its write is pending
-        let _second = tokio::net::UnixStream::connect(socket(directory.path()))
+        let mut second = tokio::net::UnixStream::connect(socket(directory.path()))
             .await
             .unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
         let started = std::time::Instant::now();
         drop(endpoint);
         assert!(started.elapsed() < Duration::from_millis(100));
+        // The pending client's connection is closed: it reads what was written, then the end.
+        let mut partial = Vec::new();
+        let closed = tokio::time::timeout(
+            Duration::from_secs(1),
+            tokio::io::AsyncReadExt::read_to_end(&mut second, &mut partial),
+        )
+        .await;
+        assert!(matches!(closed, Ok(Ok(_))), "{closed:?}");
+        assert!(serde_json::from_slice::<crate::status::Snapshot>(&partial).is_err());
         drop(stalled);
     }
 }

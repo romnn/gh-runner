@@ -760,7 +760,7 @@ pub(crate) mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::{mpsc, watch};
 
-    fn config(name: &str, cpus: u32, memory: &str) -> Config {
+    pub(crate) fn config(name: &str, cpus: u32, memory: &str) -> Config {
         Config::parse(
             &format!(
                 "[[runners]]\nrepositories = [\"o/r\"]\nprovider = \"incus\"\nimage = \"i\"\n\
@@ -807,17 +807,13 @@ pub(crate) mod tests {
     /// when told to.
     #[derive(Default)]
     pub(crate) struct FakeProvider {
-        pub(crate) launched: Arc<Mutex<Vec<String>>>,
         pub(crate) destroyed: Arc<Mutex<Vec<String>>>,
         pub(crate) fail_destroy: bool,
     }
 
     impl Provider for FakeProvider {
-        fn launch<'a>(&'a self, vm: &'a VmSpec) -> BoxFuture<'a, Result<Vm, LaunchError>> {
-            Box::pin(async move {
-                self.launched.lock().push(vm.name.clone());
-                Err(LaunchError::NoCapacity)
-            })
+        fn launch<'a>(&'a self, _vm: &'a VmSpec) -> BoxFuture<'a, Result<Vm, LaunchError>> {
+            Box::pin(async { Err(LaunchError::NoCapacity) })
         }
 
         fn destroy<'a>(

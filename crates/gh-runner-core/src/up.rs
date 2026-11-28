@@ -17,6 +17,7 @@ use crate::scope::{Counted, Next, STALE_LISTING, Scope};
 use crate::ssh::{Ssh, SshError};
 use crate::status::{Phase, Stage, Status, VmStatus};
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -152,19 +153,42 @@ pub async fn up(
     let Some(token) = token else {
         return Ok(());
     };
-
-    // Startup
     let data_directory = records::data_directory()?;
-    // Each lock sits beside what it guards: the data directory's the cleanup records, the
-    // runtime directory's the socket of `gh-runner ps`, which it replaces when stale.
-    let _records_lock = records::lock(&data_directory)?;
     #[cfg(unix)]
     let runtime_directory = records::runtime_directory()?;
+    run(
+        config,
+        providers,
+        token,
+        reporter,
+        &shutdown,
+        &data_directory,
+        #[cfg(unix)]
+        &runtime_directory,
+    )
+    .await
+}
+
+/// Runs `up` once it has its token, until `shutdown` is set, with its files in
+/// `data_directory` and, on Unix, its lock and socket in `runtime_directory`.
+async fn run(
+    config: Config,
+    providers: Providers,
+    token: String,
+    reporter: Arc<Reporter>,
+    shutdown: &watch::Sender<bool>,
+    data_directory: &Path,
+    #[cfg(unix)] runtime_directory: &Path,
+) -> Result<(), UpError> {
+    // Startup
+    // Each lock sits beside what it guards: the data directory's the cleanup records, the
+    // runtime directory's the socket of `gh-runner ps`, which it replaces when stale.
+    let _records_lock = records::lock(data_directory)?;
     #[cfg(unix)]
-    let _runtime_lock = records::lock_runtime(&runtime_directory)?;
+    let _runtime_lock = records::lock_runtime(runtime_directory)?;
     #[cfg(unix)]
-    let endpoint = ps::serve(&runtime_directory, &reporter).map_err(|source| UpError::Endpoint {
-        path: ps::socket(&runtime_directory),
+    let endpoint = ps::serve(runtime_directory, &reporter).map_err(|source| UpError::Endpoint {
+        path: ps::socket(runtime_directory),
         source,
     });
     let logs = data_directory.join("logs");
@@ -175,7 +199,7 @@ pub async fn up(
     // The key's lock can wait for an `image build` that writes the key, which must not hold up
     // the runtime that also takes the interrupts.
     let ssh = tokio::task::spawn_blocking({
-        let data_directory = data_directory.clone();
+        let data_directory = data_directory.to_owned();
         move || Ssh::prepare(&data_directory)
     })
     .await
@@ -183,9 +207,9 @@ pub async fn up(
     let context = Arc::new(Context {
         providers,
         github: GitHub::new(token)?,
-        records: Records::load(&data_directory)?,
+        records: Records::load(data_directory)?,
         ssh,
-        packages: Packages::new(&data_directory),
+        packages: Packages::new(data_directory),
         host: sysinfo::System::host_name().unwrap_or_default(),
         logs,
         config,
@@ -196,10 +220,12 @@ pub async fn up(
         context.ssh.public_key_path().display()
     ));
 
-    #[cfg(unix)]
-    let _endpoint = recover(&context, endpoint).await?;
-    #[cfg(not(unix))]
+    // A socket that cannot be bound keeps `up` from admitting anything, but not from the
+    // cleanup a crash left, which would otherwise never run while the socket's path stays
+    // unusable.
     delete_leftovers(&context).await?;
+    #[cfg(unix)]
+    let _endpoint = endpoint?;
     publish(&context, Stage::Starting, Vec::new());
 
     for kind in &context.config.runners {
@@ -234,7 +260,7 @@ pub async fn up(
         context
             .reporter
             .print("waiting for queued jobs; press Ctrl-C to stop");
-        let stopped = admit_until_shutdown(&context, &shutdown, scope).await;
+        let stopped = admit_until_shutdown(&context, shutdown, scope).await;
         resolve_registrations(&context).await;
         stopped
     } else {
@@ -270,20 +296,6 @@ fn report_leftovers(context: &Context, stopped: Result<(), UpError>) -> Result<(
     } else {
         Err(UpError::Leftovers { count })
     }
-}
-
-/// Deletes what an earlier run left behind, then returns `endpoint`, which is an error when
-/// its socket could not be bound.
-///
-/// A socket that cannot be bound keeps `up` from admitting anything, but not from the cleanup
-/// a crash left, which would otherwise never run while the socket's path stays unusable.
-#[cfg(unix)]
-async fn recover(
-    context: &Context,
-    endpoint: Result<ps::Endpoint, UpError>,
-) -> Result<ps::Endpoint, UpError> {
-    delete_leftovers(context).await?;
-    endpoint
 }
 
 /// Deletes the VMs and registrations an earlier run left behind, whatever the repositories'
@@ -1202,58 +1214,72 @@ mod tests {
         assert!(!crate::runner::delete_vm(&context, &vm).await);
         let result = report_leftovers(&context, std::mem::replace(&mut state.stopped, Ok(())));
 
-        let messages: Vec<String> = context
-            .reporter
-            .snapshot(Instant::now())
-            .messages
-            .into_iter()
-            .map(|message| message.text)
-            .collect();
-        let reason = messages
-            .iter()
-            .position(|text| text.starts_with("listing the repositories of the `gh` login failed"));
-        let left = messages.iter().position(|text| {
-            text == "not cleaned up: incus VM gh-runner-stuck; the next start retries"
+        let messages = context.reporter.snapshot(Instant::now()).messages;
+        let reason = messages.iter().position(|message| {
+            message
+                .text
+                .starts_with("listing the repositories of the `gh` login failed")
+        });
+        let left = messages.iter().position(|message| {
+            message.text == "not cleaned up: incus VM gh-runner-stuck; the next start retries"
         });
         assert!(reason.is_some() && reason < left, "{messages:#?}");
+        // Both are problems, which go to standard error.
+        for index in [reason, left].into_iter().flatten() {
+            assert!(messages[index].error, "{messages:#?}");
+        }
         assert_that!(
             result,
             err(matches_pattern!(UpError::Leftovers { count: eq(&1) }))
         );
     }
 
-    /// A socket that cannot be bound stops `up` only after it tried to delete what an earlier
-    /// run left, and before it launched anything.
+    /// A socket that cannot be bound stops `up` only after it deleted the VM a crashed run
+    /// left, and before it lists the repositories to admit runners for.
     #[cfg(unix)]
     #[tokio::test]
     async fn an_unbindable_socket_still_cleans_up_what_a_crash_left() {
-        let directory = tempfile::tempdir().unwrap();
-        let provider = FakeProvider::default();
-        let (launched, destroyed) = (
-            Arc::clone(&provider.launched),
-            Arc::clone(&provider.destroyed),
-        );
-        let context = context(provider, unused_github(), directory.path());
-        context
-            .records
+        let data = tempfile::tempdir().unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        // A directory in the socket's place, which `up` cannot replace
+        std::fs::create_dir(crate::ps::socket(runtime.path())).unwrap();
+        crate::records::Records::load(data.path())
+            .unwrap()
             .add_vm(VmRecord {
                 name: "gh-runner-left".to_owned(),
                 provider: ProviderKind::Incus,
                 location: None,
             })
             .unwrap();
-        let reporter = Arc::clone(&context.reporter);
-        let missing = directory.path().join("missing");
-        let endpoint = crate::ps::serve(&missing, &reporter).map_err(|source| UpError::Endpoint {
-            path: missing.clone(),
-            source,
-        });
+        let provider = FakeProvider::default();
+        let destroyed = Arc::clone(&provider.destroyed);
+        let providers = crate::runner::Providers {
+            incus: Box::new(provider),
+            tart: Box::new(FakeProvider::default()),
+        };
+        let reporter = Arc::new(crate::Reporter::new());
 
-        let result = super::recover(&context, endpoint).await;
+        let result = super::run(
+            crate::runner::tests::config("small", 2, "2GiB"),
+            providers,
+            "unused".to_owned(),
+            Arc::clone(&reporter),
+            &watch::Sender::new(false),
+            data.path(),
+            runtime.path(),
+        )
+        .await;
 
         assert_that!(result, err(matches_pattern!(UpError::Endpoint { .. })));
         assert_that!(*destroyed.lock(), elements_are![eq("gh-runner-left")]);
-        assert_that!(*launched.lock(), is_empty());
-        assert_that!(context.records.vms(), is_empty());
+        let records = crate::records::Records::load(data.path()).unwrap();
+        assert_that!(records.vms(), is_empty());
+        let messages = reporter.snapshot(Instant::now()).messages;
+        assert!(
+            !messages
+                .iter()
+                .any(|message| message.text.starts_with("waiting for queued jobs")),
+            "{messages:#?}"
+        );
     }
 }

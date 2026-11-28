@@ -7,6 +7,7 @@ use clap::{Parser, Subcommand};
 use color_eyre::eyre::{self, WrapErr as _};
 use gh_runner_core::config::HostResources;
 use gh_runner_core::{Config, Providers, Reporter};
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -35,7 +36,7 @@ enum Command {
     },
     /// Show what the running `gh-runner up` is doing.
     Ps {
-        /// Show it in a dashboard that follows it until `q`, Esc or Ctrl-C.
+        /// Show it in a dashboard that follows it until `q` or Ctrl-C.
         #[arg(long)]
         watch: bool,
     },
@@ -92,7 +93,8 @@ pub fn run() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("error: {err:#}");
+            // A terminal that hung up takes no more output, which must not panic.
+            writeln!(std::io::stderr(), "error: {err:#}").ok();
             ExitCode::FAILURE
         }
     }
