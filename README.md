@@ -26,12 +26,12 @@
     />
     <img
       width="90%"
-      alt="gh-runner ps --watch showing one running VM, three queued jobs, the budgets, the GitHub rate limit and the latest messages"
+      alt="gh-runner ps --watch with one VM selected: the budgets, the queue, the VM running its job and that VM's timeline"
       src="https://raw.githubusercontent.com/romnn/gh-runner/main/docs/screenshots/hero.png"
     />
   </picture>
   <br />
-  <code>gh-runner ps --watch</code> while a job runs and three more wait for memory.
+  <code>gh-runner ps --watch</code> with a VM selected while it runs its job and three more wait.
   <br /><br />
 </p>
 
@@ -126,32 +126,39 @@ A build needs 32 CPUs and 64 GiB of memory, more than GitHub's standard runners 
    serving owner/app, runs-on: ubuntu22-32c-64g
    waiting for queued jobs; press Ctrl-C to stop
    gh-runner-host-ubuntu22-32c-64g-n2l5owzhhwe1: launched at 10.144.119.184
-   gh-runner-host-ubuntu22-32c-64g-n2l5owzhhwe1: job started
-   gh-runner-host-ubuntu22-32c-64g-n2l5owzhhwe1: job finished
+   gh-runner-host-ubuntu22-32c-64g-n2l5owzhhwe1: job build started
+   gh-runner-host-ubuntu22-32c-64g-n2l5owzhhwe1: job build finished after 9m
    gh-runner-host-ubuntu22-32c-64g-n2l5owzhhwe1: VM deleted
    ```
 
 5. See what it is doing from another terminal, once with `gh-runner ps`, or in a dashboard that
-   follows it until <kbd>q</kbd> with `gh-runner ps --watch`:
+   follows it until <kbd>q</kbd> with `gh-runner ps --watch`, where the arrow keys select a VM to
+   show its timeline:
 
    ```text
    $ gh-runner ps
-   gh-runner up: serving
+   gh-runner up on builder: serving, up 16m
    reserved: 4 of 8 CPUs, 8GiB of 12GiB memory
-   queued: ubuntu22-4c-8g 3 (read 21s ago)
-   GitHub: 4998 requests left, resets in 56m
+   queued: ubuntu22-4c-8g 3 (read 34s ago)
+   GitHub: 3581 of 5000 requests left, resets in 3m
 
-   NAME                                           REPOSITORY          LABEL           PHASE    AGE
-   gh-runner-builder-ubuntu22-4c-8g-o19lm1qvtiqp  romnn/gh-runner-qa  ubuntu22-4c-8g  running  8m
+   NAME                                           REPOSITORY          LABEL           PHASE    TIME  JOB
+   gh-runner-builder-ubuntu22-4c-8g-3iozft9s1u9o  romnn/gh-runner-qa  ubuntu22-4c-8g  running  18s   matrix
 
    latest messages:
-   guest images authorize the SSH key ~/.local/state/gh-runner/id_ed25519.pub
-   runs-on: ubuntu22-4c-8g  (incus image gh-runner/ubuntu22, 4 CPUs, 8GiB memory)
-   serving romnn/gh-runner-qa, runs-on: ubuntu22-4c-8g
-   waiting for queued jobs; press Ctrl-C to stop
-   gh-runner-builder-ubuntu22-4c-8g-o19lm1qvtiqp: launched at 10.144.119.243
-   gh-runner-builder-ubuntu22-4c-8g-o19lm1qvtiqp: registered in romnn/gh-runner-qa as runner 16
-   gh-runner-builder-ubuntu22-4c-8g-o19lm1qvtiqp: job started
+     16m ago  guest images authorize the SSH key ~/.local/state/gh-runner/id_ed25519.pub
+     16m ago  runs-on: ubuntu22-4c-8g  (incus image gh-runner/ubuntu22, 4 CPUs, 8GiB memory)
+     16m ago  serving romnn/gh-runner-qa, runs-on: ubuntu22-4c-8g
+     16m ago  waiting for queued jobs; press Ctrl-C to stop
+      8m ago  gh-runner-builder-ubuntu22-4c-8g-97y0dhyp2ypv: launched at 10.144.119.101
+      8m ago  gh-runner-builder-ubuntu22-4c-8g-97y0dhyp2ypv: registered in romnn/gh-runner-qa as runner 17
+      8m ago  gh-runner-builder-ubuntu22-4c-8g-97y0dhyp2ypv: job matrix started
+      7m ago  gh-runner-builder-ubuntu22-4c-8g-97y0dhyp2ypv: job matrix finished after 1m
+      7m ago  gh-runner-builder-ubuntu22-4c-8g-97y0dhyp2ypv: VM deleted
+      7m ago  gh-runner-builder-ubuntu22-4c-8g-97y0dhyp2ypv: runner registration deleted
+     43s ago  gh-runner-builder-ubuntu22-4c-8g-3iozft9s1u9o: launched at 10.144.119.65
+     29s ago  gh-runner-builder-ubuntu22-4c-8g-3iozft9s1u9o: registered in romnn/gh-runner-qa as runner 18
+     18s ago  gh-runner-builder-ubuntu22-4c-8g-3iozft9s1u9o: job matrix started
    ```
 
    Both reach `gh-runner up` through `/tmp`, so they do not see one that runs as a service with a

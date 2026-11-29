@@ -5,7 +5,7 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
-use tokio::io::AsyncWriteExt as _;
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::{Child, Command};
 
 /// The file that makes `ssh` forget host keys: guests are new on every launch, so their
@@ -15,6 +15,10 @@ const NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
 /// How long a login probe or a short guest script may take; a guest whose SSH server
 /// accepts the connection but whose shell hangs would otherwise stall the runner.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How much of each of a program's outputs gh-runner keeps, as a guest decides what its
+/// scripts print.
+const OUTPUT_LIMIT: u64 = 64 * 1024;
 
 /// An `ssh`, `scp` or `ssh-keygen` call that failed.
 #[derive(Debug, thiserror::Error)]
@@ -312,14 +316,32 @@ async fn run(
             .await
             .map_err(spawn_error)?;
     }
-    let output = child.wait_with_output().await.map_err(spawn_error)?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    let (stdout, stderr) =
+        tokio::try_join!(capped(child.stdout.take()), capped(child.stderr.take()))
+            .map_err(spawn_error)?;
+    let status = child.wait().await.map_err(spawn_error)?;
+    if status.success() {
+        Ok(String::from_utf8_lossy(&stdout).into_owned())
     } else {
         Err(SshError::Failed {
             program,
-            status: output.status,
-            stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            status,
+            stderr: String::from_utf8_lossy(&stderr).trim().to_owned(),
         })
     }
+}
+
+/// Reads `output` to its end and returns the first [`OUTPUT_LIMIT`] bytes of it.
+///
+/// The rest is read and dropped, so the program never waits for room in a full pipe.
+async fn capped(output: Option<impl AsyncRead + Unpin>) -> std::io::Result<Vec<u8>> {
+    let mut kept = Vec::new();
+    if let Some(mut output) = output {
+        (&mut output)
+            .take(OUTPUT_LIMIT)
+            .read_to_end(&mut kept)
+            .await?;
+        tokio::io::copy(&mut output, &mut tokio::io::sink()).await?;
+    }
+    Ok(kept)
 }

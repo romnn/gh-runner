@@ -5,31 +5,83 @@ use crate::status::Status;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
+use tokio::time::Instant;
 
 /// How many of the latest messages a [`Reporter`] keeps.
 const MESSAGE_TAIL: usize = 200;
 
+/// What kind of message a [`Message`] is, which decides how `gh-runner ps --watch` shows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Level {
+    /// A step that restates the config or that the status already shows, such as the runner
+    /// kinds at startup.
+    Detail,
+    /// The session's progress.
+    Info,
+    /// A problem, which is printed to standard error.
+    Error,
+}
+
 /// One message of a session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Message {
-    /// The message, one line.
+    /// The message, one line, without the name of the VM it is about.
     pub text: String,
-    /// Whether it reports a problem, which is printed to standard error.
-    pub error: bool,
+    /// What kind of message it is.
+    pub level: Level,
+    /// The VM, and runner, the message is about, if any.
+    pub vm: Option<String>,
+    /// The seconds since the message, as of the snapshot that carries it.
+    pub age_secs: u64,
+}
+
+/// A kept message and when it was reported.
+#[derive(Debug)]
+#[cfg_attr(
+    not(any(unix, test)),
+    expect(
+        dead_code,
+        reason = "only the snapshots for `gh-runner ps`, which needs Unix sockets, read the kept messages"
+    )
+)]
+struct Kept {
+    message: Message,
+    at: Instant,
 }
 
 /// Where `gh-runner up` sends its status and its messages.
 ///
-/// It prints each message, to standard output or, for a problem, standard error, and keeps the
-/// latest status and the latest 200 messages for `gh-runner ps`.
-#[derive(Debug, Default)]
+/// It prints each message, to standard output or, for a problem, standard error, a VM's
+/// message after the VM's name, and keeps the latest status and the latest 200 messages for
+/// `gh-runner ps`.
+#[derive(Debug)]
 pub struct Reporter {
+    /// When the session started, for its uptime.
+    #[cfg_attr(
+        not(any(unix, test)),
+        expect(
+            dead_code,
+            reason = "only the snapshots for `gh-runner ps`, which needs Unix sockets, read the uptime"
+        )
+    )]
+    started: Instant,
     status: Mutex<Status>,
-    messages: Mutex<VecDeque<Message>>,
+    messages: Mutex<VecDeque<Kept>>,
+}
+
+impl Default for Reporter {
+    fn default() -> Self {
+        Self {
+            started: Instant::now(),
+            status: Mutex::default(),
+            messages: Mutex::default(),
+        }
+    }
 }
 
 impl Reporter {
-    /// Returns a reporter that has printed nothing yet.
+    /// Returns a reporter that has printed nothing yet, whose session starts now.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -37,25 +89,52 @@ impl Reporter {
 
     /// Reports `text`, a message of the session's progress.
     pub fn print(&self, text: impl Into<String>) {
-        self.message(text.into(), false);
+        self.message(text.into(), Level::Info, None);
     }
 
     /// Reports `text`, a message about a problem.
     pub fn eprint(&self, text: impl Into<String>) {
-        self.message(text.into(), true);
+        self.message(text.into(), Level::Error, None);
     }
 
-    fn message(&self, text: String, error: bool) {
-        if error {
-            eprintln!("{text}");
+    /// Reports `text`, a message of detail, which `gh-runner ps --watch` leaves out.
+    pub(crate) fn detail(&self, text: impl Into<String>) {
+        self.message(text.into(), Level::Detail, None);
+    }
+
+    /// Reports `text`, a message of the progress of the VM named `vm`.
+    pub(crate) fn vm_print(&self, vm: &str, text: impl Into<String>) {
+        self.message(text.into(), Level::Info, Some(vm));
+    }
+
+    /// Reports `text`, a message about a problem of the VM named `vm`.
+    pub fn vm_eprint(&self, vm: &str, text: impl Into<String>) {
+        self.message(text.into(), Level::Error, Some(vm));
+    }
+
+    fn message(&self, text: String, level: Level, vm: Option<&str>) {
+        let line = match vm {
+            Some(vm) => format!("{vm}: {text}"),
+            None => text.clone(),
+        };
+        if level == Level::Error {
+            eprintln!("{line}");
         } else {
-            println!("{text}");
+            println!("{line}");
         }
         let mut messages = self.messages.lock();
         if messages.len() == MESSAGE_TAIL {
             messages.pop_front();
         }
-        messages.push_back(Message { text, error });
+        messages.push_back(Kept {
+            message: Message {
+                text,
+                level,
+                vm: vm.map(str::to_owned),
+                age_secs: 0,
+            },
+            at: Instant::now(),
+        });
     }
 
     pub(crate) fn publish(&self, status: Status) {
@@ -64,9 +143,20 @@ impl Reporter {
 
     /// Returns the latest status and messages, their times as of `now`.
     #[cfg(any(unix, test))]
-    pub(crate) fn snapshot(&self, now: tokio::time::Instant) -> crate::status::Snapshot {
-        let messages = self.messages.lock().iter().cloned().collect();
-        self.status.lock().snapshot(messages, now)
+    pub(crate) fn snapshot(&self, now: Instant) -> crate::status::Snapshot {
+        let seconds_since = |then: Instant| now.saturating_duration_since(then).as_secs();
+        let messages = self
+            .messages
+            .lock()
+            .iter()
+            .map(|kept| Message {
+                age_secs: seconds_since(kept.at),
+                ..kept.message.clone()
+            })
+            .collect();
+        self.status
+            .lock()
+            .snapshot(messages, seconds_since(self.started), now)
     }
 
     #[cfg(test)]
@@ -77,17 +167,17 @@ impl Reporter {
 
 #[cfg(test)]
 mod tests {
-    use super::{MESSAGE_TAIL, Message, Reporter};
+    use super::{Level, MESSAGE_TAIL, Message, Reporter};
     use tokio::time::Instant;
 
-    /// The tail keeps the latest messages, oldest first.
+    /// The tail keeps the latest messages, oldest first, each with the VM it is about.
     #[test]
     fn keeps_the_latest_messages() {
         let reporter = Reporter::new();
         for number in 0..=MESSAGE_TAIL {
             reporter.print(format!("message {number}"));
         }
-        reporter.eprint("a problem");
+        reporter.vm_eprint("gh-runner-a", "launch failed");
 
         let messages = reporter.snapshot(Instant::now()).messages;
         assert_eq!(messages.len(), MESSAGE_TAIL);
@@ -95,8 +185,10 @@ mod tests {
         assert_eq!(
             messages.last(),
             Some(&Message {
-                text: "a problem".to_owned(),
-                error: true,
+                text: "launch failed".to_owned(),
+                level: Level::Error,
+                vm: Some("gh-runner-a".to_owned()),
+                age_secs: 0,
             })
         );
     }

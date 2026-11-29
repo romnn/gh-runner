@@ -15,7 +15,7 @@ use crate::report::Reporter;
 use crate::runner::{self, Context, Event, Providers, Question, QuestionKind};
 use crate::scope::{Counted, Held, Next, STALE_LISTING, Scope};
 use crate::ssh::{Ssh, SshError};
-use crate::status::{Phase, Stage, Status, VmStatus};
+use crate::status::{Phase, PhaseChange, Stage, Status, VmStatus};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -113,7 +113,7 @@ const REGISTRATION_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 /// Prints each runner kind's label and VM, and the public repositories it may serve.
 fn print_runner_kinds(config: &Config, reporter: &Reporter) {
     for kind in &config.runners {
-        reporter.print(format!(
+        reporter.detail(format!(
             "runs-on: {}  ({} image {}, {} CPUs, {} memory)",
             kind.label, kind.provider, kind.image, kind.cpus, kind.memory
         ));
@@ -169,6 +169,7 @@ pub async fn up(
     watch_signals(shutdown.clone())?;
     reporter.publish(Status {
         stage: Stage::Starting,
+        host: host_name(),
         cpu_budget: u64::from(config.cpu_budget.get()),
         memory_budget: config.memory_budget,
         ..Status::default()
@@ -236,12 +237,12 @@ async fn run(
         records: Records::load(data_directory)?,
         ssh,
         packages: Packages::new(data_directory),
-        host: sysinfo::System::host_name().unwrap_or_default(),
+        host: host_name(),
         logs,
         config,
         reporter,
     });
-    context.reporter.print(format!(
+    context.reporter.detail(format!(
         "guest images authorize the SSH key {}",
         context.ssh.public_key_path().display()
     ));
@@ -280,7 +281,7 @@ async fn run(
         scope.check_exact()?;
         context
             .reporter
-            .print("waiting for queued jobs; press Ctrl-C to stop");
+            .detail("waiting for queued jobs; press Ctrl-C to stop");
         let stopped = admit_until_shutdown(&context, shutdown, scope).await;
         resolve_registrations(&context).await;
         stopped
@@ -327,11 +328,12 @@ fn report_leftovers(context: &Context, stopped: Result<(), UpError>) -> Result<(
 /// Returns [`UpError::UndeletedVms`] when a VM survives: it would hold CPUs and memory the
 /// budgets do not know about, so nothing may start.
 async fn delete_leftovers(context: &Context) -> Result<(), UpError> {
+    let started = Instant::now();
     let show_progress = || {
         publish(
             context,
             Stage::CleaningUpLeftovers,
-            recorded_vms(context, Phase::Removing),
+            recorded_vms(context, Phase::Removing, started),
         );
     };
     let mut undeleted = Vec::new();
@@ -369,6 +371,7 @@ async fn delete_leftovers(context: &Context) -> Result<(), UpError> {
 fn publish(context: &Context, stage: Stage, vms: Vec<VmStatus>) {
     context.reporter.publish(Status {
         stage,
+        host: context.host.clone(),
         vms,
         reserved_cpus: 0,
         cpu_budget: u64::from(context.config.cpu_budget.get()),
@@ -379,8 +382,14 @@ fn publish(context: &Context, stage: Stage, vms: Vec<VmStatus>) {
     });
 }
 
-/// Returns the VMs the records name, outside admission, in `phase` for the status.
-fn recorded_vms(context: &Context, phase: Phase) -> Vec<VmStatus> {
+/// Returns this machine's name, empty when it has none.
+fn host_name() -> String {
+    sysinfo::System::host_name().unwrap_or_default()
+}
+
+/// Returns the VMs the records name, outside admission, in `phase` since `since`, the start of
+/// their cleanup, for the status.
+fn recorded_vms(context: &Context, phase: Phase, since: Instant) -> Vec<VmStatus> {
     context
         .records
         .vms()
@@ -390,7 +399,9 @@ fn recorded_vms(context: &Context, phase: Phase) -> Vec<VmStatus> {
             repository: None,
             label: None,
             phase,
-            admitted_at: None,
+            phases: vec![PhaseChange { phase, at: since }],
+            job: None,
+            job_end: None,
         })
         .collect()
 }
@@ -402,12 +413,13 @@ fn recorded_vms(context: &Context, phase: Phase) -> Vec<VmStatus> {
 /// A record whose request is cut short stays for the next start.
 async fn resolve_registrations(context: &Context) {
     // Admission has ended, so a VM still recorded failed to delete.
+    let started = Instant::now();
     let show_progress = || {
         let left = context.records.registration_count();
         publish(
             context,
             Stage::CleaningUpRegistrations { left },
-            recorded_vms(context, Phase::NotDeleted),
+            recorded_vms(context, Phase::NotDeleted, started),
         );
     };
     let sweeps = async {
@@ -633,6 +645,7 @@ impl<'a> Admitter<'a> {
             } else {
                 Stage::Serving
             },
+            host: context.host.clone(),
             vms: self.admission.vms(),
             reserved_cpus: self.admission.reserved_cpus(),
             cpu_budget: u64::from(context.config.cpu_budget.get()),
@@ -724,6 +737,8 @@ impl<'a> Admitter<'a> {
                 self.questions.push(question);
             }
             Event::Phase { id, phase } => self.admission.set_phase(id, phase),
+            Event::JobStarted { id, job, at } => self.admission.start_job(id, job, at),
+            Event::JobEnded { id, text, at } => self.admission.end_job(id, text, at),
             Event::VmGone { id } => self.admission.release(id),
             Event::Checked { rows, reply } => {
                 if let Err(err) = self.scope.check(&rows, false, &self.held()) {
@@ -978,6 +993,7 @@ mod tests {
         ListedRepository, Listing, PageCache, Permissions, Repository, RepositoryId,
     };
     use crate::records::{RegistrationRecord, VmRecord};
+    use crate::report::Level;
     use crate::runner::tests::{FakeProvider, context, unused_github};
     use crate::runner::{Event, Question, QuestionKind};
     use crate::scope::Scope;
@@ -1117,7 +1133,7 @@ mod tests {
                 repository: some(displays_as(eq("o/r"))),
                 label: some(eq(&label)),
                 phase: eq(&Phase::Launching),
-                admitted_at: some(anything()),
+                job: none(),
                 ..
             })]
         );
@@ -1265,7 +1281,7 @@ mod tests {
         assert!(reason.is_some() && reason < left, "{messages:#?}");
         // Both are problems, which go to standard error.
         for index in [reason, left].into_iter().flatten() {
-            assert!(messages[index].error, "{messages:#?}");
+            assert_eq!(messages[index].level, Level::Error, "{messages:#?}");
         }
         assert_that!(
             result,

@@ -235,7 +235,7 @@ mod tests {
     use super::{PsError, WRITE_TIMEOUT, decode, read_from, serve, socket};
     use crate::config::Size;
     use crate::report::Reporter;
-    use crate::status::{Phase, Stage, Status, VmStatus};
+    use crate::status::{Phase, PhaseChange, Stage, Status, VmStatus};
     use googletest::prelude::*;
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -247,12 +247,18 @@ mod tests {
     fn status(now: Instant) -> Status {
         Status {
             stage: Stage::Stopping,
+            host: "builder".to_owned(),
             vms: vec![VmStatus {
                 name: "gh-runner-a".to_owned(),
                 repository: Some("o/r".parse().unwrap()),
                 label: None,
                 phase: Phase::Running,
-                admitted_at: Some(now - Duration::from_secs(90)),
+                phases: vec![PhaseChange {
+                    phase: Phase::Running,
+                    at: now - Duration::from_secs(90),
+                }],
+                job: Some("build".to_owned()),
+                job_end: None,
             }],
             reserved_cpus: 2,
             cpu_budget: 8,
@@ -270,7 +276,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let reporter = Arc::new(Reporter::new());
         reporter.publish(status(Instant::now()));
-        reporter.print("gh-runner-a: job started");
+        reporter.vm_print("gh-runner-a", "job build started");
         // A stale socket from an earlier run is replaced.
         std::fs::write(socket(directory.path()), "").unwrap();
         let endpoint = serve(directory.path(), &reporter).unwrap();
@@ -278,8 +284,9 @@ mod tests {
         let snapshot = read_from(directory.path(), DEADLINE).await.unwrap();
         assert_eq!(snapshot.stage, Stage::Stopping);
         assert_eq!(snapshot.vms[0].name, "gh-runner-a");
-        assert_eq!(snapshot.vms[0].age_secs, Some(90));
-        assert_eq!(snapshot.messages[0].text, "gh-runner-a: job started");
+        assert_eq!(snapshot.vms[0].phase_secs(), 90);
+        assert_eq!(snapshot.messages[0].text, "job build started");
+        assert_eq!(snapshot.messages[0].vm.as_deref(), Some("gh-runner-a"));
 
         drop(endpoint);
         assert!(!socket(directory.path()).exists());

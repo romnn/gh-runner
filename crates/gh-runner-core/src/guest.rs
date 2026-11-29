@@ -1,15 +1,20 @@
-//! The scripts that run in a guest: start the runner, and check whether it started a job.
+//! The scripts that run in a guest: start the runner, check whether it started a job, and
+//! read which.
 //!
-//! Both run in the guest user's home directory, where the runner package was copied, and
+//! They run in the guest user's home directory, where the runner package was copied, and
 //! the runner lives in `actions-runner/` there.
-//! The runner's job-started hook creates `actions-runner/job-started`, which tells gh-runner
-//! that the runner took a job.
+//! The runner's job-started hook writes the job's id in its workflow, `GITHUB_JOB`, to
+//! `actions-runner/job-started`, which tells gh-runner that the runner took a job, and which.
 
 use crate::provider::GuestOs;
 use indoc::formatdoc;
 
 /// What [`job_started_script`] prints once the runner has started a job.
 pub(crate) const JOB_STARTED: &str = "started";
+
+/// The longest job id gh-runner takes from the guest; [`job_id_script`] prints one more
+/// byte, so a longer id shows as too long rather than cut.
+pub(crate) const MAX_JOB_LEN: usize = 100;
 
 /// A value that cannot be embedded in a guest script safely.
 #[derive(Debug, thiserror::Error)]
@@ -53,7 +58,7 @@ pub(crate) fn start_script(
             tar -xzf '{package}' -C actions-runner
             rm '{package}'
             cd actions-runner
-            printf '#!/bin/sh\ntouch "%s/job-started"\n' "$PWD" > job-started.sh
+            printf '#!/bin/sh\nprintf %%s "$GITHUB_JOB" > "%s/job-started"\n' "$PWD" > job-started.sh
             chmod +x job-started.sh
             export ACTIONS_RUNNER_HOOK_JOB_STARTED="$PWD/job-started.sh"
             exec ./run.sh --jitconfig '{jit_config}'
@@ -70,7 +75,7 @@ pub(crate) fn start_script(
             Remove-Item '{package}'
             Set-Location actions-runner
             $marker = Join-Path $PWD 'job-started'
-            Set-Content -Path job-started.ps1 -Value "New-Item -ItemType File -Force -Path '$marker' | Out-Null"
+            Set-Content -Path job-started.ps1 -Value "[IO.File]::WriteAllText('$marker', [string]`$env:GITHUB_JOB)"
             $env:ACTIONS_RUNNER_HOOK_JOB_STARTED = Join-Path $PWD 'job-started.ps1'
             & .\run.cmd --jitconfig '{jit_config}'
             exit $LASTEXITCODE
@@ -81,6 +86,9 @@ pub(crate) fn start_script(
 }
 
 /// Returns the script that prints [`JOB_STARTED`] once the runner has started a job.
+///
+/// It only checks that the marker exists, which a job cannot keep it from answering;
+/// [`job_id_script`] reads the marker.
 pub(crate) fn job_started_script(os: GuestOs) -> String {
     match os {
         GuestOs::Linux | GuestOs::MacOs => {
@@ -89,6 +97,27 @@ pub(crate) fn job_started_script(os: GuestOs) -> String {
         GuestOs::Windows => {
             format!("if (Test-Path actions-runner\\job-started) {{ '{JOB_STARTED}' }}\n")
         }
+    }
+}
+
+/// Returns the script that prints the job's id from the marker, at most one byte longer than
+/// [`MAX_JOB_LEN`].
+///
+/// The job can replace the marker, so the script reads it only as a regular file, which a
+/// read never blocks on, as it could on a FIFO, and reads no more of it than that.
+pub(crate) fn job_id_script(os: GuestOs) -> String {
+    let bytes = MAX_JOB_LEN + 1;
+    match os {
+        GuestOs::Linux | GuestOs::MacOs => format!(
+            "if [ -f actions-runner/job-started ]; then head -c {bytes} actions-runner/job-started; fi\n"
+        ),
+        // One line, which PowerShell runs as one statement.
+        GuestOs::Windows => format!(
+            "if (Test-Path -PathType Leaf actions-runner\\job-started) {{ \
+             $file = [IO.File]::OpenRead((Join-Path $PWD 'actions-runner\\job-started')); \
+             $bytes = New-Object byte[] {bytes}; $count = $file.Read($bytes, 0, {bytes}); \
+             $file.Close(); [Text.Encoding]::UTF8.GetString($bytes, 0, $count) }}\n"
+        ),
     }
 }
 
@@ -140,5 +169,63 @@ mod tests {
             start_script(GuestOs::MacOs, "x.tar.gz", "abc'"),
             err(matches_pattern!(GuestError::JitConfig))
         );
+    }
+
+    /// Runs `script` with `sh` in `directory` and returns what it prints, failing the test
+    /// when it does not end within five seconds.
+    #[cfg(unix)]
+    fn run_sh(script: &str, directory: &std::path::Path) -> String {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        let mut child = Command::new("sh")
+            .arg("-s")
+            .current_dir(directory)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(script.as_bytes())
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() > deadline {
+                child.kill().unwrap();
+                panic!("{script:?} blocked");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let output = child.wait_with_output().unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    /// A marker the job turned into a FIFO still shows a started job, and its id is not read,
+    /// which would block; a regular marker gives its id.
+    #[cfg(unix)]
+    #[test]
+    fn the_marker_shows_a_started_job_even_when_it_cannot_be_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let runner = directory.path().join("actions-runner");
+        std::fs::create_dir(&runner).unwrap();
+        let marker = runner.join("job-started");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&marker)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let started = super::job_started_script(GuestOs::Linux);
+        let id = super::job_id_script(GuestOs::Linux);
+        assert_eq!(run_sh(&started, directory.path()), "started\n");
+        assert_eq!(run_sh(&id, directory.path()), "");
+
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::write(&marker, "build").unwrap();
+        assert_eq!(run_sh(&id, directory.path()), "build");
     }
 }

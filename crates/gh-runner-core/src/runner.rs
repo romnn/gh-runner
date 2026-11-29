@@ -12,7 +12,7 @@ use crate::provider::{BoxFuture, LaunchError, Provider, Vm, VmSpec};
 use crate::records::{Records, RecordsError, RegistrationRecord, VmRecord};
 use crate::report::Reporter;
 use crate::ssh::{Ssh, SshError};
-use crate::status::Phase;
+use crate::status::{Phase, age};
 use std::future::Future;
 use std::path::PathBuf;
 use std::process::ExitStatus;
@@ -76,6 +76,18 @@ pub(crate) enum Event {
     Ask(Question),
     /// The runner moved to another phase.
     Phase { id: RunnerId, phase: Phase },
+    /// The runner started its job at `at`, the job's id in its workflow when known.
+    JobStarted {
+        id: RunnerId,
+        job: Option<String>,
+        at: Instant,
+    },
+    /// The runner's job ended at `at`, as `text` describes.
+    JobEnded {
+        id: RunnerId,
+        text: String,
+        at: Instant,
+    },
     /// The runner's VM is deleted, which frees its reservation before the runner task has
     /// resolved its registration.
     VmGone { id: RunnerId },
@@ -137,11 +149,61 @@ enum ServeError {
 }
 
 /// Whether a runner has started its job, as far as a probe could tell.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum JobState {
-    Started,
+    /// It started the job with this id in its workflow, if the guest named it.
+    Started(Option<String>),
     NotStarted,
     Unknown,
+}
+
+/// Reads the output of [`guest::job_id_script`]: the job's id, if the guest named one.
+///
+/// The id comes from the guest, where the job may have changed it, so only an id as GitHub
+/// allows it in a workflow counts: a letter or `_`, then letters, digits, `-` and `_`, at most
+/// [`guest::MAX_JOB_LEN`] long.
+/// Anything else, which could hold what a terminal takes as commands, names no job.
+fn job_id(output: &str) -> Option<String> {
+    let id = output.lines().next()?.trim();
+    let mut characters = id.chars();
+    let valid = id.len() <= guest::MAX_JOB_LEN
+        && characters
+            .next()
+            .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && characters
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'));
+    valid.then(|| id.to_owned())
+}
+
+/// Describes how the runner wrapper ended with `status` after running `job`, its id if
+/// known, `seconds` after a probe saw the job start, or `None` when only the probe after the
+/// end saw it, its output kept in `log` when it failed.
+fn job_end_text(
+    job: Option<&str>,
+    seconds: Option<u64>,
+    status: ExitStatus,
+    log: &std::path::Path,
+) -> String {
+    let job = job.map(|job| format!(" {job}")).unwrap_or_default();
+    let after = seconds
+        .map(|seconds| format!(" after {}", age(seconds)))
+        .unwrap_or_default();
+    if status.success() {
+        format!("job{job} finished{after}")
+    } else {
+        format!(
+            "job{job} finished{after}, and the runner exited with {status}; its output is in {}",
+            log.display()
+        )
+    }
+}
+
+/// The job a runner started.
+struct StartedJob {
+    /// Its id in its workflow, if the guest named it.
+    job: Option<String>,
+    /// When a probe saw it start, `None` when it was seen only after the runner ended.
+    seen_at: Option<Instant>,
 }
 
 /// Runs one admitted runner from launch to cleanup, and returns whether it reported its VM
@@ -170,7 +232,7 @@ pub(crate) async fn run(
     };
     if let Err(err) = context.records.add_vm(record.clone()) {
         // Without a record the VM was never created, which the loop sees when this ends.
-        reporter.eprint(format!("{name}: not launched: {}", error_chain(&err)));
+        reporter.vm_eprint(&name, format!("not launched: {}", error_chain(&err)));
         return false;
     }
 
@@ -185,7 +247,7 @@ pub(crate) async fn run(
     };
     match provider.launch(&spec).await {
         Ok(vm) => {
-            reporter.print(format!("{name}: launched at {}", vm.address));
+            reporter.vm_print(&name, format!("launched at {}", vm.address));
             let runner = Runner {
                 context,
                 id,
@@ -196,20 +258,21 @@ pub(crate) async fn run(
                 events: &events,
             };
             if let Err(err) = runner.serve(&mut shutdown).await {
-                reporter.eprint(format!("{name}: {}", error_chain(&err)));
+                reporter.vm_eprint(&name, error_chain(&err));
             }
         }
         Err(LaunchError::NoCapacity) => {
+            // A session event, as it holds back every launch on the provider.
             reporter.print(format!(
                 "{name}: {} has no capacity now; retrying on a later poll",
                 kind.provider
             ));
         }
         Err(LaunchError::Other(err)) => {
-            reporter.eprint(format!(
-                "{name}: launch failed: {}",
-                error_chain(err.as_ref())
-            ));
+            reporter.vm_eprint(
+                &name,
+                format!("launch failed: {}", error_chain(err.as_ref())),
+            );
         }
     }
 
@@ -271,19 +334,20 @@ impl Runner<'_> {
         let package_name = package_name?;
 
         if !self.ask(QuestionKind::Confirm).await {
-            context
-                .reporter
-                .print(format!("{name}: no queued job left for it"));
+            context.reporter.vm_print(name, "no queued job left for it");
             return Ok(());
         }
 
         let Some(jit_config) = self.register(shutdown).await? else {
             return Ok(());
         };
-        context.reporter.print(format!(
-            "{name}: registered in {} as runner {}",
-            repository.name, jit_config.runner_id
-        ));
+        context.reporter.vm_print(
+            name,
+            format!(
+                "registered in {} as runner {}",
+                repository.name, jit_config.runner_id
+            ),
+        );
         if *shutdown.borrow() {
             return Ok(());
         }
@@ -302,21 +366,24 @@ impl Runner<'_> {
         });
         let runner_id = jit_config.runner_id;
         let waiting_since = Instant::now();
-        let mut job_started = false;
+        let mut started: Option<StartedJob> = None;
         let mut next_probe = Instant::now() + JOB_CHECK_INTERVAL;
         let mut probe: Option<BoxFuture<'_, JobState>> = None;
         let mut retirement: Option<BoxFuture<'_, bool>> = None;
         loop {
-            let may_probe = !job_started && probe.is_none() && retirement.is_none();
+            let may_probe = started.is_none() && probe.is_none() && retirement.is_none();
             tokio::select! {
                 // A shutdown wins over anything that is ready at the same time.
                 biased;
                 () = stopping(shutdown) => return Ok(()),
                 status = session.wait() => {
                     let status = status.map_err(|source| SshError::Spawn { program: "ssh", source })?;
-                    // A short job can end between two probes, so look once more.
-                    let job_started = job_started || self.job_state().await == JobState::Started;
-                    self.report_exit(status, job_started, &log_path);
+                    if started.is_none()
+                        && let JobState::Started(job) = self.job_state_at_exit(probe.take()).await
+                    {
+                        started = Some(StartedJob { job, seen_at: None });
+                    }
+                    self.report_exit(status, started.as_ref(), &log_path);
                     return Ok(());
                 }
                 () = tokio::time::sleep_until(next_probe), if may_probe => {
@@ -326,10 +393,15 @@ impl Runner<'_> {
                     probe = None;
                     next_probe = Instant::now() + JOB_CHECK_INTERVAL;
                     match state {
-                        JobState::Started => {
-                            job_started = true;
-                            self.notify(Event::Phase { id: self.id, phase: Phase::Running });
-                            context.reporter.print(format!("{name}: job started"));
+                        JobState::Started(job) => {
+                            let at = Instant::now();
+                            self.notify(Event::JobStarted { id: self.id, job: job.clone(), at });
+                            let text = match &job {
+                                Some(job) => format!("job {job} started"),
+                                None => "job started".to_owned(),
+                            };
+                            context.reporter.vm_print(name, text);
+                            started = Some(StartedJob { job, seen_at: Some(at) });
                         }
                         JobState::NotStarted if waiting_since.elapsed() >= IDLE_LIMIT => {
                             retirement = Some(Box::pin(async move {
@@ -492,62 +564,101 @@ impl Runner<'_> {
         {
             Ok(Deletion::Deleted) => {
                 if let Err(err) = self.context.records.remove_registration(name) {
-                    reporter.eprint(format!("{name}: {}", error_chain(&err)));
+                    reporter.vm_eprint(name, error_chain(&err));
                 }
-                reporter.print(format!(
-                    "{name}: retired, because it waited {} minutes without a job",
-                    IDLE_LIMIT.as_secs() / 60
-                ));
+                reporter.vm_print(
+                    name,
+                    format!(
+                        "retired after {} minutes without a job",
+                        IDLE_LIMIT.as_secs() / 60
+                    ),
+                );
                 true
             }
             Ok(Deletion::Busy) => {
-                reporter.print(format!("{name}: not retired, GitHub reports it busy"));
+                reporter.vm_print(name, "not retired, GitHub reports it busy");
                 false
             }
             Err(err) => {
-                reporter.eprint(format!("{name}: not retired: {}", error_chain(&err)));
+                reporter.vm_eprint(name, format!("not retired: {}", error_chain(&err)));
                 false
             }
         }
+    }
+
+    /// Checks whether the runner started a job and, once it did, which.
+    ///
+    /// The id comes from a second script, so a job that keeps the marker from being read
+    /// still counts as started.
+    /// Whether the job started, once the wrapper exited: `in_flight`, a probe that may already
+    /// have seen the marker, finishes rather than being dropped, and a probe that saw none is
+    /// followed by one more, as a short job can end between two probes.
+    async fn job_state_at_exit<'a>(
+        &'a self,
+        in_flight: Option<BoxFuture<'a, JobState>>,
+    ) -> JobState {
+        if let Some(in_flight) = in_flight
+            && let JobState::Started(job) = in_flight.await
+        {
+            return JobState::Started(job);
+        }
+        self.job_state().await
     }
 
     async fn job_state(&self) -> JobState {
         let script = guest::job_started_script(self.vm.os);
         match self.context.ssh.run_script(&self.vm, &script).await {
-            Ok(output) if output.trim() == guest::JOB_STARTED => JobState::Started,
+            Ok(output) if output.trim() == guest::JOB_STARTED => {
+                let script = guest::job_id_script(self.vm.os);
+                let id = self.context.ssh.run_script(&self.vm, &script).await;
+                JobState::Started(id.ok().as_deref().and_then(job_id))
+            }
             Ok(_) => JobState::NotStarted,
             Err(err) => {
-                self.context.reporter.eprint(format!(
-                    "{}: failed to check for a started job: {}",
+                self.context.reporter.vm_eprint(
                     self.name,
-                    error_chain(&err)
-                ));
+                    format!("failed to check for a started job: {}", error_chain(&err)),
+                );
                 JobState::Unknown
             }
         }
     }
 
-    /// Reports how the runner wrapper ended, keeping its output unless the job ran and the
+    /// Reports how the runner wrapper ended after `started`, the job it ran, if any, also to
+    /// the admission for the VM's timeline, and keeps its output unless the job ran and the
     /// wrapper succeeded.
-    fn report_exit(&self, status: ExitStatus, job_started: bool, log_path: &std::path::Path) {
-        let name = &self.name;
+    fn report_exit(
+        &self,
+        status: ExitStatus,
+        started: Option<&StartedJob>,
+        log_path: &std::path::Path,
+    ) {
+        let name = self.name;
         let log = log_path.display();
         let reporter = &self.context.reporter;
-        if !job_started {
+        let Some(StartedJob { job, seen_at }) = started else {
             // The wrapper also exits with 0 after some startup failures, such as an expired
             // configuration, so only the job-started marker shows that it ran a job.
-            reporter.eprint(format!(
-                "{name}: the runner exited with {status} before starting a job; its output is in {log}"
-            ));
-        } else if status.success() {
-            reporter.print(format!("{name}: job finished"));
-            if let Err(err) = std::fs::remove_file(log_path) {
-                reporter.eprint(format!("{name}: failed to remove {log}: {err}"));
-            }
-        } else {
-            reporter.print(format!(
-                "{name}: job finished, and the runner exited with {status}; its output is in {log}"
-            ));
+            reporter.vm_eprint(
+                name,
+                format!(
+                    "the runner exited with {status} before starting a job; its output is in {log}"
+                ),
+            );
+            return;
+        };
+        let seconds = seen_at.map(|seen_at| seen_at.elapsed().as_secs());
+        let text = job_end_text(job.as_deref(), seconds, status, log_path);
+        self.notify(Event::JobEnded {
+            id: self.id,
+            text: text.clone(),
+            at: Instant::now(),
+        });
+        reporter.vm_print(name, text);
+        if status.success()
+            && let Err(err) = std::fs::remove_file(log_path)
+        {
+            reporter.vm_eprint(name, format!("failed to remove {log}: {err}"));
         }
     }
 
@@ -609,16 +720,16 @@ pub(crate) async fn delete_vm(context: &Context, vm: &VmRecord) -> bool {
     let reporter = &context.reporter;
     let provider = context.providers.get(vm.provider);
     if let Err(err) = provider.destroy(name, vm.location.as_deref()).await {
-        reporter.eprint(format!(
-            "{name}: deleting the VM failed: {}",
-            error_chain(err.as_ref())
-        ));
+        reporter.vm_eprint(
+            name,
+            format!("deleting the VM failed: {}", error_chain(err.as_ref())),
+        );
         return false;
     }
     if let Err(err) = context.records.remove_vm(name) {
-        reporter.eprint(format!("{name}: {}", error_chain(&err)));
+        reporter.vm_eprint(name, error_chain(&err));
     }
-    reporter.print(format!("{name}: VM deleted"));
+    reporter.vm_print(name, "VM deleted");
     true
 }
 
@@ -654,55 +765,60 @@ pub(crate) async fn resolve_registration(
     let runner_id = match runner_id {
         Some(runner_id) => *runner_id,
         None if now.saturating_sub(*requested_at) > REGISTRATION_EXPIRY_SECS => {
-            reporter.print(format!(
-                "{name}: forgetting its registration request in {} after a day; GitHub removes such runners itself",
-                repository.name
-            ));
+            reporter.vm_print(
+                name,
+                format!(
+                    "forgetting its registration request in {} after a day; GitHub removes such runners itself",
+                    repository.name
+                ),
+            );
             drop_registration(context, name);
             return;
         }
         None => match github.find_runner(repository.id, name).await {
             Ok(Some(runner_id)) => runner_id,
             Ok(None) => {
-                reporter.eprint(format!(
-                    "{name}: its runner is not listed in {} yet; trying again later",
-                    repository.name
-                ));
+                reporter.vm_eprint(
+                    name,
+                    format!(
+                        "its runner is not listed in {} yet; trying again later",
+                        repository.name
+                    ),
+                );
                 return;
             }
             Err(err) => {
-                reporter.eprint(format!(
-                    "{name}: looking up its runner failed: {}",
-                    error_chain(&err)
-                ));
+                reporter.vm_eprint(
+                    name,
+                    format!("looking up its runner failed: {}", error_chain(&err)),
+                );
                 return;
             }
         },
     };
     match github.delete_runner(repository.id, runner_id).await {
         Ok(Deletion::Deleted) => {
-            reporter.print(format!("{name}: runner registration deleted"));
+            reporter.vm_print(name, "runner registration deleted");
             drop_registration(context, name);
         }
         Ok(Deletion::Busy) => {
-            reporter.eprint(format!(
-                "{name}: GitHub reports the runner busy; trying again later"
-            ));
+            reporter.vm_eprint(name, "GitHub reports the runner busy; trying again later");
         }
         Err(err) => {
-            reporter.eprint(format!(
-                "{name}: deleting the runner registration failed: {}",
-                error_chain(&err)
-            ));
+            reporter.vm_eprint(
+                name,
+                format!(
+                    "deleting the runner registration failed: {}",
+                    error_chain(&err)
+                ),
+            );
         }
     }
 }
 
 fn drop_registration(context: &Context, name: &str) {
     if let Err(err) = context.records.remove_registration(name) {
-        context
-            .reporter
-            .eprint(format!("{name}: {}", error_chain(&err)));
+        context.reporter.vm_eprint(name, error_chain(&err));
     }
 }
 
@@ -756,7 +872,7 @@ fn random_suffix() -> String {
 pub(crate) mod tests {
     use super::ServeError;
     use super::{
-        Context, Event, MAX_NAME_LEN, Providers, REGISTRATION_EXPIRY_SECS, Runner,
+        Context, Event, MAX_NAME_LEN, Providers, REGISTRATION_EXPIRY_SECS, Runner, job_id,
         resolve_registration, run, runner_name, unix_now,
     };
     use crate::admission::{Admitted, RunnerId};
@@ -768,7 +884,7 @@ pub(crate) mod tests {
         Arch, BoxFuture, GuestOs, LaunchError, Provider, ProviderError, Vm, VmSpec,
     };
     use crate::records::{Records, RegistrationRecord, VmRecord};
-    use crate::report::Reporter;
+    use crate::report::{Message, Reporter};
     use crate::ssh::Ssh;
     use googletest::prelude::*;
     use parking_lot::Mutex;
@@ -777,6 +893,7 @@ pub(crate) mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::{mpsc, watch};
+    use tokio::time::Instant;
 
     pub(crate) fn config(name: &str, cpus: u32, memory: &str) -> Config {
         Config::parse(
@@ -791,6 +908,41 @@ pub(crate) mod tests {
             },
         )
         .unwrap()
+    }
+
+    /// A job's end says how long it ran only when a probe saw it start, and keeps the log of a
+    /// failed wrapper.
+    #[cfg(unix)]
+    #[test]
+    fn job_ends_say_what_is_known() {
+        use super::job_end_text;
+        use std::os::unix::process::ExitStatusExt as _;
+
+        let log = Path::new("/logs/gh-runner-a.log");
+        let success = std::process::ExitStatus::from_raw(0);
+        let failure = std::process::ExitStatus::from_raw(1 << 8);
+        assert_eq!(
+            job_end_text(Some("build"), Some(540), success, log),
+            "job build finished after 9m"
+        );
+        // Only the probe after the end saw the job, so its start is unknown.
+        assert_eq!(job_end_text(None, None, success, log), "job finished");
+        assert_eq!(
+            job_end_text(Some("build"), None, failure, log),
+            "job build finished, and the runner exited with exit status: 1; its output is in \
+             /logs/gh-runner-a.log"
+        );
+    }
+
+    /// The id read from the marker counts only as GitHub allows a job id.
+    #[test]
+    fn job_ids_follow_the_workflow_syntax() {
+        assert_eq!(job_id("build\r\n").as_deref(), Some("build"));
+        assert_eq!(job_id("_build-2\nignored").as_deref(), Some("_build-2"));
+        // Nothing, an escape sequence, a space, a leading digit, or one past the limit
+        for id in ["", "te\u{1b}[2Jst", "a b", "1st", &"a".repeat(101)] {
+            assert_eq!(job_id(id), None, "{id}");
+        }
     }
 
     #[test]
@@ -899,7 +1051,8 @@ pub(crate) mod tests {
     }
 
     /// A launch without capacity deletes whatever the provider may have left, drops the
-    /// record, and reports the VM gone, which frees the reservation.
+    /// record, reports the VM gone, which frees the reservation, and says so as an event of
+    /// the session.
     #[tokio::test]
     async fn no_capacity_cleans_up_and_frees_the_reservation() {
         let directory = tempfile::tempdir().unwrap();
@@ -913,6 +1066,17 @@ pub(crate) mod tests {
         assert!(run_runner(&context).await);
         assert_that!(*destroyed.lock(), elements_are![eq("gh-runner-a")]);
         assert_that!(context.records.vms(), is_empty());
+
+        // The refusal is a session event, about no VM, as `up` always printed it.
+        let messages = context.reporter.snapshot(Instant::now()).messages;
+        assert_that!(
+            messages,
+            contains(matches_pattern!(Message {
+                text: eq("gh-runner-a: incus has no capacity now; retrying on a later poll"),
+                vm: none(),
+                ..
+            }))
+        );
     }
 
     /// A VM that could not be deleted keeps its record and its reservation.

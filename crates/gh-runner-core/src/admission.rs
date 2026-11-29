@@ -10,7 +10,7 @@ use crate::config::{Config, RepositoryName, RunnerKind, Size};
 use crate::demand::{RepositoryDemand, Route};
 use crate::github::Repository;
 use crate::runner;
-use crate::status::{Phase, VmStatus};
+use crate::status::{JobEnd, Phase, PhaseChange, VmStatus};
 use std::collections::BTreeMap;
 use tokio::time::Instant;
 
@@ -35,11 +35,13 @@ struct Reservation {
     cpus: u64,
     memory: u64,
     phase: Phase,
-    /// The VM's name, the repository by the name it was admitted under, and when, for the
-    /// status.
+    /// The VM's name, the repository by the name it was admitted under, the phases it went
+    /// through, the last `phase`, and its runner's job and how it ended, for the status.
     name: String,
     repository: RepositoryName,
-    admitted_at: Instant,
+    phases: Vec<PhaseChange>,
+    job: Option<String>,
+    job_end: Option<JobEnd>,
 }
 
 /// The budgets and every runner's reservation.
@@ -102,7 +104,12 @@ impl Admission {
                         phase: Phase::Launching,
                         name: name.clone(),
                         repository: demand.repository.name.clone(),
-                        admitted_at: Instant::now(),
+                        phases: vec![PhaseChange {
+                            phase: Phase::Launching,
+                            at: Instant::now(),
+                        }],
+                        job: None,
+                        job_end: None,
                     },
                 );
                 admitted.push(Admitted {
@@ -152,8 +159,31 @@ impl Admission {
     }
 
     pub(crate) fn set_phase(&mut self, id: RunnerId, phase: Phase) {
+        self.enter(id, phase, Instant::now());
+    }
+
+    /// Notes that a runner started `job`, its id in the workflow when known, at `at`.
+    pub(crate) fn start_job(&mut self, id: RunnerId, job: Option<String>, at: Instant) {
+        self.enter(id, Phase::Running, at);
         if let Some(reservation) = self.reservations.get_mut(&id) {
+            reservation.job = job;
+        }
+    }
+
+    /// Notes that a runner's job ended at `at`, as `text` describes.
+    pub(crate) fn end_job(&mut self, id: RunnerId, text: String, at: Instant) {
+        if let Some(reservation) = self.reservations.get_mut(&id) {
+            reservation.job_end = Some(JobEnd { text, at });
+        }
+    }
+
+    /// Moves a runner to `phase` at `at`, unless it is in it already.
+    fn enter(&mut self, id: RunnerId, phase: Phase, at: Instant) {
+        if let Some(reservation) = self.reservations.get_mut(&id)
+            && reservation.phase != phase
+        {
             reservation.phase = phase;
+            reservation.phases.push(PhaseChange { phase, at });
         }
     }
 
@@ -171,7 +201,9 @@ impl Admission {
                 repository: Some(reservation.repository.clone()),
                 label: Some(reservation.route.label.clone()),
                 phase: reservation.phase,
-                admitted_at: Some(reservation.admitted_at),
+                phases: reservation.phases.clone(),
+                job: reservation.job.clone(),
+                job_end: reservation.job_end.clone(),
             })
             .collect()
     }
@@ -228,6 +260,7 @@ mod tests {
     use crate::status::Phase;
     use googletest::prelude::*;
     use std::num::NonZeroU32;
+    use tokio::time::Instant;
 
     /// Two kinds on a 16-CPU, 32 GiB machine: `small` (4 CPUs, 8 GiB) and `big` (12 CPUs,
     /// 24 GiB), so one big and one small runner fit together, but not two big ones.
@@ -373,6 +406,38 @@ mod tests {
 
         admission.release(first.id);
         assert_eq!(labels(&admit(&mut admission, &other)), ["big-12c-24g"]);
+    }
+
+    /// A VM's phases record each change once, a started job its time and id, and an ended
+    /// job how it ended.
+    #[test]
+    fn phases_record_each_change() {
+        let mut admission = admission();
+        let demand = demand(&[("small-4c-8g", "2026-11-28T03:00:00Z")]);
+        let [runner] = admit(&mut admission, &demand).try_into().unwrap();
+
+        admission.set_phase(runner.id, Phase::Launching);
+        admission.set_phase(runner.id, Phase::Confirming);
+        admission.set_phase(runner.id, Phase::Confirming);
+        let started = Instant::now();
+        admission.start_job(runner.id, Some("build".to_owned()), started);
+
+        let [vm] = admission.vms().try_into().unwrap();
+        let phases: Vec<Phase> = vm.phases.iter().map(|change| change.phase).collect();
+        assert_eq!(
+            phases,
+            [Phase::Launching, Phase::Confirming, Phase::Running]
+        );
+        assert_eq!(vm.phases.last().map(|change| change.at), Some(started));
+        assert_eq!(vm.phase, Phase::Running);
+        assert_eq!(vm.job.as_deref(), Some("build"));
+
+        let ended = Instant::now();
+        admission.end_job(runner.id, "job build finished after 9m".to_owned(), ended);
+        let [vm] = admission.vms().try_into().unwrap();
+        let end = vm.job_end.unwrap();
+        assert_eq!(end.text, "job build finished after 9m");
+        assert_eq!(end.at, ended);
     }
 
     /// Before registering, a runner rechecks that its job is still queued in a read of its own

@@ -243,6 +243,8 @@ enum Pace {
 /// The rate limit as the latest response reported it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RateLimit {
+    /// The requests allowed per hour, which only the status shows.
+    limit: Option<u64>,
     remaining: u64,
     /// When the limit resets, in seconds since the Unix epoch.
     reset: u64,
@@ -660,6 +662,7 @@ impl GitHub {
         let now = unix_seconds(SystemTime::now());
         let left = rate_limit.reset.checked_sub(now).filter(|left| *left > 0)?;
         Some(RateLimitStatus {
+            limit: rate_limit.limit,
             remaining: rate_limit.remaining,
             resets_at: Instant::now() + Duration::from_secs(left),
             paused: demand_pause(Some(rate_limit), now).is_some(),
@@ -743,7 +746,11 @@ impl GitHub {
         if let (Some(remaining), Some(reset)) =
             (header("x-ratelimit-remaining"), header("x-ratelimit-reset"))
         {
-            *self.rate_limit.lock() = Some(RateLimit { remaining, reset });
+            *self.rate_limit.lock() = Some(RateLimit {
+                limit: header("x-ratelimit-limit"),
+                remaining,
+                reset,
+            });
         }
     }
 
@@ -834,7 +841,9 @@ fn unix_seconds(time: SystemTime) -> u64 {
 ///
 /// A rate limit whose reset has passed says nothing any more.
 fn demand_pause(rate_limit: Option<RateLimit>, now: u64) -> Option<Duration> {
-    let RateLimit { remaining, reset } = rate_limit?;
+    let RateLimit {
+        remaining, reset, ..
+    } = rate_limit?;
     // One more second, as the reset time is rounded down.
     (remaining <= RATE_LIMIT_RESERVE && reset > now).then(|| Duration::from_secs(reset - now + 1))
 }
@@ -1014,7 +1023,13 @@ mod tests {
     #[test]
     fn demand_pauses_at_the_reserve_until_the_reset() {
         let now = 1_000;
-        let limit = |remaining, reset| Some(RateLimit { remaining, reset });
+        let limit = |remaining, reset| {
+            Some(RateLimit {
+                limit: Some(5000),
+                remaining,
+                reset,
+            })
+        };
         assert_eq!(demand_pause(None, now), None);
         assert_eq!(demand_pause(limit(501, 1_100), now), None);
         assert_eq!(
@@ -1047,6 +1062,7 @@ mod tests {
         let github = GitHub::new("unused".to_owned()).unwrap();
         let reset = super::unix_seconds(std::time::SystemTime::now()) + 600;
         *github.rate_limit.lock() = Some(RateLimit {
+            limit: Some(5000),
             remaining: 500,
             reset,
         });
@@ -1055,6 +1071,29 @@ mod tests {
             err(matches_pattern!(GitHubError::RateLimitReserve))
         );
         assert_that!(github.gate(Pace::Discovery).await, ok(anything()));
+    }
+
+    /// A response without the hourly limit still paces the demand reads by what is left.
+    #[tokio::test]
+    async fn the_rate_limit_counts_without_its_hourly_limit() {
+        use http_body_util::BodyExt as _;
+
+        let github = GitHub::new("unused".to_owned()).unwrap();
+        let body = http_body_util::Empty::new().map_err(|never| match never {});
+        let response = http::Response::builder()
+            .header("x-ratelimit-remaining", "499")
+            .header("x-ratelimit-reset", "2000000000")
+            .body(body.boxed())
+            .unwrap();
+        github.note_rate_limit(&response);
+        assert_eq!(
+            *github.rate_limit.lock(),
+            Some(RateLimit {
+                limit: None,
+                remaining: 499,
+                reset: 2_000_000_000,
+            })
+        );
     }
 
     #[derive(Debug, Deserialize)]

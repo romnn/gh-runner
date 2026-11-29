@@ -1,296 +1,932 @@
-//! The dashboard of `gh-runner ps --watch`: the stage, the reservations, the rate limit, the
-//! queue, the VMs and the latest messages of a [`Snapshot`], fitted to the screen.
+//! The dashboard of `gh-runner ps --watch`: a header with the stage, the budgets and the
+//! queue, the VMs, the events of the session or the timeline of the selected VM, and a footer
+//! with the keys, fitted to the screen.
+//!
+//! Color carries meaning only, from the terminal's own palette, so it reads in light and dark
+//! themes: green works, cyan starts, magenta winds down, red is a failure, and dim is
+//! secondary.
+//! A glyph backs up each phase's color.
 
-use gh_runner_core::status::{Phase, Snapshot, Stage, VM_COLUMNS, VmSnapshot};
+use gh_runner_core::status::{Phase, QueueSnapshot, Snapshot, Stage, VmSnapshot, age};
+use gh_runner_core::{Level, Message};
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table};
+use ratatui::widgets::{Block, BorderType, Cell, Padding, Paragraph, Row, Table};
 
-/// The width of the headings of the summary lines.
-const HEADING_WIDTH: usize = 10;
+/// The rows every part keeps, which fit a screen of 14 rows: the header, the budgets and two
+/// labels, a VM under its column names, one message, each panel within its border, and the
+/// footer.
+const KEPT_ROWS: u16 = 1 + (2 + 3) + (2 + 1 + 1) + (2 + 1) + 1;
 
-/// The rows every part of the dashboard keeps, which fill a screen of 14 rows with four rows
-/// to spare: the title, the reservations and the rate limit, one label's queue, the VMs'
-/// heading, column names and first VM, the overflow note, and the messages' heading and latest
-/// message.
-const KEPT_ROWS: u16 = 1 + 2 + 1 + 3 + 1 + 2;
+/// The VM rows and message rows shown before other parts get spare rows, so the layout does
+/// not jump when the first VMs appear.
+const VMS_FIRST: u16 = 3;
+const MESSAGES_FIRST: u16 = 6;
 
-/// The widths of the phase and age columns, which are never cut: `registering` and `23h59m`.
-const PHASE_WIDTH: u16 = 11;
-const AGE_WIDTH: u16 = 6;
+/// The widths of the VM table's fixed columns: an 8-character id, an age such as `23h59m`,
+/// and at least `◐ registering` for the phase.
+const ID_WIDTH: u16 = 8;
+const TIME_WIDTH: u16 = 6;
+const PHASE_WIDTH: u16 = 13;
 
-/// The space between two columns of the VM table.
+/// The width of a message's age, such as `1h52m`.
+const AGE_WIDTH: usize = 5;
+
+/// The space between two table columns.
 const COLUMN_SPACING: u16 = 2;
 
-/// How many rows of the screen each part of the dashboard gets.
+/// The narrowest and the widest budgets panel, whose gauges say no more when longer.
+const MIN_BUDGETS_WIDTH: u16 = 24;
+const MAX_BUDGETS_WIDTH: u16 = 40;
+
+/// The repository cell of a VM an earlier run left behind.
+const EARLIER_RUN: &str = "(earlier run)";
+
+/// What the viewer knows of `gh-runner up`, as the dashboard draws it.
+pub(crate) struct Shown<'a> {
+    /// The latest answer, `None` before the first.
+    pub(crate) snapshot: Option<&'a Snapshot>,
+    /// Why the latest read got no answer, if it did not and something is wrong; `None` with
+    /// no answer yet means that no `up` runs.
+    pub(crate) failure: Option<&'static str>,
+    /// The seconds since the latest answer, which every age adds, so ages keep counting while
+    /// `up` does not answer.
+    pub(crate) since_answer: u64,
+    /// The name of the selected VM, whose timeline replaces the events.
+    pub(crate) selected: Option<&'a str>,
+}
+
+/// Returns the last 8 characters of a VM's name, which keep VMs apart as the name ends in a
+/// random suffix.
+fn short_id(name: &str) -> &str {
+    name.char_indices()
+        .rev()
+        .nth(usize::from(ID_WIDTH) - 1)
+        .and_then(|(start, _)| name.get(start..))
+        .unwrap_or(name)
+}
+
+fn dim() -> Style {
+    Style::new().add_modifier(Modifier::DIM)
+}
+
+fn bold() -> Style {
+    Style::new().add_modifier(Modifier::BOLD)
+}
+
+/// How many rows of the screen each part gets.
 struct Rows {
     /// The labels shown.
     labels: u16,
     /// The VMs shown.
     vms: u16,
-    /// The messages' rows, its heading included.
-    messages: u16,
 }
 
 impl Rows {
     /// Shares a screen of `height` rows out: every part keeps its rows, and those to spare go
-    /// to the VMs first, then to the labels, then to the messages.
+    /// to the first VMs and messages, then to more labels, then to more VMs; the messages take
+    /// the rest.
     fn share(height: u16, vms: usize, labels: usize) -> Self {
+        let count = |items: usize| u16::try_from(items).unwrap_or(u16::MAX);
         let mut spare = height.saturating_sub(KEPT_ROWS);
-        let mut take = |wanted: usize| {
-            let rows = u16::try_from(wanted).unwrap_or(u16::MAX).min(spare);
+        let mut take = |wanted: u16| {
+            let rows = wanted.min(spare);
             spare -= rows;
             rows
         };
-        let vms = 1 + take(vms.saturating_sub(1));
-        let labels = 1 + take(labels.saturating_sub(1));
-        Self {
-            labels,
-            vms,
-            messages: 2 + spare,
-        }
+        let first_vms = 1 + take(VMS_FIRST - 1);
+        take(MESSAGES_FIRST - 1);
+        let labels = 2 + take(count(labels).saturating_sub(2));
+        let vms = first_vms + take(count(vms).saturating_sub(first_vms));
+        Self { labels, vms }
     }
 }
 
-/// Draws `snapshot`, the latest answer of `gh-runner up`, `None` before the first, and
-/// `notice`, why the latest read got no answer, if it did not.
-pub(crate) fn draw(frame: &mut Frame, snapshot: Option<&Snapshot>, notice: Option<&str>) {
-    let bold = Style::new().add_modifier(Modifier::BOLD);
-    let dim = Style::new().add_modifier(Modifier::DIM);
-    let (vm_count, label_count) = snapshot.map_or((0, 0), |snapshot| {
-        (snapshot.vms.len(), snapshot.queue.len())
-    });
-    let rows = Rows::share(frame.area().height, vm_count, label_count);
-    let [title, summary, queue, vms, overflow, log] = Layout::vertical([
+/// Draws what the viewer knows.
+pub(crate) fn draw(frame: &mut Frame, shown: &Shown) {
+    let area = frame.area();
+    let [header, body, footer] = Layout::vertical([
         Constraint::Length(1),
-        Constraint::Length(2),
-        Constraint::Length(rows.labels),
-        // The rule with the heading, the column names, and the VMs
-        Constraint::Length(2 + rows.vms),
+        Constraint::Fill(1),
         Constraint::Length(1),
-        Constraint::Length(rows.messages),
     ])
-    .areas(frame.area());
+    .areas(area);
+    draw_header(frame, shown, header);
+    let selected = shown.snapshot.and_then(|snapshot| {
+        let name = shown.selected?;
+        snapshot.vms.iter().find(|vm| vm.name == name)
+    });
+    draw_footer(frame, shown.snapshot, selected.is_some(), footer);
 
-    frame.render_widget(
-        title_line(snapshot.map(|snapshot| snapshot.stage), notice),
-        title,
-    );
-    let Some(status) = snapshot else {
+    let Some(snapshot) = shown.snapshot else {
+        if shown.failure.is_none() {
+            draw_not_running(frame, body);
+        }
         return;
     };
-
-    // Summary and queue, which formats only the labels shown
-    let heading = |text: &str| Span::styled(format!("{text:HEADING_WIDTH$}"), bold);
-    frame.render_widget(
-        Paragraph::new(vec![
-            Line::from(vec![heading("reserved"), Span::raw(status.reserved_text())]),
-            Line::from(vec![heading("GitHub"), Span::raw(status.rate_limit_text())]),
-        ]),
-        summary,
-    );
-    let queue_lines: Vec<Line> = if status.queue.is_empty() {
-        vec![Line::from(vec![
-            heading("queued"),
-            Span::raw("not read yet"),
-        ])]
-    } else {
-        status
-            .queue
-            .iter()
-            .take(usize::from(rows.labels))
-            .enumerate()
-            .map(|(index, label)| {
-                let text = if index == 0 { "queued" } else { "" };
-                Line::from(vec![heading(text), Span::raw(label.text())])
-            })
-            .collect()
-    };
-    frame.render_widget(Paragraph::new(queue_lines), queue);
-
-    // VMs
-    let shown_vms = status.vms.len().min(usize::from(rows.vms));
-    let block = Block::new()
-        .borders(Borders::TOP)
-        .border_style(dim)
-        .title(Span::styled(format!(" VMs ({}) ", status.vms.len()), bold));
-    let cut = if status.vms.is_empty() {
-        frame.render_widget(
-            Paragraph::new(Span::styled("no VMs", dim)).block(block),
-            vms,
-        );
-        false
-    } else {
-        draw_vms(
-            frame,
-            status.vms.get(..shown_vms).unwrap_or_default(),
-            block,
-            vms,
-        )
-    };
-
-    let hidden_labels = status.queue.len().saturating_sub(usize::from(rows.labels));
-    if let Some(note) = left_out(status.vms.len() - shown_vms, hidden_labels, cut) {
-        frame.render_widget(Span::styled(note, dim), overflow);
+    let rows = Rows::share(area.height, snapshot.vms.len(), snapshot.queue.len());
+    let [top, vms, messages] = Layout::vertical([
+        // The gauges, or the table header and the labels, within the border
+        Constraint::Length(2 + 1 + rows.labels),
+        Constraint::Length(2 + 1 + rows.vms),
+        Constraint::Fill(1),
+    ])
+    .areas(body);
+    let [budgets, queue] = Layout::horizontal([
+        Constraint::Length(budgets_width(area.width)),
+        Constraint::Fill(1),
+    ])
+    .areas(top);
+    let since = shown.since_answer;
+    draw_budgets(frame, snapshot, budgets);
+    draw_queue(frame, snapshot, since, queue);
+    draw_vms(frame, snapshot, selected, since, vms);
+    match selected {
+        Some(vm) => draw_timeline(frame, snapshot, vm, since, messages),
+        None => draw_events(frame, snapshot, since, messages),
     }
 
-    // Messages
-    let block = Block::new()
-        .borders(Borders::TOP)
-        .border_style(dim)
-        .title(Span::styled(" messages ", bold));
-    // The newest lines that fit, oldest first; a message of several lines takes a row each.
-    let shown = usize::from(block.inner(log).height);
-    let mut lines: Vec<Line> = status
+    // A stale answer turns gray, so no color suggests a live state.
+    if shown.failure.is_some() {
+        frame.buffer_mut().set_style(
+            body,
+            Style::new()
+                .fg(Color::Reset)
+                .remove_modifier(Modifier::BOLD)
+                .add_modifier(Modifier::DIM),
+        );
+    }
+}
+
+/// Draws the header: the name, the stage or why the latest read failed, and on the right the
+/// host and the uptime, where they fit.
+fn draw_header(frame: &mut Frame, shown: &Shown, area: Rect) {
+    let mut left = vec![Span::styled(" gh-runner", bold()), Span::raw("  ")];
+    let mut right = String::new();
+    match (shown.snapshot, shown.failure) {
+        (snapshot, Some(reason)) => {
+            left.push(Span::styled(
+                format!(" {reason} "),
+                bold().fg(Color::Red).add_modifier(Modifier::REVERSED),
+            ));
+            if let Some(snapshot) = snapshot {
+                left.push(Span::styled(
+                    format!("  last status {} ago", age(shown.since_answer)),
+                    dim(),
+                ));
+                right = format!("on {} ", snapshot.host);
+            }
+        }
+        (None, None) => left.push(Span::styled(
+            "○ not running",
+            bold().add_modifier(Modifier::DIM),
+        )),
+        (Some(snapshot), None) => {
+            left.extend(stage_spans(snapshot.stage));
+            right = format!(
+                "on {} · up {} ",
+                snapshot.host,
+                age(snapshot.uptime_secs + shown.since_answer)
+            );
+        }
+    }
+    let left = Line::from(left);
+    let right = Line::styled(right, dim());
+    let right_width = if left.width() + right.width() + 3 <= usize::from(area.width) {
+        u16::try_from(right.width()).unwrap_or(0)
+    } else {
+        0
+    };
+    let [left_area, right_area] =
+        Layout::horizontal([Constraint::Fill(1), Constraint::Length(right_width)]).areas(area);
+    frame.render_widget(left, left_area);
+    frame.render_widget(right, right_area);
+}
+
+/// Returns the colored word of `stage` and what it works on.
+fn stage_spans(stage: Stage) -> Vec<Span<'static>> {
+    let starting = bold().fg(Color::Cyan);
+    let stopping = bold().fg(Color::Magenta);
+    match stage {
+        Stage::Starting => vec![Span::styled("◐ starting", starting)],
+        Stage::CleaningUpLeftovers => vec![
+            Span::styled("◐ cleaning up", starting),
+            Span::styled("  removing what an earlier run left", dim()),
+        ],
+        Stage::Serving => vec![Span::styled("● serving", bold().fg(Color::Green))],
+        Stage::Stopping => vec![Span::styled("◌ stopping", stopping)],
+        Stage::CleaningUpRegistrations { left } => vec![
+            Span::styled("◌ stopping", stopping),
+            Span::styled(format!("  {left} runner registrations left"), dim()),
+        ],
+    }
+}
+
+/// Draws the footer: the keys that work now.
+fn draw_footer(frame: &mut Frame, snapshot: Option<&Snapshot>, selected: bool, area: Rect) {
+    let mut keys = Vec::new();
+    if snapshot.is_some_and(|snapshot| !snapshot.vms.is_empty()) {
+        keys.push(("↑↓", "select a VM"));
+    }
+    if selected {
+        keys.push(("esc", "events"));
+    }
+    keys.push(("q", "quit"));
+    let mut spans = vec![Span::raw(" ")];
+    for (key, action) in keys {
+        spans.push(Span::styled(key, bold()));
+        spans.push(Span::styled(format!(" {action}   "), dim()));
+    }
+    frame.render_widget(Line::from(spans), area);
+}
+
+/// Draws the screen of a viewer that no `up` has answered.
+fn draw_not_running(frame: &mut Frame, area: Rect) {
+    let [_, middle, _] = Layout::vertical([
+        Constraint::Fill(1),
+        Constraint::Length(2),
+        Constraint::Fill(1),
+    ])
+    .areas(area);
+    let text = vec![
+        Line::from(vec![
+            Span::styled("waiting for ", dim()),
+            Span::styled("gh-runner up", bold()),
+            Span::styled(" to start", dim()),
+        ]),
+        Line::styled("start it in another terminal as this user", dim()),
+    ];
+    frame.render_widget(Paragraph::new(text).centered(), middle);
+}
+
+/// Returns a bordered panel titled `title`.
+fn panel(title: impl Into<Line<'static>>) -> Block<'static> {
+    Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(dim())
+        .padding(Padding::horizontal(1))
+        .title(title)
+}
+
+/// Returns `title` as the bold title of a panel.
+fn title(title: &str) -> Line<'static> {
+    Line::styled(format!(" {title} "), bold())
+}
+
+/// Returns `note` as a dim title for the right end of a border.
+fn note(note: &str) -> Line<'static> {
+    Line::styled(format!(" {note} "), dim()).right_aligned()
+}
+
+/// Returns the width of the budgets panel on a screen `width` columns wide, which leaves the
+/// queue its columns at 80 and keeps the gauges from stretching on wide screens.
+fn budgets_width(width: u16) -> u16 {
+    (width * 3 / 8).clamp(MIN_BUDGETS_WIDTH, MAX_BUDGETS_WIDTH)
+}
+
+/// Draws the CPU and memory gauges, filled as far as the reservations hold the budgets, and
+/// the rate-limit gauge, filled as far as requests are used and showing those left, red while
+/// demand reads pause.
+fn draw_budgets(frame: &mut Frame, snapshot: &Snapshot, area: Rect) {
+    let mut gauges = vec![
+        Gauge {
+            name: "cpu",
+            filled: snapshot.reserved_cpus,
+            full: snapshot.cpu_budget,
+            value: format!("{}/{}", snapshot.reserved_cpus, snapshot.cpu_budget),
+            style: Style::new(),
+        },
+        Gauge {
+            name: "mem",
+            filled: snapshot.reserved_memory_bytes,
+            full: snapshot.memory_budget_bytes,
+            value: format!(
+                "{}/{} GiB",
+                gib(snapshot.reserved_memory_bytes),
+                gib(snapshot.memory_budget_bytes)
+            ),
+            style: Style::new(),
+        },
+    ];
+    let mut block = panel(title("Budgets"));
+    match snapshot.rate_limit {
+        Some(rate_limit) => {
+            block = block.title_bottom(note(&format!(
+                "api resets in {}",
+                age(rate_limit.resets_in_secs)
+            )));
+            gauges.push(Gauge {
+                name: "api",
+                filled: rate_limit
+                    .limit
+                    .map_or(0, |limit| limit.saturating_sub(rate_limit.remaining)),
+                full: rate_limit.limit.unwrap_or(0),
+                value: format!("{} left", rate_limit.remaining),
+                style: if rate_limit.paused {
+                    bold().fg(Color::Red)
+                } else {
+                    Style::new()
+                },
+            });
+        }
+        None => gauges.push(Gauge {
+            name: "api",
+            filled: 0,
+            full: 0,
+            value: "unknown".to_owned(),
+            style: dim(),
+        }),
+    }
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let value_width = gauges
+        .iter()
+        .map(|gauge| gauge.value.chars().count())
+        .max()
+        .unwrap_or(0);
+    let lines: Vec<Line> = gauges
+        .iter()
+        .map(|gauge| gauge.line(usize::from(inner.width), value_width))
+        .collect();
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// One gauge of the budgets panel.
+struct Gauge {
+    name: &'static str,
+    /// How much of `full` the bar fills; nothing when `full` is 0, as when unknown.
+    filled: u64,
+    full: u64,
+    /// The text after the bar, such as `8/16`.
+    value: String,
+    /// The style of the filled part and of the value.
+    style: Style,
+}
+
+impl Gauge {
+    /// Returns the gauge as a line `width` columns wide, its value right-aligned in
+    /// `value_width` columns.
+    fn line(&self, width: usize, value_width: usize) -> Line<'static> {
+        let bar = width.saturating_sub(self.name.len() + 2 + value_width);
+        let filled = if self.full == 0 {
+            0
+        } else {
+            let filled =
+                u128::from(self.filled.min(self.full)) * bar as u128 / u128::from(self.full);
+            usize::try_from(filled).unwrap_or(bar)
+        };
+        Line::from(vec![
+            Span::styled(format!("{} ", self.name), dim()),
+            Span::styled("━".repeat(filled), self.style),
+            Span::styled("─".repeat(bar - filled), dim()),
+            Span::raw(" "),
+            Span::styled(format!("{:>value_width$}", self.value), self.style),
+        ])
+    }
+}
+
+/// Formats `bytes` in GiB, with a decimal unless whole.
+fn gib(bytes: u64) -> String {
+    let tenths = bytes * 10 / (1 << 30);
+    if tenths.is_multiple_of(10) {
+        (tenths / 10).to_string()
+    } else {
+        format!("{}.{}", tenths / 10, tenths % 10)
+    }
+}
+
+/// Draws the queue: per label the queued jobs, the running VMs, and how old the count is.
+fn draw_queue(frame: &mut Frame, snapshot: &Snapshot, since: u64, area: Rect) {
+    let mut block = panel(title("Queue"));
+    if snapshot.queue.is_empty() {
+        let text = Paragraph::new(Span::styled("not read yet", dim())).block(block);
+        frame.render_widget(text, area);
+        return;
+    }
+    let shown = usize::from(area.height.saturating_sub(3));
+    let hidden = snapshot.queue.len().saturating_sub(shown);
+    if hidden > 0 {
+        block = block.title_bottom(note(&format!("+{hidden} more labels")));
+    }
+
+    // The numbers come first; the label takes what they leave.
+    let header = ["LABEL", "QUEUED", "RUNNING", "READ"];
+    let read_width = snapshot
+        .queue
+        .iter()
+        .take(shown)
+        .map(|queue| read_text(queue, since).chars().count())
+        .chain([header[3].len()])
+        .max()
+        .map_or(0, |width| u16::try_from(width).unwrap_or(u16::MAX));
+    let numbers = [6, 7, read_width];
+    let widest_label = snapshot
+        .queue
+        .iter()
+        .map(|queue| queue.label.chars().count())
+        .chain([header[0].len()])
+        .max()
+        .map_or(0, |width| u16::try_from(width).unwrap_or(u16::MAX));
+    let label_width = block
+        .inner(area)
+        .width
+        .saturating_sub(numbers.iter().sum::<u16>() + 3 * COLUMN_SPACING)
+        .min(widest_label);
+    let rows: Vec<[Cell; 4]> = snapshot
+        .queue
+        .iter()
+        .take(shown)
+        .map(|queue| queue_row(snapshot, queue, usize::from(label_width), since))
+        .collect();
+    let [queued, running, read] = numbers.map(Constraint::Length);
+    let widths = [Constraint::Length(label_width), queued, running, read];
+    let header = Row::new([
+        Cell::from(header[0]),
+        right(header[1]),
+        right(header[2]),
+        Cell::from(header[3]),
+    ])
+    .style(dim());
+    let table = Table::new(rows.into_iter().map(Row::new), widths)
+        .header(header)
+        .column_spacing(COLUMN_SPACING)
+        .block(block);
+    frame.render_widget(table, area);
+}
+
+/// Returns how old the count of `queue` is, such as `4s`, and whether a repository is missing
+/// from it.
+fn read_text(queue: &QueueSnapshot, since: u64) -> String {
+    let partial = if queue.partial { " partial" } else { "" };
+    match queue.read_age_secs {
+        Some(seconds) => format!("{}{partial}", age(seconds + since)),
+        None if queue.partial => "not yet".to_owned(),
+        None => "nothing to read".to_owned(),
+    }
+}
+
+/// Returns `text` as a right-aligned cell.
+fn right<'a>(text: impl Into<Span<'a>>) -> Cell<'a> {
+    Cell::from(Line::from(text.into()).alignment(Alignment::Right))
+}
+
+/// Returns the cells of the queue's row for `queue`, its label cut to `label_width`, dim while
+/// the label has no job and no running VM.
+fn queue_row<'a>(
+    snapshot: &Snapshot,
+    queue: &'a QueueSnapshot,
+    label_width: usize,
+    since: u64,
+) -> [Cell<'a>; 4] {
+    let running = snapshot
+        .vms
+        .iter()
+        .filter(|vm| vm.label.as_deref() == Some(&queue.label) && vm.phase == Phase::Running)
+        .count();
+    let idle = queue.queued == 0 && running == 0;
+    let style = |style: Style| if idle { dim() } else { style };
+    [
+        Cell::from(Span::styled(
+            truncate(&queue.label, label_width),
+            style(Style::new()),
+        )),
+        right(Span::styled(queue.queued.to_string(), style(bold()))),
+        right(Span::styled(
+            running.to_string(),
+            style(Style::new().fg(Color::Green)),
+        )),
+        Cell::from(Span::styled(read_text(queue, since), dim())),
+    ]
+}
+
+/// Draws the VMs in admission order, `selected` highlighted, each with its repository,
+/// label, id, the time in its phase, and its phase or, while it runs, its job.
+fn draw_vms(
+    frame: &mut Frame,
+    snapshot: &Snapshot,
+    selected: Option<&VmSnapshot>,
+    since: u64,
+    area: Rect,
+) {
+    let mut block = panel(title("VMs"));
+    if snapshot.vms.is_empty() {
+        let text = Paragraph::new(Span::styled("no VMs", dim())).block(block);
+        frame.render_widget(text, area);
+        return;
+    }
+
+    // The window of rows keeps the selected VM in view.
+    let shown = usize::from(area.height.saturating_sub(3));
+    let position = selected
+        .and_then(|vm| {
+            snapshot
+                .vms
+                .iter()
+                .position(|candidate| candidate.name == vm.name)
+        })
+        .unwrap_or(0);
+    let offset = (position + 1).saturating_sub(shown);
+    let below = snapshot.vms.len().saturating_sub(offset + shown);
+    if offset > 0 {
+        block = block.title(note(&format!("↑ {offset} more")));
+    }
+    if below > 0 {
+        block = block.title_bottom(note(&format!("↓ {below} more")));
+    }
+
+    let inner = block.inner(area);
+    let [repository_width, label_width] = shared_widths(snapshot, inner.width);
+    let rows = snapshot.vms.iter().skip(offset).take(shown).map(|vm| {
+        let row = vm_row(vm, [repository_width, label_width], since);
+        if vm.phase == Phase::Removing {
+            row.style(dim())
+        } else {
+            row
+        }
+    });
+    let header = Row::new([
+        Cell::from("REPOSITORY"),
+        Cell::from("LABEL"),
+        Cell::from("VM"),
+        right("TIME"),
+        Cell::from("PHASE"),
+    ])
+    .style(dim());
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(repository_width),
+            Constraint::Length(label_width),
+            Constraint::Length(ID_WIDTH),
+            Constraint::Length(TIME_WIDTH),
+            Constraint::Fill(1),
+        ],
+    )
+    .header(header)
+    .column_spacing(COLUMN_SPACING)
+    .block(block);
+    frame.render_widget(table, area);
+
+    // The selected row is one reversed bar, which no color inside breaks up.
+    if selected.is_some() {
+        let y = inner.y + 1 + u16::try_from(position - offset).unwrap_or(0);
+        let row = Rect {
+            y,
+            height: 1,
+            ..inner
+        };
+        frame.buffer_mut().set_style(
+            row,
+            Style::new()
+                .fg(Color::Reset)
+                .remove_modifier(Modifier::DIM)
+                .add_modifier(Modifier::REVERSED),
+        );
+    }
+}
+
+/// Returns the widths of the VM table's repository and label columns in `width` columns:
+/// they share what the fixed columns leave, each up to its widest cell.
+fn shared_widths(snapshot: &Snapshot, width: u16) -> [u16; 2] {
+    let widest = |cells: &mut dyn Iterator<Item = usize>, header: &str| {
+        let widest = cells.max().unwrap_or(0).max(header.len());
+        u16::try_from(widest).unwrap_or(u16::MAX)
+    };
+    let repository = widest(
+        &mut snapshot.vms.iter().map(|vm| {
+            vm.repository
+                .as_deref()
+                .unwrap_or(EARLIER_RUN)
+                .chars()
+                .count()
+        }),
+        "REPOSITORY",
+    );
+    let label = widest(
+        &mut snapshot
+            .vms
+            .iter()
+            .map(|vm| vm.label.as_deref().unwrap_or_default().chars().count()),
+        "LABEL",
+    );
+    let fixed = ID_WIDTH + TIME_WIDTH + PHASE_WIDTH + 4 * COLUMN_SPACING;
+    let shared = Rect::new(0, 0, width.saturating_sub(fixed), 1);
+    let [repository, label] =
+        Layout::horizontal([Constraint::Max(repository), Constraint::Max(label)])
+            .spacing(COLUMN_SPACING)
+            .areas(shared);
+    [repository.width, label.width]
+}
+
+/// Returns the row of `vm`, its repository and label cut to their `widths`.
+fn vm_row(vm: &VmSnapshot, widths: [u16; 2], since: u64) -> Row<'_> {
+    let [repository_width, label_width] = widths;
+    let (repository, label) = match (&vm.repository, &vm.label) {
+        (Some(repository), Some(label)) => (
+            Span::raw(truncate(repository, usize::from(repository_width))),
+            Span::raw(truncate(label, usize::from(label_width))),
+        ),
+        _ => (Span::styled(EARLIER_RUN, dim()), Span::styled("—", dim())),
+    };
+    let glyph = phase_glyph(vm.phase);
+    let phase = match (vm.phase, &vm.job) {
+        (Phase::Running, Some(job)) => Span::styled(job.as_str(), bold()),
+        (Phase::Running | Phase::Removing, _) => Span::raw(vm.phase.to_string()),
+        (phase, _) => Span::styled(phase.to_string(), glyph.style),
+    };
+    Row::new([
+        Cell::from(repository),
+        Cell::from(label),
+        Cell::from(Span::styled(short_id(&vm.name), dim())),
+        right(age(vm.phase_secs() + since)),
+        Cell::from(Line::from(vec![glyph, Span::raw(" "), phase])),
+    ])
+}
+
+/// Returns the glyph and color of `phase`.
+fn phase_glyph(phase: Phase) -> Span<'static> {
+    match phase {
+        Phase::Launching | Phase::Confirming | Phase::Registering => {
+            Span::styled("◐", Style::new().fg(Color::Cyan))
+        }
+        Phase::Waiting => Span::styled("○", Style::new().fg(Color::Cyan)),
+        Phase::Running => Span::styled("●", Style::new().fg(Color::Green)),
+        Phase::Removing => Span::raw("◌"),
+        Phase::NotDeleted => Span::styled("✕", Style::new().fg(Color::Red)),
+    }
+}
+
+/// Draws the session's events, the newest that fit, oldest first: every message but details
+/// and the progress of VMs, which the VM table shows.
+fn draw_events(frame: &mut Frame, snapshot: &Snapshot, since: u64, area: Rect) {
+    let block = panel(title("Events"));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let width = usize::from(inner.width);
+    let mut lines: Vec<Line> = snapshot
         .messages
         .iter()
         .rev()
-        .flat_map(|message| {
-            let style = if message.error {
-                Style::new().fg(Color::Red)
-            } else {
-                Style::new()
-            };
-            message
-                .text
-                .lines()
-                .rev()
-                .map(move |line| Line::styled(line, style))
+        .filter(|message| match message.level {
+            Level::Detail => false,
+            Level::Info => message.vm.is_none(),
+            Level::Error => true,
         })
-        .take(shown)
+        .take(usize::from(inner.height))
+        .map(|message| {
+            let subject = message.vm.as_deref().map(short_id).unwrap_or_default();
+            message_line(message.age_secs + since, message, subject, width)
+        })
         .collect();
+    if lines.is_empty() {
+        lines.push(Line::styled("no events yet", dim()));
+    }
     lines.reverse();
-    frame.render_widget(Paragraph::new(lines).block(block), log);
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
-/// Returns the title: `notice` when there is one, else `stage`, and the keys that quit.
-fn title_line(stage: Option<Stage>, notice: Option<&str>) -> Line<'static> {
-    let bold = Style::new().add_modifier(Modifier::BOLD);
-    let headline = match (notice, stage) {
-        (Some(notice), _) => Span::styled(notice.to_owned(), bold.fg(Color::Red)),
-        (None, Some(stage)) => {
-            let color = match stage {
-                Stage::Serving => Color::Green,
-                Stage::Starting | Stage::CleaningUpLeftovers => Color::Cyan,
-                Stage::Stopping | Stage::CleaningUpRegistrations { .. } => Color::Magenta,
-            };
-            Span::styled(stage.to_string(), bold.fg(color))
-        }
-        (None, None) => Span::raw(""),
+/// Returns the row of `message`, `seconds` old: its age, its `subject` when not empty, and
+/// its text, cut to `width` columns, a problem in red after a red `✕`.
+fn message_line(seconds: u64, message: &Message, subject: &str, width: usize) -> Line<'static> {
+    let (marker, style) = match message.level {
+        Level::Error => ("✕ ", Style::new().fg(Color::Red)),
+        Level::Detail => ("  ", dim()),
+        Level::Info => ("  ", Style::new()),
     };
+    let subject = if subject.is_empty() {
+        String::new()
+    } else {
+        format!("{subject} ")
+    };
+    let room = width.saturating_sub(AGE_WIDTH + 4 + subject.chars().count());
     Line::from(vec![
-        Span::styled("gh-runner up", bold),
-        Span::raw("  "),
-        headline,
-        Span::raw("  "),
-        Span::styled("q quits", Style::new().add_modifier(Modifier::DIM)),
+        Span::styled(format!("{:>AGE_WIDTH$}  ", age(seconds)), dim()),
+        Span::styled(marker, style),
+        Span::styled(subject, dim()),
+        Span::styled(truncate(&message.text, room), style),
     ])
 }
 
-/// Describes what the screen leaves out, which `gh-runner ps` shows, if anything: `vms` VMs and
-/// `labels` labels, and table cells cut short when `cut`.
-fn left_out(vms: usize, labels: usize, cut: bool) -> Option<String> {
-    let mut parts = Vec::new();
-    match vms {
-        0 => {}
-        1 => parts.push("1 more VM".to_owned()),
-        more => parts.push(format!("{more} more VMs")),
-    }
-    match labels {
-        0 => {}
-        1 => parts.push("1 more label".to_owned()),
-        more => parts.push(format!("{more} more labels")),
-    }
-    if cut {
-        parts.push("cells cut short".to_owned());
-    }
-    (!parts.is_empty()).then(|| format!("{}; `gh-runner ps` shows all", parts.join(", ")))
+/// A row of a VM's timeline, `seconds` old.
+struct Entry {
+    seconds: u64,
+    line: Line<'static>,
 }
 
-/// Draws the table of `vms` into `area`, inside `block`, and returns whether it cut a cell
-/// short.
-///
-/// The phase and age columns keep their width; the name, repository and label columns share
-/// the rest, each up to the widest of its cells.
-fn draw_vms(frame: &mut Frame, vms: &[VmSnapshot], block: Block, area: Rect) -> bool {
-    let rows: Vec<[String; 5]> = vms.iter().map(VmSnapshot::cells).collect();
-    let widest = |column: usize| {
-        let cells = rows.iter().filter_map(|row| row.get(column));
-        let header = VM_COLUMNS
-            .get(column)
-            .map(|header| Span::raw(*header).width());
-        cells
-            .map(|cell| Span::raw(cell.as_str()).width())
-            .chain(header)
-            .max()
-            .map_or(0, |width| u16::try_from(width).unwrap_or(u16::MAX))
-    };
-    let fixed = PHASE_WIDTH + AGE_WIDTH + 2 * COLUMN_SPACING;
-    let shared = Rect {
-        width: area.width.saturating_sub(fixed),
-        ..area
-    };
-    let [name, repository, label] = Layout::horizontal([
-        Constraint::Max(widest(0)),
-        Constraint::Max(widest(1)),
-        Constraint::Max(widest(2)),
-    ])
-    .spacing(COLUMN_SPACING)
-    .areas(shared);
-    let widths = [
-        name.width,
-        repository.width,
-        label.width,
-        PHASE_WIDTH,
-        AGE_WIDTH,
-    ];
-    let cut = rows.iter().any(|row| {
-        row.iter()
-            .zip(widths)
-            .any(|(cell, width)| Span::raw(cell.as_str()).width() > usize::from(width))
-    });
+/// Draws the timeline of the selected VM `vm`, the newest rows that fit, oldest first: when
+/// it entered each phase, how its job ended, and its problems among the latest messages.
+fn draw_timeline(frame: &mut Frame, snapshot: &Snapshot, vm: &VmSnapshot, since: u64, area: Rect) {
+    let place = vm.repository.as_deref().unwrap_or(EARLIER_RUN);
+    let block = panel(Line::from(vec![
+        Span::styled(format!(" VM {} ", short_id(&vm.name)), bold()),
+        Span::styled(format!("· {place} "), dim()),
+    ]));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let width = usize::from(inner.width);
 
-    let table_rows = vms.iter().zip(rows).map(|(vm, cells)| {
-        let phase = match vm.phase {
-            Phase::Running => Style::new().fg(Color::Green),
-            Phase::Removing => Style::new().add_modifier(Modifier::DIM),
-            Phase::NotDeleted => Style::new().fg(Color::Red),
-            Phase::Launching | Phase::Confirming | Phase::Registering | Phase::Waiting => {
-                Style::new()
-            }
-        };
-        Row::new(cells.into_iter().enumerate().map(|(column, cell)| {
-            // The phase is the fourth column.
-            let style = if column == 3 { phase } else { Style::new() };
-            Cell::new(cell).style(style)
-        }))
+    // The phases, with the job's end before the deletion that follows it, then the problems,
+    // so a problem in the same second follows the phase it happened in
+    let mut entries = Vec::new();
+    let mut job_end = vm.job_end.as_ref().map(|end| {
+        let seconds = end.age_secs + since;
+        let line = message_line(seconds, end, "", width);
+        Entry { seconds, line }
     });
-    let header = Row::new(VM_COLUMNS).style(Style::new().add_modifier(Modifier::BOLD));
-    frame.render_widget(
-        Table::new(table_rows, widths.map(Constraint::Length))
-            .header(header)
-            .column_spacing(COLUMN_SPACING)
-            .block(block),
-        area,
-    );
+    for change in &vm.phases {
+        if matches!(change.phase, Phase::Removing | Phase::NotDeleted) {
+            entries.extend(job_end.take());
+        }
+        let seconds = change.age_secs + since;
+        let line = Line::from(vec![
+            Span::styled(format!("{:>AGE_WIDTH$}  ", age(seconds)), dim()),
+            phase_glyph(change.phase),
+            Span::raw(" "),
+            Span::raw(phase_entered(change.phase, vm.job.as_deref())),
+        ]);
+        entries.push(Entry { seconds, line });
+    }
+    entries.extend(job_end);
+    let problems = snapshot
+        .messages
+        .iter()
+        .filter(|message| {
+            message.level == Level::Error && message.vm.as_deref() == Some(vm.name.as_str())
+        })
+        .map(|message| {
+            let seconds = message.age_secs + since;
+            let line = message_line(seconds, message, "", width);
+            Entry { seconds, line }
+        });
+    entries.extend(problems);
+    entries.sort_by_key(|entry| std::cmp::Reverse(entry.seconds));
+    let skip = entries.len().saturating_sub(usize::from(inner.height));
+    let lines: Vec<Line> = entries
+        .into_iter()
+        .skip(skip)
+        .map(|entry| entry.line)
+        .collect();
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// Describes a VM's entering `phase`, while it runs `job`, if known.
+fn phase_entered(phase: Phase, job: Option<&str>) -> String {
+    match phase {
+        Phase::Launching => "admitted, launching".to_owned(),
+        Phase::Confirming => "launched, confirming its job is still queued".to_owned(),
+        Phase::Registering => "registering its runner".to_owned(),
+        Phase::Waiting => "registered, waiting for its job".to_owned(),
+        Phase::Running => match job {
+            Some(job) => format!("job {job} started"),
+            None => "job started".to_owned(),
+        },
+        Phase::Removing => "deleting the VM".to_owned(),
+        Phase::NotDeleted => "deleting the VM failed".to_owned(),
+    }
+}
+
+/// Returns `text` cut to `width` characters, ending in `…` when cut.
+fn truncate(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        return text.to_owned();
+    }
+    let mut cut: String = text.chars().take(width.saturating_sub(1)).collect();
+    cut.push('…');
     cut
 }
 
 #[cfg(test)]
 mod tests {
-    use super::draw;
-    use gh_runner_core::Message;
+    use super::{Shown, draw};
     use gh_runner_core::status::{
-        Phase, QueueSnapshot, RateLimitSnapshot, Snapshot, Stage, VmSnapshot,
+        Phase, PhaseChangeSnapshot, QueueSnapshot, RateLimitSnapshot, Snapshot, Stage, VmSnapshot,
     };
+    use gh_runner_core::{Level, Message};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use ratatui::buffer::Buffer;
+    use ratatui::style::{Color, Modifier};
 
-    /// Returns the text of each row of `terminal`'s screen, without trailing spaces.
-    fn screen(terminal: &Terminal<TestBackend>) -> Vec<String> {
-        let buffer = terminal.backend().buffer();
+    /// The VM the fixtures select, which runs `build`.
+    const RUNNING: &str = "gh-runner-host-ubuntu22-4c-8g-abo19lm1qv";
+
+    /// Returns a VM of `o/app` named `name` that went through `phases`, each a minute after
+    /// the one before, and is in the last of them now, 65 seconds in.
+    fn vm(name: &str, phases: &[Phase]) -> VmSnapshot {
+        let phase = *phases.last().unwrap();
+        VmSnapshot {
+            name: name.to_owned(),
+            repository: Some("o/app".to_owned()),
+            label: Some("ubuntu22-4c-8g".to_owned()),
+            phase,
+            phases: phases
+                .iter()
+                .zip((0..u64::try_from(phases.len()).unwrap()).rev())
+                .map(|(&phase, minutes)| PhaseChangeSnapshot {
+                    phase,
+                    age_secs: 65 + minutes * 60,
+                })
+                .collect(),
+            job: (phase == Phase::Running).then(|| "build".to_owned()),
+            job_end: None,
+        }
+    }
+
+    fn message(level: Level, vm: Option<&str>, age_secs: u64, text: &str) -> Message {
+        Message {
+            text: text.to_owned(),
+            level,
+            vm: vm.map(str::to_owned),
+            age_secs,
+        }
+    }
+
+    /// A serving `up` with two labels, a running, a launching and a waiting VM, and messages:
+    /// a detail, an event, the progress of a VM and the problem of another.
+    fn serving() -> Snapshot {
+        Snapshot {
+            stage: Stage::Serving,
+            host: "builder".to_owned(),
+            uptime_secs: 3600,
+            vms: vec![
+                vm(RUNNING, &[Phase::Launching, Phase::Waiting, Phase::Running]),
+                vm(
+                    "gh-runner-host-ubuntu22-4c-8g-abk2m9x0aa",
+                    &[Phase::Launching],
+                ),
+                vm(
+                    "gh-runner-host-ubuntu22-4c-8g-abp7c3e1bb",
+                    &[Phase::Launching, Phase::Waiting],
+                ),
+            ],
+            reserved_cpus: 12,
+            cpu_budget: 16,
+            reserved_memory_bytes: 24 << 30,
+            memory_budget_bytes: 32 << 30,
+            queue: vec![
+                QueueSnapshot {
+                    label: "ubuntu22-4c-8g".to_owned(),
+                    queued: 3,
+                    partial: false,
+                    read_age_secs: Some(4),
+                },
+                QueueSnapshot {
+                    label: "windows-8c-16g".to_owned(),
+                    queued: 0,
+                    partial: true,
+                    read_age_secs: None,
+                },
+            ],
+            rate_limit: Some(RateLimitSnapshot {
+                limit: Some(5000),
+                remaining: 4812,
+                resets_in_secs: 2460,
+                paused: false,
+            }),
+            messages: vec![
+                message(
+                    Level::Detail,
+                    None,
+                    600,
+                    "waiting for queued jobs; press Ctrl-C to stop",
+                ),
+                message(
+                    Level::Info,
+                    None,
+                    590,
+                    "serving o/app, runs-on: ubuntu22-4c-8g",
+                ),
+                message(Level::Info, Some(RUNNING), 185, "job build started"),
+                message(
+                    Level::Error,
+                    Some(RUNNING),
+                    120,
+                    "failed to check for a started job: ssh did not finish within 30 seconds",
+                ),
+            ],
+        }
+    }
+
+    fn shown(snapshot: &Snapshot) -> Shown<'_> {
+        Shown {
+            snapshot: Some(snapshot),
+            failure: None,
+            since_answer: 0,
+            selected: None,
+        }
+    }
+
+    /// Returns the screen of `width` by `height` that shows `shown`.
+    fn drawn(shown: &Shown, width: u16, height: u16) -> Buffer {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| draw(frame, shown)).unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    /// Returns each row of `buffer` without trailing spaces.
+    fn rows(buffer: &Buffer) -> Vec<String> {
         buffer
             .content()
             .chunks(usize::from(buffer.area.width))
@@ -301,191 +937,178 @@ mod tests {
             .collect()
     }
 
-    /// Draws `snapshot` and `notice` on a screen of `width` by `height`.
-    fn drawn(
-        snapshot: Option<&Snapshot>,
-        notice: Option<&str>,
-        width: u16,
-        height: u16,
-    ) -> Vec<String> {
-        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-        terminal
-            .draw(|frame| draw(frame, snapshot, notice))
-            .unwrap();
-        screen(&terminal)
-    }
-
-    /// A serving `up` with one running VM and a message of each kind.
-    fn serving() -> Snapshot {
-        Snapshot {
-            stage: Stage::Serving,
-            vms: vec![VmSnapshot {
-                name: "gh-runner-host-ubuntu22-16c-16g-a1b2c3".to_owned(),
-                repository: Some("o/r".to_owned()),
-                label: Some("ubuntu22-16c-16g".to_owned()),
-                phase: Phase::Running,
-                age_secs: Some(125),
-            }],
-            reserved_cpus: 16,
-            cpu_budget: 48,
-            reserved_memory_bytes: 16 << 30,
-            memory_budget_bytes: 64 << 30,
-            queue: vec![QueueSnapshot {
-                label: "ubuntu22-16c-16g".to_owned(),
-                queued: 1,
-                partial: false,
-                read_age_secs: Some(4),
-            }],
-            rate_limit: Some(RateLimitSnapshot {
-                remaining: 4211,
-                resets_in_secs: 23 * 60 + 5,
-                paused: false,
-            }),
-            messages: vec![
-                Message {
-                    text: "gh-runner-host-ubuntu22-16c-16g-a1b2c3: job started".to_owned(),
-                    error: false,
-                },
-                Message {
-                    text: "reading the jobs of o/other failed".to_owned(),
-                    error: true,
-                },
-            ],
-        }
-    }
-
-    /// The dashboard and `gh-runner ps` show the same snapshot: the stage, the summaries, the
-    /// VMs and the messages.
-    #[test]
-    fn draws_what_ps_prints() {
-        let snapshot = serving();
-        assert_eq!(
-            drawn(Some(&snapshot), None, 96, 14),
-            [
-                "gh-runner up  serving  q quits",
-                "reserved  16 of 48 CPUs, 16GiB of 64GiB memory",
-                "GitHub    4211 requests left, resets in 23m",
-                "queued    ubuntu22-16c-16g 1 (read 4s ago)",
-                " VMs (1) ───────────────────────────────────────────────────────────────────────────────────────",
-                "NAME                                    REPOSITORY  LABEL             PHASE        AGE",
-                "gh-runner-host-ubuntu22-16c-16g-a1b2c3  o/r         ubuntu22-16c-16g  running      2m",
-                "",
-                " messages ──────────────────────────────────────────────────────────────────────────────────────",
-                "gh-runner-host-ubuntu22-16c-16g-a1b2c3: job started",
-                "reading the jobs of o/other failed",
-                "",
-                "",
-                "",
-            ]
-        );
-        assert_eq!(
-            crate::ps::render(&snapshot),
-            "gh-runner up: serving\n\
-             reserved: 16 of 48 CPUs, 16GiB of 64GiB memory\n\
-             queued: ubuntu22-16c-16g 1 (read 4s ago)\n\
-             GitHub: 4211 requests left, resets in 23m\n\
-             \n\
-             NAME                                    REPOSITORY  LABEL             PHASE    AGE\n\
-             gh-runner-host-ubuntu22-16c-16g-a1b2c3  o/r         ubuntu22-16c-16g  running  2m\n\
-             \n\
-             latest messages:\n\
-             gh-runner-host-ubuntu22-16c-16g-a1b2c3: job started\n\
-             reading the jobs of o/other failed\n"
-        );
-    }
-
-    /// Without an answer, the title says why, over the latest snapshot or alone before the
-    /// first.
-    #[test]
-    fn a_missing_answer_replaces_the_stage() {
-        let notice = "no answer, last status 5s ago";
-        let screen = drawn(Some(&serving()), Some(notice), 96, 14);
-        assert_eq!(
-            screen[0],
-            "gh-runner up  no answer, last status 5s ago  q quits"
-        );
-        assert_eq!(screen[1], "reserved  16 of 48 CPUs, 16GiB of 64GiB memory");
-
-        let screen = drawn(None, Some("no answer"), 96, 14);
-        assert_eq!(screen[0], "gh-runner up  no answer  q quits");
-        assert!(screen[1..].iter().all(String::is_empty), "{screen:#?}");
-    }
-
-    /// On an 80x14 screen with more labels and VMs than fit, the VM heading and a VM row with
-    /// its phase and age stay visible, and the overflow note counts what is left out.
-    #[test]
-    fn keeps_the_vms_visible_on_an_80x14_screen() {
-        let label = "ubuntu22-a-long-name-16c-16g";
-        let snapshot = Snapshot {
-            stage: Stage::Serving,
-            vms: (0..8)
-                .map(|number| VmSnapshot {
-                    name: format!("gh-runner-a-long-host-name-{label}-{number}"),
-                    repository: Some("an-organization/a-repository-with-a-long-name".to_owned()),
-                    label: Some(label.to_owned()),
-                    phase: Phase::Running,
-                    age_secs: Some(190 * 60),
-                })
-                .collect(),
-            queue: (0..6)
-                .map(|number| QueueSnapshot {
-                    label: format!("{label}-{number}"),
-                    queued: 2,
-                    partial: false,
-                    read_age_secs: Some(12),
-                })
-                .collect(),
-            ..Snapshot::default()
-        };
-
-        let screen = drawn(Some(&snapshot), None, 80, 14);
-
-        assert!(
-            screen.iter().any(|row| row.starts_with(" VMs (8) ")),
-            "{screen:#?}"
-        );
-        // The four spare rows go to VMs, so five of eight show, each with phase and age.
-        let vm_rows: Vec<&String> = screen
-            .iter()
-            .filter(|row| row.ends_with("running      3h10m"))
-            .collect();
-        assert_eq!(vm_rows.len(), 5, "{screen:#?}");
-        assert!(
-            screen
-                .iter()
-                .any(|row| row
-                    == "3 more VMs, 5 more labels, cells cut short; `gh-runner ps` shows all"),
-            "{screen:#?}"
-        );
-    }
-
-    /// With more messages than its rows, the pane shows the newest that fit, oldest first, and
-    /// a message of several lines takes a row for each.
-    #[test]
-    fn shows_the_newest_messages_that_fit() {
-        let mut snapshot = serving();
-        snapshot.messages = (0..29)
-            .map(|number| Message {
-                text: format!("message {number}"),
-                error: false,
+    /// Returns the row and column of the first cell where `text` starts.
+    fn find(buffer: &Buffer, text: &str) -> (u16, u16) {
+        let rows = rows(buffer);
+        rows.iter()
+            .enumerate()
+            .find_map(|(row, line)| {
+                let byte = line.find(text)?;
+                let column = line[..byte].chars().count();
+                Some((u16::try_from(row).unwrap(), u16::try_from(column).unwrap()))
             })
-            .collect();
-        snapshot.messages.push(Message {
-            text: "message 29\nmessage 30".to_owned(),
-            error: true,
-        });
+            .unwrap_or_else(|| panic!("{text:?} not on the screen:\n{}", rows.join("\n")))
+    }
 
-        let screen = drawn(Some(&snapshot), None, 120, 22);
+    /// Returns the foreground color of the cell where `text` starts.
+    fn color(buffer: &Buffer, text: &str) -> Color {
+        let (row, column) = find(buffer, text);
+        buffer[(column, row)].fg
+    }
 
-        let messages: Vec<&String> = screen
-            .iter()
-            .skip_while(|row| !row.starts_with(" messages "))
-            .skip(1)
+    /// The header names the stage, host and uptime and the footer the keys; color follows
+    /// meaning; the VMs keep their order; and the events leave out details and the progress
+    /// of VMs, but not their problems.
+    #[test]
+    fn shows_the_status_at_80_columns() {
+        let snapshot = serving();
+        let screen = drawn(&shown(&snapshot), 80, 24);
+        let rows = rows(&screen);
+        let text = rows.join("\n");
+
+        assert_eq!(
+            rows[0],
+            " gh-runner  ● serving                                      on builder · up 1h0m"
+        );
+        assert_eq!(rows[23], " ↑↓ select a VM   q quit");
+        assert_eq!(color(&screen, "● build"), Color::Green);
+        assert_eq!(color(&screen, "◐ launching"), Color::Cyan);
+        assert_eq!(color(&screen, "failed to check"), Color::Red);
+        assert!(find(&screen, "● build").0 < find(&screen, "◐ launching").0);
+        assert!(find(&screen, "◐ launching").0 < find(&screen, "○ waiting").0);
+        assert!(text.contains("4812 left"), "{text}");
+        assert!(text.contains("serving o/app, runs-on"), "{text}");
+        assert!(!text.contains("waiting for queued jobs"), "{text}");
+        assert!(!text.contains("job build started"), "{text}");
+    }
+
+    /// The selected VM's row is one reversed bar, and its timeline replaces the events: when
+    /// it entered each phase, and its problem.
+    #[test]
+    fn a_selected_vm_shows_its_timeline() {
+        let snapshot = serving();
+        let selected = Shown {
+            selected: Some(RUNNING),
+            ..shown(&snapshot)
+        };
+        let screen = drawn(&selected, 80, 24);
+        let text = rows(&screen).join("\n");
+
+        let (row, column) = find(&screen, "● build");
+        assert!(screen[(column, row)].modifier.contains(Modifier::REVERSED));
+        assert_eq!(screen[(column, row)].fg, Color::Reset);
+        assert!(text.contains("VM o19lm1qv · o/app"), "{text}");
+        assert!(!text.contains("serving o/app"), "{text}");
+        for line in [
+            "│    3m  ◐ admitted, launching",
+            "│    2m  ○ registered, waiting for its job",
+            "│    2m  ✕ failed to check for a started job",
+            "│    1m  ● job build started",
+        ] {
+            assert!(text.contains(line), "{line:?} in\n{text}");
+        }
+        assert!(text.contains("esc events"), "{text}");
+    }
+
+    /// A job that only the probe after its end saw shows how it ended, before the VM's
+    /// deletion, and no start.
+    #[test]
+    fn a_selected_vm_shows_how_its_job_ended() {
+        let mut snapshot = serving();
+        let name = "gh-runner-host-ubuntu22-4c-8g-abp7c3e1bb";
+        snapshot.vms[2] = VmSnapshot {
+            job_end: Some(message(
+                Level::Info,
+                None,
+                65,
+                "job finished, and the runner exited with exit status: 1; its output is in /l",
+            )),
+            ..vm(name, &[Phase::Launching, Phase::Waiting, Phase::Removing])
+        };
+        let selected = Shown {
+            selected: Some(name),
+            ..shown(&snapshot)
+        };
+        let screen = drawn(&selected, 80, 24);
+        let text = rows(&screen).join("\n");
+
+        let ended = find(&screen, "job finished, and the runner exited").0;
+        assert!(ended < find(&screen, "◌ deleting the VM").0, "{text}");
+        assert!(!text.contains("job started"), "{text}");
+    }
+
+    /// With more VMs than fit, the window of rows keeps the selected VM in view and the border
+    /// counts the VMs hidden above it.
+    #[test]
+    fn the_selected_vm_stays_in_view() {
+        let mut snapshot = serving();
+        snapshot.vms = (0..12)
+            .map(|number| vm(&format!("gh-runner-vm-{number:08}"), &[Phase::Running]))
             .collect();
-        let expected: Vec<String> = (31 - messages.len()..31)
-            .map(|number| format!("message {number}"))
-            .collect();
-        assert!(messages.len() > 1, "{screen:#?}");
-        assert_eq!(messages, expected.iter().collect::<Vec<_>>(), "{screen:#?}");
+        let last = "gh-runner-vm-00000011";
+        let selected = Shown {
+            selected: Some(last),
+            ..shown(&snapshot)
+        };
+        let screen = drawn(&selected, 80, 24);
+        let text = rows(&screen).join("\n");
+
+        assert!(text.contains("00000011"), "{text}");
+        assert!(!text.contains("00000000"), "{text}");
+        assert!(text.contains("↑ 6 more"), "{text}");
+        assert_eq!(text.matches("more").count(), 1, "{text}");
+    }
+
+    /// The queue fits a 40-character label beside its numbers and a partial count at 80
+    /// columns, cutting the label short.
+    #[test]
+    fn the_queue_fits_its_numbers_at_80_columns() {
+        let mut snapshot = serving();
+        snapshot.queue[0].label = "a-runner-kind-with-a-long-name-16c-32g".to_owned();
+        snapshot.queue[0].partial = true;
+        let screen = drawn(&shown(&snapshot), 80, 24);
+        let text = rows(&screen).join("\n");
+
+        assert!(text.contains("LABEL"), "{text}");
+        assert!(text.contains("QUEUED  RUNNING  READ"), "{text}");
+        assert!(
+            text.contains("a-runner-kind-wi…       3        0  4s partial"),
+            "{text}"
+        );
+    }
+
+    /// Without an answer, the latest status turns gray under a red badge, with every age
+    /// counted on from the latest answer; before any answer, the screen waits for `up`.
+    #[test]
+    fn a_missing_answer_grays_the_status() {
+        let snapshot = serving();
+        let stale = Shown {
+            failure: Some("no answer"),
+            since_answer: 12,
+            ..shown(&snapshot)
+        };
+        let screen = drawn(&stale, 80, 24);
+        assert!(
+            rows(&screen)[0].starts_with(" gh-runner   no answer   last status 12s ago"),
+            "{}",
+            rows(&screen)[0]
+        );
+        assert_eq!(color(&screen, "no answer"), Color::Red);
+        assert_eq!(color(&screen, "● build"), Color::Reset);
+        assert!(rows(&screen).join("\n").contains("16s"));
+
+        let waiting = Shown {
+            snapshot: None,
+            failure: None,
+            since_answer: 0,
+            selected: None,
+        };
+        let screen = drawn(&waiting, 80, 24);
+        assert_eq!(rows(&screen)[0], " gh-runner  ○ not running");
+        assert_eq!(
+            rows(&screen)[11].trim(),
+            "waiting for gh-runner up to start"
+        );
+        assert_eq!(rows(&screen)[23], " q quit");
     }
 }

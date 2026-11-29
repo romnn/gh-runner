@@ -13,9 +13,9 @@
 //! socket and its deadline are core's, and its tests cover them.
 
 use super::{Screen, TICK, watch_with};
-use gh_runner_core::Message;
 use gh_runner_core::ps::PsError;
-use gh_runner_core::status::{Snapshot, Stage};
+use gh_runner_core::status::{Phase, PhaseChangeSnapshot, Snapshot, Stage, VmSnapshot};
+use gh_runner_core::{Level, Message};
 use rustix::fd::OwnedFd;
 use rustix::process::{Pid, Signal, WaitOptions, kill_process, waitpid};
 use std::io::{self, Write as _};
@@ -29,6 +29,10 @@ const ROLE: &str = "GH_RUNNER_PTY_ROLE";
 const SCENARIO: &str = "GH_RUNNER_PTY_SCENARIO";
 const TERMINAL: &str = "GH_RUNNER_PTY_TERMINAL";
 const DIRECTORY: &str = "GH_RUNNER_PTY_DIRECTORY";
+
+/// The ids of the VMs `up` answers with, as the dashboard shows them.
+const FIRST_VM: &str = "k2m9x0aa";
+const SECOND_VM: &str = "p7c3e1bb";
 
 /// The escape sequences that enter and leave the alternate screen.
 const ENTER: &str = "\x1b[?1049h";
@@ -186,9 +190,9 @@ fn view(scenario: &str, directory: &Path) -> i32 {
 }
 
 /// Returns the viewer's read, which answers as the file `up` in `directory` says: `serving`
-/// with a serving snapshot whose message counts the answers, `steady` with one that never
-/// changes, and `silent` with no answer within the tick, as an `up` that accepted the
-/// connection but does not write; without the file, nothing answers.
+/// with a serving snapshot of the running VMs [`FIRST_VM`] and [`SECOND_VM`] and an event
+/// that counts the answers, `steady` with one that never changes, and `silent` with no answer within the tick, as an `up` that
+/// accepted the connection but does not write; without the file, nothing answers.
 fn scripted_read(directory: &Path) -> impl FnMut() -> Result<Snapshot, PsError> {
     let path = directory.join("up");
     let mut answers = 0;
@@ -210,9 +214,27 @@ fn scripted_read(directory: &Path) -> impl FnMut() -> Result<Snapshot, PsError> 
                 });
             }
         };
+        let vm = |name: &str| VmSnapshot {
+            name: format!("gh-runner-host-ubuntu22-4c-8g-{name}"),
+            repository: Some("o/r".to_owned()),
+            label: Some("ubuntu22-4c-8g".to_owned()),
+            phase: Phase::Running,
+            phases: vec![PhaseChangeSnapshot {
+                phase: Phase::Running,
+                age_secs: 5,
+            }],
+            job: Some("build".to_owned()),
+            job_end: None,
+        };
         Ok(Snapshot {
             stage: Stage::Serving,
-            messages: vec![Message { text, error: false }],
+            vms: vec![vm(FIRST_VM), vm(SECOND_VM)],
+            messages: vec![Message {
+                text,
+                level: Level::Info,
+                vm: None,
+                age_secs: 0,
+            }],
             ..Snapshot::default()
         })
     }
@@ -530,13 +552,13 @@ fn quits_within_about_a_second_while_up_does_not_answer() {
     );
 }
 
-/// Started before `up`, the viewer says that nothing answers, without the age of an answer it
-/// never had; it shows `up` once it answers, and the age of that answer once it is gone.
+/// Started before `up`, the viewer says that `up` does not run, without the age of an answer
+/// it never had; it shows `up` once it answers, and the age of that answer once it is gone.
 #[test]
 fn shows_no_answer_then_recovers() {
     let mut pty = Pty::open();
     let mut leader = pty.spawn("watch");
-    assert!(pty.shows("no answer", 0, Duration::from_secs(5)));
+    assert!(pty.shows("not running", 0, Duration::from_secs(5)));
     pty.read_for(2 * TICK);
     assert!(!pty.text().contains("last status"), "{}", pty.text());
 
@@ -549,7 +571,7 @@ fn shows_no_answer_then_recovers() {
     let since = pty.output.len();
     pty.answer(None);
     assert!(
-        pty.shows("no answer, last status", since, Duration::from_secs(3)),
+        pty.shows("last status", since, Duration::from_secs(3)),
         "{}",
         pty.text()
     );
@@ -575,6 +597,54 @@ fn ctrl_z_ctrl_s_and_a_split_escape_sequence_go_unnoticed() {
     pty.send(b"[A");
     assert!(pty.keeps_drawing(3 * TICK), "after the Up arrow");
     assert!(!pty.text().contains(LEAVE), "{}", pty.text());
+
+    pty.send(b"q");
+    let status = pty.exit_status(&mut leader, Duration::from_secs(2));
+    assert_eq!(status.and_then(|status| status.code()), Some(0));
+}
+
+/// `j` and the Down arrow select a VM, whose timeline replaces the events, also when the
+/// arrow's escape sequence comes in two parts, and Esc goes back to the events.
+#[test]
+fn selects_a_vm_and_goes_back_with_esc() {
+    let mut pty = Pty::open();
+    let mut leader = serving(&mut pty, "watch", false);
+    assert!(
+        pty.shows("Events", 0, Duration::from_secs(3)),
+        "{}",
+        pty.text()
+    );
+
+    let since = pty.output.len();
+    pty.send(b"j");
+    assert!(
+        pty.shows(&format!("VM {FIRST_VM}"), since, Duration::from_secs(3)),
+        "j: {}",
+        pty.text()
+    );
+
+    // The Down arrow split after its Esc moves on to the next VM rather than going back; the
+    // screen redraws only what changes, its id in the panel's title.
+    let since = pty.output.len();
+    pty.send(b"\x1b");
+    pty.read_for(Duration::from_millis(20));
+    pty.send(b"[B");
+    assert!(
+        pty.shows(SECOND_VM, since, Duration::from_secs(3)),
+        "split Down: {}",
+        pty.text()
+    );
+    pty.read_for(Duration::from_millis(500));
+    let tail = String::from_utf8_lossy(&pty.output[since..]).into_owned();
+    assert!(!tail.contains("Events"), "split Down: {tail}");
+
+    let since = pty.output.len();
+    pty.send(b"\x1b");
+    assert!(
+        pty.shows("Events", since, Duration::from_secs(3)),
+        "Esc: {}",
+        pty.text()
+    );
 
     pty.send(b"q");
     let status = pty.exit_status(&mut leader, Duration::from_secs(2));

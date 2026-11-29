@@ -122,12 +122,12 @@ impl Provider for Tart {
             if let Some(mut run) = run {
                 if let Err(err) = run.kill().await {
                     self.reporter
-                        .eprint(format!("{name}: failed to stop `tart run`: {err}"));
+                        .vm_eprint(name, format!("failed to stop `tart run`: {err}"));
                 }
             } else if let Err(err) = tart(location, &["stop", name]).await {
                 // A VM left by an earlier run may still run in a `tart run` that outlived it.
                 if !is_missing(&err) && !is_stopped(&err) {
-                    self.reporter.eprint(format!("{name}: {err}"));
+                    self.reporter.vm_eprint(name, err.to_string());
                 }
             }
             match tart(location, &["delete", name]).await {
@@ -237,7 +237,7 @@ async fn forward_stderr(
     loop {
         match lines.next_line().await {
             Ok(Some(line)) if launched.load(Ordering::Relaxed) => {
-                reporter.eprint(format!("{name}: tart run: {line}"));
+                reporter.vm_eprint(&name, format!("tart run: {line}"));
             }
             Ok(Some(line)) => {
                 startup.push_str(&line);
@@ -245,9 +245,10 @@ async fn forward_stderr(
             }
             Ok(None) => return startup,
             Err(err) => {
-                reporter.eprint(format!(
-                    "{name}: failed to read the output of `tart run`: {err}"
-                ));
+                reporter.vm_eprint(
+                    &name,
+                    format!("failed to read the output of `tart run`: {err}"),
+                );
                 return startup;
             }
         }
