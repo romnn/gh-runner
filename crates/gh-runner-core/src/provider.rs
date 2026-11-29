@@ -22,13 +22,15 @@ pub trait Provider: Send + Sync {
     /// [`Provider::destroy`] after a failed launch.
     /// The core cancels a launch only when `gh-runner up` stops and the launch outlasts the
     /// stop's drain budget.
-    /// The VM's record then stays until [`Provider::destroy`] deletes the VM, or for an hour
-    /// if the VM never appears, as the cancelled call may still create it.
+    /// After a cancelled launch or a [`LaunchError::Other`], the VM's record stays until
+    /// [`Provider::destroy`] deletes the VM, or for a day if the VM never appears, as a
+    /// creation may still be under way.
     ///
     /// # Errors
     ///
     /// Returns [`LaunchError::NoCapacity`] when the provider cannot run another VM right now,
-    /// whatever the budgets allow, and [`LaunchError::Other`] for every other failure.
+    /// whatever the budgets allow, with no creation left under way, and
+    /// [`LaunchError::Other`] for every other failure.
     fn launch<'a>(&'a self, vm: &'a VmSpec) -> BoxFuture<'a, Result<Vm, LaunchError>>;
 
     /// Force-stops and deletes the VM named `name` in `location`, and says whether it existed.

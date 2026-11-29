@@ -247,10 +247,6 @@ impl Records {
         self.state.lock().registrations.len()
     }
 
-    pub(crate) fn has_vm(&self, name: &str) -> bool {
-        self.state.lock().vms.iter().any(|vm| vm.name == name)
-    }
-
     pub(crate) fn registration(&self, name: &str) -> Option<RegistrationRecord> {
         self.state
             .lock()

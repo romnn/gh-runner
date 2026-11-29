@@ -14,13 +14,17 @@ from ending, and the VMs of runners a stop cancelled kept running until the next
 ## Decision
 
 A VM record is removed only when its VM was deleted, or when the VM is absent and its creation
-can no longer be under way: the launch returned in the run that wrote the record, or was
-requested more than an hour ago.
-The record holds the time its launch was requested until the launch returns.
+can no longer be under way: the launch succeeded or found no capacity in the run that wrote the
+record, or was requested more than 24 hours ago.
+The record holds the time its launch was requested until such a launch returns; a launch that
+fails otherwise keeps it, as the provider may still create the VM, such as an incus operation
+the `incus` command lost track of.
 The provider's deletion says whether the VM existed.
 The record of an absent VM whose launch may still create it stays, does not count as an
 undeleted VM, and is looked at again by the next stop and the next start.
-An absent VM whose launch was requested more than an hour ago is forgotten, and `up` says so.
+A VM that is absent frees its reservation at once, whatever its record says.
+An absent VM whose launch was requested more than 24 hours ago is forgotten, and `up` says so.
+The limit is long, as wall time also passes while the machine sleeps.
 While `up` serves, each runner task deletes its own VM, and only the cleanups at startup and
 after the drain, when no runner task runs, judge a record without its task.
 
@@ -36,8 +40,14 @@ The registrations of cancelled runners still stay for the next start.
 A cancelled launch leaves no VM that no record names, so no provider listing is needed.
 A late VM is stopped, as the command that starts it never ran, and holds only disk until a
 later stop or start deletes it.
-A launch that creates its VM more than an hour after it was requested, after a cleanup found
+A failed launch keeps its record for up to a day, and every stop and start looks for its VM.
+A launch that creates its VM more than 24 hours after it was requested, after a cleanup found
 none and forgot it, still leaves that VM.
+A record of gh-runner 0.1 has no launch time and counts as one whose launch returned: a
+creation 0.1 left under way at an upgrade can still leave its VM, and the VMs 0.1 already lost
+their records for stay until deleted by hand.
+tart reports a VM as absent once its `config.json` is gone, so a `tart delete` killed after it
+removed that file and before the VM's disk leaves the disk behind, with no record of it.
 A start that cannot finish its cleanup within 2 minutes, as when a provider command hangs,
 admits nothing.
 
