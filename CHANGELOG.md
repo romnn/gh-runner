@@ -17,6 +17,10 @@
   may run; GitHub removes such a forgotten registration within a day.
 - Once a stop of `gh-runner up` began, a runner it admitted earlier no longer launches its VM
   unless the launch had already started.
+- `gh-runner up` keeps a runner whose VM it could not delete until the VM is gone: it tries
+  again every 30 seconds and once more when it stops, and the runner's repository stays under
+  the public-repository check meanwhile, so `up` stops when that repository turns public or out
+  of sight.
 
 ## v0.1.0
 
