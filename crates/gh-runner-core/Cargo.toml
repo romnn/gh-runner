@@ -35,6 +35,8 @@ rustix.workspace = true
 [dev-dependencies]
 googletest.workspace = true
 tempfile.workspace = true
+# The shutdown test runs on paused time.
+tokio = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 # The signal test fills a pipe for its child's standard error.
