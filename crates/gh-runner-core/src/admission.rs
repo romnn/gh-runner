@@ -519,36 +519,47 @@ mod tests {
     fn a_single_idle_runner_stays_while_its_job_is_queued() {
         let mut admission = admission();
         let [runner] = waiting_runners(&mut admission, 1).try_into().unwrap();
+        // A big runner launches for a job of the other route, which it covers.
+        let big_job = demand(&[("big-12c-24g", "2026-11-28T03:00:00Z")]);
+        let [big] = admit(&mut admission, &big_job).try_into().unwrap();
 
-        // The queued job may still go to the runner.
-        let one_job = demand(&[("small-4c-8g", "2026-11-28T03:00:00Z")]);
-        assert!(!admission.may_retire(runner.id, &one_job));
+        // The queued job may still go to the runner, and the big runner does not cover it.
+        let both = demand(&[
+            ("small-4c-8g", "2026-11-28T03:00:00Z"),
+            ("big-12c-24g", "2026-11-28T03:00:01Z"),
+        ]);
+        assert!(!admission.may_retire(runner.id, &both));
         assert_eq!(phase(&admission, runner.id), Some(Phase::Waiting));
 
-        // A job of another route does not keep it.
-        let other_route = demand(&[("big-12c-24g", "2026-11-28T03:00:00Z")]);
-        assert!(admission.may_retire(runner.id, &other_route));
+        // A job of the other route does not keep it.
+        assert!(admission.may_retire(runner.id, &big_job));
         assert_eq!(phase(&admission, runner.id), Some(Phase::Removing));
+        assert_eq!(phase(&admission, big.id), Some(Phase::Launching));
     }
 
-    /// Several idle runners retire one at a time from one read, so the ones that stay still
-    /// cover the queued jobs.
+    /// Idle runners retire one after another from one read until the ones that stay just cover
+    /// the queued jobs.
     #[test]
     fn idle_runners_leave_enough_for_the_queued_jobs() {
         let mut admission = admission();
-        let [first, second] = waiting_runners(&mut admission, 2).try_into().unwrap();
+        let [first, second, third] = waiting_runners(&mut admission, 3).try_into().unwrap();
         let one_job = demand(&[("small-4c-8g", "2026-11-28T03:00:00Z")]);
 
-        // The first retires as the second covers the job; the second then covers it alone.
+        // Two retire, and the third covers the job alone.
         assert!(admission.may_retire(first.id, &one_job));
-        assert!(!admission.may_retire(second.id, &one_job));
-        assert_eq!(phase(&admission, first.id), Some(Phase::Removing));
-        assert_eq!(phase(&admission, second.id), Some(Phase::Waiting));
-
-        // GitHub refused the first runner's retirement, and its runner waits again, so it
-        // covers the job and the second may retire.
-        admission.set_phase(first.id, Phase::Waiting);
         assert!(admission.may_retire(second.id, &one_job));
+        assert!(!admission.may_retire(third.id, &one_job));
+        assert_eq!(phase(&admission, first.id), Some(Phase::Removing));
+        assert_eq!(phase(&admission, second.id), Some(Phase::Removing));
+        assert_eq!(phase(&admission, third.id), Some(Phase::Waiting));
+
+        // GitHub reported the second busy, so it runs a job and covers none.
+        admission.set_phase(second.id, Phase::Running);
+        assert!(!admission.may_retire(third.id, &one_job));
+
+        // The first's retirement failed and it waits again, so it covers the job.
+        admission.set_phase(first.id, Phase::Waiting);
+        assert!(admission.may_retire(third.id, &one_job));
     }
 
     /// A runner waiting and a runner confirming for one queued job do not both leave, in

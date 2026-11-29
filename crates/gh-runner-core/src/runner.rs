@@ -578,14 +578,16 @@ impl Runner<'_> {
     /// agrees, unless GitHub refuses because a job just started; returns whether it retired.
     ///
     /// The loop counts the runner as removing once it agrees, so a runner that did not retire
-    /// reports itself waiting again, which makes it cover a job again.
+    /// reports the phase it is in.
+    /// A busy runner runs a job, so it covers no queued job, and the next probe names its job.
+    /// After a failed deletion the runner waits again and covers a job again.
     async fn retire(&self, runner_id: u64) -> bool {
         if !self.ask(QuestionKind::MayRetire).await {
             return false;
         }
         let name = self.name;
         let reporter = &self.context.reporter;
-        let retired = match self
+        let phase = match self
             .context
             .github
             .delete_runner(self.repository.id, runner_id)
@@ -602,24 +604,19 @@ impl Runner<'_> {
                         IDLE_LIMIT.as_secs() / 60
                     ),
                 );
-                true
+                return true;
             }
             Ok(Deletion::Busy) => {
                 reporter.vm_print(name, "not retired, GitHub reports it busy");
-                false
+                Phase::Running
             }
             Err(err) => {
                 reporter.vm_eprint(name, format!("not retired: {}", error_chain(&err)));
-                false
+                Phase::Waiting
             }
         };
-        if !retired {
-            self.notify(Event::Phase {
-                id: self.id,
-                phase: Phase::Waiting,
-            });
-        }
-        retired
+        self.notify(Event::Phase { id: self.id, phase });
+        false
     }
 
     /// Checks whether the runner started a job and, once it did, which.
@@ -968,6 +965,7 @@ pub(crate) mod tests {
     use crate::report::{Message, Reporter};
     use crate::selection::Selection;
     use crate::ssh::Ssh;
+    use crate::status::Phase;
     use googletest::prelude::*;
     use parking_lot::Mutex;
     use std::num::NonZeroU32;
@@ -1513,5 +1511,88 @@ pub(crate) mod tests {
         let respond: test_server::Respond = Arc::new(|_| Some(Reply::json(500, "{}")));
         let left = resolve(respond, registration(None, REGISTRATION_EXPIRY_SECS + 60)).await;
         assert_that!(left, is_empty());
+    }
+
+    /// What a retirement did: whether it retired, and the phases the runner reported after.
+    struct Retirement {
+        retired: bool,
+        phases: Vec<Phase>,
+    }
+
+    /// Retires the runner `gh-runner-a` as runner 7 of `o/r`, while a stand-in for the loop
+    /// answers its question with `decision` and GitHub answers the deletion with `reply`.
+    async fn retire(decision: bool, reply: fn() -> Reply) -> Retirement {
+        let directory = tempfile::tempdir().unwrap();
+        let respond: test_server::Respond = Arc::new(move |request| {
+            assert_eq!(request.method, "DELETE");
+            assert_eq!(request.path, "/repositories/1/actions/runners/7");
+            Some(reply())
+        });
+        let api = test_server::start(respond).await;
+        let github = GitHub::with_api(&api, "token".to_owned()).unwrap();
+        let context = context(FakeProvider::default(), github, directory.path());
+        let (events, mut received) = mpsc::unbounded_channel();
+        let kind = context.selection.config().runners[0].clone();
+        let repository = repository();
+        let runner = Runner {
+            context: &context,
+            id: RunnerId::default(),
+            name: "gh-runner-a",
+            repository: &repository,
+            kind: &kind,
+            vm: Vm {
+                address: [127, 0, 0, 1].into(),
+                os: GuestOs::Linux,
+                arch: Arch::X64,
+            },
+            events: &events,
+        };
+        let answer = async {
+            let Some(Event::Ask(question)) = received.recv().await else {
+                panic!("the runner did not ask to retire");
+            };
+            question.reply.send(decision).unwrap();
+        };
+        let (retired, ()) = tokio::join!(runner.retire(7), answer);
+        drop(events);
+        let mut phases = Vec::new();
+        while let Some(event) = received.recv().await {
+            if let Event::Phase { phase, .. } = event {
+                phases.push(phase);
+            }
+        }
+        Retirement { retired, phases }
+    }
+
+    /// The loop counts a runner as removing once it agrees to its retirement, so a runner
+    /// GitHub did not retire reports the phase it is in: running when GitHub reports it busy,
+    /// and waiting again after another refusal.
+    #[tokio::test]
+    async fn a_runner_that_did_not_retire_reports_its_phase() {
+        // GitHub retired it, and the runner goes on to its removal.
+        let retirement = retire(true, || Reply::json(204, "")).await;
+        assert!(retirement.retired);
+        assert_that!(retirement.phases, is_empty());
+
+        // It took a job just before, so it covers no queued job.
+        let retirement = retire(true, || {
+            Reply::json(
+                422,
+                r#"{"message": "Bad request - Runner gh-runner-a is currently running a job and cannot be deleted."}"#,
+            )
+        })
+        .await;
+        assert!(!retirement.retired);
+        assert_eq!(retirement.phases, [Phase::Running]);
+
+        // The deletion failed, so it still waits for a job.
+        let retirement = retire(true, || Reply::json(422, r#"{"message": "Bad request"}"#)).await;
+        assert!(!retirement.retired);
+        assert_eq!(retirement.phases, [Phase::Waiting]);
+
+        // The loop refused, so the runner stays as it is without asking GitHub.
+        let retirement = retire(false, || panic!("GitHub was asked to retire the runner")).await;
+        assert!(!retirement.retired);
+        assert_that!(retirement.phases, is_empty());
     }
 }

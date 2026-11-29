@@ -215,7 +215,7 @@ pub enum Phase {
     Waiting,
     /// The runner has started its job.
     Running,
-    /// The VM and the registration are being deleted.
+    /// The runner leaves: its registration and its VM are being deleted.
     Removing,
     /// The VM is still recorded once its runner ended: its deletion failed, or the drain
     /// deadline of a stop cancelled its runner; the next start deletes it.
