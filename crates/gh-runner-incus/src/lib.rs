@@ -6,7 +6,7 @@
 //! incus remotes, projects and permissions.
 
 use gh_runner_core::provider::{
-    Arch, BoxFuture, GuestOs, LaunchError, Provider, ProviderError, Vm, VmSpec,
+    Arch, BoxFuture, Destroyed, GuestOs, LaunchError, Provider, ProviderError, Vm, VmSpec,
 };
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
@@ -118,7 +118,7 @@ impl Provider for Incus {
         &'a self,
         name: &'a str,
         _location: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<(), ProviderError>> {
+    ) -> BoxFuture<'a, Result<Destroyed, ProviderError>> {
         Box::pin(async move {
             match instance(name).await {
                 Ok(instance)
@@ -130,13 +130,13 @@ impl Provider for Incus {
                     }
                     .into());
                 }
-                Err(IncusError::Missing { .. }) => return Ok(()),
+                Err(IncusError::Missing { .. }) => return Ok(Destroyed::Absent),
                 Err(err) => return Err(err.into()),
             }
             match incus(&["delete", "--force", name]).await {
-                Ok(_) => Ok(()),
+                Ok(_) => Ok(Destroyed::Deleted),
                 Err(IncusError::Failed { stderr, .. }) if stderr.contains("Instance not found") => {
-                    Ok(())
+                    Ok(Destroyed::Absent)
                 }
                 Err(err) => Err(err.into()),
             }
@@ -239,7 +239,7 @@ async fn incus(args: &[&str]) -> Result<String, IncusError> {
 /// after [`READ_TIMEOUT`].
 async fn read(args: &[&str]) -> Result<String, IncusError> {
     let mut command = command();
-    command.args(args).kill_on_drop(true);
+    command.args(args);
     match tokio::time::timeout(READ_TIMEOUT, command.output()).await {
         Ok(output) => finish(output, args),
         Err(_) => Err(IncusError::TimedOut {
@@ -251,9 +251,12 @@ async fn read(args: &[&str]) -> Result<String, IncusError> {
 /// Returns an `incus` command in a process group of its own: a terminal's Ctrl-C reaches
 /// its whole foreground process group, and an interrupted `incus init` could still create
 /// the VM after gh-runner looked for it.
+///
+/// Dropping the command's future kills it, so a call cut short at a deadline leaves no
+/// process behind.
 fn command() -> Command {
     let mut command = Command::new("incus");
-    command.stdin(Stdio::null());
+    command.stdin(Stdio::null()).kill_on_drop(true);
     #[cfg(unix)]
     command.process_group(0);
     #[cfg(windows)]
@@ -398,7 +401,7 @@ fn lease_address(leases: &[Lease], nic: &Nic) -> Option<Ipv4Addr> {
 #[cfg(test)]
 mod tests {
     use super::{Incus, Instance, Lease, Nic, instance, lease_address, parse, read};
-    use gh_runner_core::provider::{Arch, GuestOs, Provider as _, VmSpec};
+    use gh_runner_core::provider::{Arch, Destroyed, GuestOs, Provider as _, VmSpec};
     use std::net::{IpAddr, Ipv4Addr};
     use std::num::NonZeroU32;
 
@@ -545,8 +548,8 @@ mod tests {
             Ok(_) => lease_of(&name).await,
             Err(err) => Err(err.to_string()),
         };
-        // Delete before asserting, so a failed assertion leaves no VM behind; deleting twice
-        // succeeds.
+        // Delete before asserting, so a failed assertion leaves no VM behind; the second
+        // deletion finds the VM absent.
         let first = Incus
             .destroy(&name, None)
             .await
@@ -560,8 +563,8 @@ mod tests {
         assert_eq!(vm.os, GuestOs::Linux);
         assert_eq!(vm.arch, Arch::X64);
         assert_eq!(lease.unwrap().map(IpAddr::V4), Some(vm.address));
-        first.unwrap();
-        second.unwrap();
+        assert_eq!(first.unwrap(), Destroyed::Deleted);
+        assert_eq!(second.unwrap(), Destroyed::Absent);
     }
 
     async fn lease_of(name: &str) -> Result<Option<Ipv4Addr>, String> {

@@ -8,7 +8,7 @@ use crate::github::{
 };
 use crate::guest::{self, GuestError};
 use crate::package::{PackageError, Packages};
-use crate::provider::{BoxFuture, LaunchError, Provider, Vm, VmSpec};
+use crate::provider::{BoxFuture, Destroyed, LaunchError, Provider, Vm, VmSpec};
 use crate::records::{Records, RecordsError, RegistrationRecord, VmRecord};
 use crate::report::Reporter;
 use crate::selection::Selection;
@@ -36,6 +36,13 @@ const IDLE_LIMIT: Duration = Duration::from_mins(10);
 
 /// The longest VM name: incus instance names are hostnames.
 const MAX_NAME_LEN: usize = 63;
+
+/// How long after a launch was requested it may still create its VM when nobody saw it
+/// return, as when `up` was killed or its drain deadline cancelled the launch.
+///
+/// It is long, as wall time also passes while the machine sleeps and the provider creates
+/// nothing.
+pub(crate) const LAUNCH_SETTLE_TIME: Duration = Duration::from_hours(24);
 
 /// The providers, one per [`ProviderKind`].
 pub struct Providers {
@@ -208,13 +215,14 @@ struct StartedJob {
     seen_at: Option<Instant>,
 }
 
-/// Runs one admitted runner from launch to cleanup, and returns whether it reported its VM
-/// gone with [`Event::VmGone`], which frees its reservation.
+/// Runs one admitted runner from launch to cleanup, and returns whether no VM is there,
+/// which frees its reservation, as [`Event::VmGone`] did already when it was sent.
 ///
 /// A shutdown never interrupts a launch, a registration request or the VM's deletion, whose
 /// results could appear after the cleanup looked for them; it ends every other step at once.
 /// The registration left at the end is then resolved by the shutdown's own cleanup.
-/// A task that `up` cancels at its drain deadline leaves its records for the next start.
+/// A task that `up` cancels at its drain deadline leaves its records to the cleanup after the
+/// drain and the next start.
 pub(crate) async fn run(
     context: &Context,
     admitted: Admitted,
@@ -228,7 +236,7 @@ pub(crate) async fn run(
         kind,
     } = admitted;
     let reporter = &context.reporter;
-    let record = VmRecord {
+    let mut record = VmRecord {
         name: name.clone(),
         provider: kind.provider,
         location: context
@@ -236,11 +244,12 @@ pub(crate) async fn run(
             .config()
             .location(kind.provider)
             .map(str::to_owned),
+        launching_since: Some(unix_now()),
     };
     if let Err(err) = context.records.add_vm(record.clone()) {
-        // Without a record the VM was never created, which the loop sees when this ends.
+        // Without a record the VM was never created.
         reporter.vm_eprint(&name, format!("not launched: {}", error_chain(&err)));
-        return false;
+        return true;
     }
 
     let provider = context.providers.get(kind.provider);
@@ -252,7 +261,16 @@ pub(crate) async fn run(
         disk: kind.disk,
         location: record.location.clone(),
     };
-    match provider.launch(&spec).await {
+    let launched = provider.launch(&spec).await;
+    // Once the launch returned, whatever its result, a deletion that finds no VM drops the
+    // record. A failed launch whose VM incus still creates is then left behind, as ADR 16
+    // accepts: keeping the record of every failed launch would pile up one per poll while a
+    // launch keeps failing, as for a missing image.
+    record.launching_since = None;
+    if let Err(err) = context.records.vm_launched(&name) {
+        reporter.vm_eprint(&name, error_chain(&err));
+    }
+    match launched {
         Ok(vm) => {
             reporter.vm_print(&name, format!("launched at {}", vm.address));
             let runner = Runner {
@@ -291,7 +309,7 @@ pub(crate) async fn run(
             phase: Phase::Removing,
         },
     );
-    let vm_gone = delete_vm(context, &record).await;
+    let vm_gone = delete_vm(context, &record).await != VmDeletion::Failed;
     if vm_gone {
         notify(reporter, &events, Event::VmGone { id });
     }
@@ -721,23 +739,68 @@ pub(crate) fn notify(reporter: &Reporter, events: &mpsc::UnboundedSender<Event>,
     }
 }
 
-/// Deletes a VM, drops its record once it is gone, and returns whether it is gone.
-pub(crate) async fn delete_vm(context: &Context, vm: &VmRecord) -> bool {
-    let name = &vm.name;
+/// What [`delete_vm`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VmDeletion {
+    /// The VM is deleted, or absent while its launch can no longer create it, and its record
+    /// is gone.
+    Gone,
+    /// The VM is absent, but its launch may still create it, so its record stays for a later
+    /// deletion.
+    Pending,
+    /// The deletion failed, so the VM may still be there, and its record stays.
+    Failed,
+}
+
+/// Deletes a VM and says what it did.
+///
+/// This is the one place a VM record is dropped: once its VM is deleted, or once the VM is
+/// absent and its launch can no longer create it, as the launch returned or was requested
+/// more than [`LAUNCH_SETTLE_TIME`] ago.
+/// The record of an absent VM whose launch may still create it stays, so a later deletion
+/// finds the VM once it appears.
+pub(crate) async fn delete_vm(context: &Context, vm: &VmRecord) -> VmDeletion {
+    let VmRecord {
+        name,
+        provider,
+        location,
+        launching_since,
+    } = vm;
     let reporter = &context.reporter;
-    let provider = context.providers.get(vm.provider);
-    if let Err(err) = provider.destroy(name, vm.location.as_deref()).await {
-        reporter.vm_eprint(
+    let provider = context.providers.get(*provider);
+    let destroyed = provider.destroy(name, location.as_deref()).await;
+    let launch_age = launching_since.map(|at| unix_now().saturating_sub(at));
+    let settle_secs = LAUNCH_SETTLE_TIME.as_secs();
+    match (destroyed, launch_age) {
+        (Err(err), _) => {
+            reporter.vm_eprint(
+                name,
+                format!("deleting the VM failed: {}", error_chain(err.as_ref())),
+            );
+            return VmDeletion::Failed;
+        }
+        (Ok(Destroyed::Absent), Some(launch_age)) if launch_age <= settle_secs => {
+            reporter.vm_print(
+                name,
+                "VM not found, but its launch may still create it; its record stays",
+            );
+            return VmDeletion::Pending;
+        }
+        (Ok(Destroyed::Absent), Some(_)) => reporter.vm_print(
             name,
-            format!("deleting the VM failed: {}", error_chain(err.as_ref())),
-        );
-        return false;
+            format!(
+                "VM not found {} hours after its launch was requested; forgetting it",
+                settle_secs / 3600
+            ),
+        ),
+        (Ok(Destroyed::Absent), None) => reporter.vm_print(name, "VM gone"),
+        (Ok(Destroyed::Deleted), _) => reporter.vm_print(name, "VM deleted"),
     }
+    // A record that cannot be removed stays, and `up` reports it as left.
     if let Err(err) = context.records.remove_vm(name) {
         reporter.vm_eprint(name, error_chain(&err));
     }
-    reporter.vm_print(name, "VM deleted");
-    true
+    VmDeletion::Gone
 }
 
 /// How long a registration request without a known runner stays worth looking for: GitHub
@@ -879,16 +942,16 @@ fn random_suffix() -> String {
 pub(crate) mod tests {
     use super::ServeError;
     use super::{
-        Context, Event, MAX_NAME_LEN, Providers, REGISTRATION_EXPIRY_SECS, Runner, job_id,
-        resolve_registration, run, runner_name, unix_now,
+        Context, Event, LAUNCH_SETTLE_TIME, MAX_NAME_LEN, Providers, REGISTRATION_EXPIRY_SECS,
+        Runner, VmDeletion, delete_vm, job_id, resolve_registration, run, runner_name, unix_now,
     };
     use crate::admission::{Admitted, RunnerId};
-    use crate::config::{Config, HostResources};
+    use crate::config::{Config, HostResources, ProviderKind};
     use crate::github::test_server::{self, Reply};
     use crate::github::{GitHub, Repository, RepositoryId};
     use crate::package::Packages;
     use crate::provider::{
-        Arch, BoxFuture, GuestOs, LaunchError, Provider, ProviderError, Vm, VmSpec,
+        Arch, BoxFuture, Destroyed, GuestOs, LaunchError, Provider, ProviderError, Vm, VmSpec,
     };
     use crate::records::{Records, RegistrationRecord, VmRecord};
     use crate::report::{Message, Reporter};
@@ -899,7 +962,7 @@ pub(crate) mod tests {
     use std::num::NonZeroU32;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tokio::sync::{mpsc, watch};
     use tokio::time::Instant;
 
@@ -981,27 +1044,44 @@ pub(crate) mod tests {
         );
     }
 
-    /// A provider that never has capacity, records what it destroys, and fails to destroy
-    /// or never returns from it when told to.
+    /// A provider that never has capacity, records what it destroys, and fails to launch, to
+    /// destroy, or never returns from either when told to.
     #[derive(Default)]
     pub(crate) struct FakeProvider {
+        /// The names of the VMs that exist.
+        pub(crate) existing: Arc<Mutex<Vec<String>>>,
         pub(crate) destroyed: Arc<Mutex<Vec<String>>>,
-        pub(crate) fail_destroy: bool,
+        /// When set, `launch` fails with an error other than no capacity.
+        pub(crate) fail_launch: bool,
+        /// While set, `destroy` fails.
+        pub(crate) fail_destroy: Arc<AtomicBool>,
         /// When set, `destroy` notifies it and never returns.
         /// The call holds a clone of it, which it drops only when it is cancelled.
         pub(crate) hang_destroy: Option<Arc<tokio::sync::Notify>>,
+        /// When set, `launch` creates the VM, notifies it and never returns.
+        pub(crate) hang_launch: Option<Arc<tokio::sync::Notify>>,
     }
 
     impl Provider for FakeProvider {
-        fn launch<'a>(&'a self, _vm: &'a VmSpec) -> BoxFuture<'a, Result<Vm, LaunchError>> {
-            Box::pin(async { Err(LaunchError::NoCapacity) })
+        fn launch<'a>(&'a self, vm: &'a VmSpec) -> BoxFuture<'a, Result<Vm, LaunchError>> {
+            Box::pin(async {
+                if let Some(entered) = &self.hang_launch {
+                    self.existing.lock().push(vm.name.clone());
+                    entered.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                if self.fail_launch {
+                    return Err(LaunchError::Other("the provider lost track".into()));
+                }
+                Err(LaunchError::NoCapacity)
+            })
         }
 
         fn destroy<'a>(
             &'a self,
             name: &'a str,
             _location: Option<&'a str>,
-        ) -> BoxFuture<'a, Result<(), ProviderError>> {
+        ) -> BoxFuture<'a, Result<Destroyed, ProviderError>> {
             Box::pin(async move {
                 self.destroyed.lock().push(name.to_owned());
                 if let Some(entered) = &self.hang_destroy {
@@ -1009,10 +1089,15 @@ pub(crate) mod tests {
                     entered.notify_one();
                     std::future::pending::<()>().await;
                 }
-                if self.fail_destroy {
-                    Err("the VM is stuck".into())
+                if self.fail_destroy.load(Ordering::Relaxed) {
+                    return Err("the VM is stuck".into());
+                }
+                let mut existing = self.existing.lock();
+                if existing.iter().any(|vm| vm == name) {
+                    existing.retain(|vm| vm != name);
+                    Ok(Destroyed::Deleted)
                 } else {
-                    Ok(())
+                    Ok(Destroyed::Absent)
                 }
             })
         }
@@ -1100,7 +1185,7 @@ pub(crate) mod tests {
     async fn failed_deletion_keeps_the_record_and_the_reservation() {
         let directory = tempfile::tempdir().unwrap();
         let provider = FakeProvider {
-            fail_destroy: true,
+            fail_destroy: Arc::new(AtomicBool::new(true)),
             ..FakeProvider::default()
         };
         let context = context(provider, unused_github(), directory.path());
@@ -1114,6 +1199,90 @@ pub(crate) mod tests {
                 ..
             })]
         );
+    }
+
+    /// The record of the VM `gh-runner-a`, whose launch was requested `age_secs` ago and has
+    /// not returned.
+    fn launching(age_secs: u64) -> VmRecord {
+        VmRecord {
+            name: "gh-runner-a".to_owned(),
+            provider: ProviderKind::Incus,
+            location: None,
+            launching_since: Some(unix_now() - age_secs),
+        }
+    }
+
+    /// A VM whose launch was cut short is not found by a first deletion, which keeps its
+    /// record, so a later deletion deletes the VM once the launch created it.
+    #[tokio::test]
+    async fn a_vm_that_appears_after_a_miss_is_deleted_later() {
+        let directory = tempfile::tempdir().unwrap();
+        let existing = Arc::new(Mutex::new(Vec::new()));
+        let provider = FakeProvider {
+            existing: Arc::clone(&existing),
+            ..FakeProvider::default()
+        };
+        let context = context(provider, unused_github(), directory.path());
+        let record = launching(60);
+        context.records.add_vm(record.clone()).unwrap();
+
+        // No VM is there now, but the record stays on disk.
+        assert_eq!(delete_vm(&context, &record).await, VmDeletion::Pending);
+        assert_that!(
+            Records::load(directory.path()).unwrap().vms(),
+            elements_are![eq(&record)]
+        );
+
+        // The launch creates the VM after all, and the next deletion finds and deletes it.
+        existing.lock().push(record.name.clone());
+        assert_eq!(delete_vm(&context, &record).await, VmDeletion::Gone);
+        assert_that!(*existing.lock(), is_empty());
+        assert_that!(context.records.vms(), is_empty());
+    }
+
+    /// The record of an absent VM goes when its launch can no longer create the VM: the
+    /// launch returned, as for every record of gh-runner 0.1, or was requested longer than
+    /// the settle time ago, which is reported.
+    #[tokio::test]
+    async fn an_absent_vm_is_forgotten_once_its_launch_cannot_create_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let context = context(FakeProvider::default(), unused_github(), directory.path());
+        let returned = VmRecord {
+            name: "gh-runner-returned".to_owned(),
+            launching_since: None,
+            ..launching(0)
+        };
+        let settled = launching(LAUNCH_SETTLE_TIME.as_secs() + 60);
+        for record in [&returned, &settled] {
+            context.records.add_vm(record.clone()).unwrap();
+            assert_eq!(delete_vm(&context, record).await, VmDeletion::Gone);
+        }
+
+        assert_that!(context.records.vms(), is_empty());
+        let messages = context.reporter.snapshot(Instant::now()).messages;
+        assert_that!(
+            messages,
+            contains(matches_pattern!(Message {
+                text: eq("VM not found 24 hours after its launch was requested; forgetting it"),
+                vm: some(eq("gh-runner-a")),
+                ..
+            }))
+        );
+    }
+
+    /// A launch that returns an error creates no VM from then on, so the VM not found drops
+    /// its record, and the runner reports no VM there, which frees its reservation.
+    #[tokio::test]
+    async fn a_failed_launch_drops_its_record_and_its_reservation() {
+        let directory = tempfile::tempdir().unwrap();
+        let provider = FakeProvider {
+            fail_launch: true,
+            ..FakeProvider::default()
+        };
+        let context = context(provider, unused_github(), directory.path());
+
+        assert!(run_runner(&context).await);
+        assert_that!(Records::load(directory.path()).unwrap().vms(), is_empty());
     }
 
     /// Registers the runner `gh-runner-a` against a test server that answers with `respond`.

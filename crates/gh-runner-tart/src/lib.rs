@@ -7,7 +7,7 @@
 
 use gh_runner_core::Reporter;
 use gh_runner_core::provider::{
-    Arch, BoxFuture, GuestOs, LaunchError, Provider, ProviderError, Vm, VmSpec,
+    Arch, BoxFuture, Destroyed, GuestOs, LaunchError, Provider, ProviderError, Vm, VmSpec,
 };
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -112,7 +112,7 @@ impl Provider for Tart {
         &'a self,
         name: &'a str,
         location: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<(), ProviderError>> {
+    ) -> BoxFuture<'a, Result<Destroyed, ProviderError>> {
         Box::pin(async move {
             let run = self
                 .vms
@@ -130,13 +130,13 @@ impl Provider for Tart {
                     self.reporter.vm_eprint(name, err.to_string());
                 }
             }
-            match tart(location, &["delete", name]).await {
-                Ok(_) => {}
-                Err(err) if is_missing(&err) => {}
+            let destroyed = match tart(location, &["delete", name]).await {
+                Ok(_) => Destroyed::Deleted,
+                Err(err) if is_missing(&err) => Destroyed::Absent,
                 Err(err) => return Err(err.into()),
-            }
+            };
             self.vms.lock().remove(name);
-            Ok(())
+            Ok(destroyed)
         })
     }
 }
