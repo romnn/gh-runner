@@ -857,7 +857,7 @@ fn phase_entered(phase: Phase, job: Option<&str>) -> String {
             Some(job) => format!("job {job} started"),
             None => "job started".to_owned(),
         },
-        Phase::Removing => "deleting the VM".to_owned(),
+        Phase::Removing => "being removed".to_owned(),
         Phase::NotDeleted => "not deleted, left for the next start".to_owned(),
     }
 }
@@ -1162,7 +1162,7 @@ mod tests {
         let text = rows(&screen).join("\n");
 
         let ended = find(&screen, "job finished, and the runner exited").0;
-        assert!(ended < find(&screen, "◌ deleting the VM").0, "{text}");
+        assert!(ended < find(&screen, "◌ being removed").0, "{text}");
         assert!(!text.contains("job started"), "{text}");
     }
 

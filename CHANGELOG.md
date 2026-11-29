@@ -8,6 +8,9 @@
   after two minutes, admitting nothing.
 - When `gh-runner up` stops on its own, as when a served repository turns public, the first
   Ctrl-C no longer exits it in the middle of its cleanup; the second one exits at once.
+- Idle runners of `gh-runner up` no longer all retire while a job waits for one of them: each
+  retires only while the others still cover the queued jobs, and a single idle runner stays
+  while a job for its label is queued.
 
 ## v0.1.0
 
