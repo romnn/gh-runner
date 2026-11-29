@@ -176,7 +176,8 @@ pub enum Stage {
     Serving,
     /// Deleting every VM after an interrupt or a stop.
     Stopping,
-    /// Deleting the runner registrations left once every VM is gone.
+    /// Deleting the VMs and runner registrations left once every runner task has ended or
+    /// was cancelled.
     CleaningUpRegistrations {
         /// The registrations left to delete.
         left: usize,

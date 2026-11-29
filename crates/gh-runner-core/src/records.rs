@@ -12,13 +12,19 @@ use std::path::{Path, PathBuf};
 
 /// A VM gh-runner created or is about to create.
 ///
-/// It is written before the VM is created and removed once the VM is deleted.
+/// It is written before the VM is created and removed once the VM is deleted, or once the VM
+/// is absent and its launch can no longer create it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct VmRecord {
     pub(crate) name: String,
     pub(crate) provider: ProviderKind,
     /// Where the provider keeps the VM, as passed to the provider.
     pub(crate) location: Option<String>,
+    /// When the VM's launch was requested, in seconds since the Unix epoch, until the launch
+    /// returned.
+    /// Records written before it existed have none.
+    #[serde(default)]
+    pub(crate) launching_since: Option<u64>,
 }
 
 /// A runner registration gh-runner requested and still has to delete.
@@ -259,6 +265,16 @@ impl Records {
         self.change(|state| state.vms.push(vm))
     }
 
+    /// Saves that the launch of the VM `name` returned, so the VM exists or is no longer
+    /// being created.
+    pub(crate) fn vm_launched(&self, name: &str) -> Result<(), RecordsError> {
+        self.change(|state| {
+            for vm in state.vms.iter_mut().filter(|vm| vm.name == name) {
+                vm.launching_since = None;
+            }
+        })
+    }
+
     pub(crate) fn remove_vm(&self, name: &str) -> Result<(), RecordsError> {
         self.change(|state| state.vms.retain(|vm| vm.name != name))
     }
@@ -342,6 +358,7 @@ mod tests {
             name: name.to_owned(),
             provider: ProviderKind::Incus,
             location: Some("gh-runner".to_owned()),
+            launching_since: None,
         }
     }
 
@@ -368,7 +385,13 @@ mod tests {
         assert_that!(records.vms(), is_empty());
 
         records.add_vm(vm("first")).unwrap();
-        records.add_vm(vm("second")).unwrap();
+        records
+            .add_vm(VmRecord {
+                launching_since: Some(1_000),
+                ..vm("second")
+            })
+            .unwrap();
+        records.vm_launched("second").unwrap();
         records.remove_vm("first").unwrap();
         records.add_registration(registration("first")).unwrap();
         records.add_registration(registration("second")).unwrap();
@@ -380,6 +403,24 @@ mod tests {
         let mut expected = registration("second");
         expected.runner_id = Some(42);
         assert_that!(reloaded.registrations(), elements_are![eq(&expected)]);
+    }
+
+    /// A VM record of gh-runner 0.1, which has no launch time, reads as one whose launch
+    /// returned.
+    #[test]
+    fn a_vm_record_without_a_launch_time_reads_as_launched() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("records.json"),
+            r#"{"vms": [{"name": "old", "provider": "incus"}], "registrations": []}"#,
+        )
+        .unwrap();
+        let records = Records::load(directory.path()).unwrap();
+        let old = VmRecord {
+            location: None,
+            ..vm("old")
+        };
+        assert_that!(records.vms(), elements_are![eq(&old)]);
     }
 
     #[test]

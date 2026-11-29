@@ -21,8 +21,9 @@ pub trait Provider: Send + Sync {
     /// An implementation may leave a half-created VM behind on failure: the core calls
     /// [`Provider::destroy`] after a failed launch.
     /// The core cancels a launch only when `gh-runner up` stops and the launch outlasts the
-    /// stop's drain budget; the VM's record then stays, and the next start calls
-    /// [`Provider::destroy`].
+    /// stop's drain budget.
+    /// The VM's record then stays until [`Provider::destroy`] deletes the VM, or for an hour
+    /// if the VM never appears, as the cancelled call may still create it.
     ///
     /// # Errors
     ///
@@ -30,19 +31,29 @@ pub trait Provider: Send + Sync {
     /// whatever the budgets allow, and [`LaunchError::Other`] for every other failure.
     fn launch<'a>(&'a self, vm: &'a VmSpec) -> BoxFuture<'a, Result<Vm, LaunchError>>;
 
-    /// Force-stops and deletes the VM named `name` in `location`.
+    /// Force-stops and deletes the VM named `name` in `location`, and says whether it existed.
     ///
-    /// A VM that does not exist counts as deleted, so destroying twice succeeds.
+    /// Destroying twice returns [`Destroyed::Deleted`], then [`Destroyed::Absent`].
     /// `location` is the [`VmSpec::location`] the VM was launched with.
     ///
     /// # Errors
     ///
-    /// Returns the provider's error when the VM exists but could not be deleted.
+    /// Returns the provider's error when the VM exists but could not be deleted, or when
+    /// whether it exists is not known.
     fn destroy<'a>(
         &'a self,
         name: &'a str,
         location: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<(), ProviderError>>;
+    ) -> BoxFuture<'a, Result<Destroyed, ProviderError>>;
+}
+
+/// What [`Provider::destroy`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Destroyed {
+    /// The VM existed and is deleted now.
+    Deleted,
+    /// No VM of that name exists.
+    Absent,
 }
 
 /// The VM to launch.

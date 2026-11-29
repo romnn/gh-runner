@@ -1,6 +1,6 @@
 # 4. Every job runs in a fresh VM that is deleted afterwards, and nothing outlives gh-runner
 
-**Status:** accepted, its shutdown guarantee superseded by [ADR 15](0015-a-stop-waits-a-bounded-time-for-its-runners.md) · **Date:** 2026-11-28
+**Status:** accepted, its shutdown guarantee superseded by [ADR 15](0015-a-stop-waits-a-bounded-time-for-its-runners.md) and [ADR 16](0016-a-vm-record-goes-only-with-proof-its-vm-is-gone.md) · **Date:** 2026-11-28
 
 ## Context
 
