@@ -220,6 +220,7 @@ struct StartedJob {
 ///
 /// A shutdown never interrupts a launch, a registration request or the VM's deletion, whose
 /// results could appear after the cleanup looked for them; it ends every other step at once.
+/// A runner whose shutdown began before its launch launches nothing.
 /// The registration left at the end is then resolved by the shutdown's own cleanup.
 /// A task that `up` cancels at its drain deadline leaves its records to the cleanup after the
 /// drain and the next start.
@@ -246,6 +247,15 @@ pub(crate) async fn run(
             .map(str::to_owned),
         launching_since: Some(unix_now()),
     };
+    // A shutdown that began before the record is written skips the launch and leaves no
+    // record, so no cleanup has to delete a VM that was never created.
+    // The returned `true` frees the reservation.
+    // A shutdown that begins after this check finds the launch under way: the drain lets it
+    // end or cancels it at its deadline, and the record written below covers its VM, as
+    // ADR 16 decides.
+    if *shutdown.borrow() {
+        return true;
+    }
     if let Err(err) = context.records.add_vm(record.clone()) {
         // Without a record the VM was never created.
         reporter.vm_eprint(&name, format!("not launched: {}", error_chain(&err)));
@@ -1077,12 +1087,13 @@ pub(crate) mod tests {
         );
     }
 
-    /// A provider that never has capacity, records what it destroys, and fails to launch, to
-    /// destroy, or never returns from either when told to.
+    /// A provider that never has capacity, records what it launches and destroys, and fails
+    /// to launch, to destroy, or never returns from either when told to.
     #[derive(Default)]
     pub(crate) struct FakeProvider {
         /// The names of the VMs that exist.
         pub(crate) existing: Arc<Mutex<Vec<String>>>,
+        pub(crate) launched: Arc<Mutex<Vec<String>>>,
         pub(crate) destroyed: Arc<Mutex<Vec<String>>>,
         /// When set, `launch` fails with an error other than no capacity.
         pub(crate) fail_launch: bool,
@@ -1097,6 +1108,9 @@ pub(crate) mod tests {
 
     impl Provider for FakeProvider {
         fn launch<'a>(&'a self, vm: &'a VmSpec) -> BoxFuture<'a, Result<Vm, LaunchError>> {
+            // Recorded on the call, not when the future first runs, as a provider may start work
+            // there.
+            self.launched.lock().push(vm.name.clone());
             Box::pin(async {
                 if let Some(entered) = &self.hang_launch {
                     self.existing.lock().push(vm.name.clone());
@@ -1170,9 +1184,9 @@ pub(crate) mod tests {
         GitHub::new("unused".to_owned()).unwrap()
     }
 
-    /// Runs one admitted runner of the context's only kind to its end and returns whether
-    /// its VM is gone.
-    async fn run_runner(context: &Context) -> bool {
+    /// Runs one admitted runner of the context's only kind to its end, with a shutdown
+    /// already begun when `stopping` is set, and returns whether its VM is gone.
+    async fn run_runner(context: &Context, stopping: bool) -> bool {
         let admitted = Admitted {
             id: RunnerId::default(),
             name: "gh-runner-a".to_owned(),
@@ -1180,7 +1194,7 @@ pub(crate) mod tests {
             kind: context.selection.config().runners[0].clone(),
         };
         let (events, _events) = mpsc::unbounded_channel();
-        let (_shutdown, shutdown) = watch::channel(false);
+        let (_shutdown, shutdown) = watch::channel(stopping);
         run(context, admitted, events, shutdown).await
     }
 
@@ -1197,7 +1211,7 @@ pub(crate) mod tests {
         };
         let context = context(provider, unused_github(), directory.path());
 
-        assert!(run_runner(&context).await);
+        assert!(run_runner(&context, false).await);
         assert_that!(*destroyed.lock(), elements_are![eq("gh-runner-a")]);
         assert_that!(context.records.vms(), is_empty());
 
@@ -1213,6 +1227,31 @@ pub(crate) mod tests {
         );
     }
 
+    /// A runner whose shutdown began before its launch launches nothing, writes no VM record
+    /// and frees its reservation.
+    #[tokio::test]
+    async fn shutdown_before_the_launch_launches_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let launched = Arc::new(Mutex::new(Vec::new()));
+        let destroyed = Arc::new(Mutex::new(Vec::new()));
+        let provider = FakeProvider {
+            launched: Arc::clone(&launched),
+            destroyed: Arc::clone(&destroyed),
+            ..FakeProvider::default()
+        };
+        let context = context(provider, unused_github(), directory.path());
+
+        // The reservation is freed, as no VM is there.
+        assert!(run_runner(&context, true).await);
+
+        // The provider was asked neither to launch nor to destroy a VM.
+        assert_that!(*launched.lock(), is_empty());
+        assert_that!(*destroyed.lock(), is_empty());
+
+        // No VM record is left for a cleanup.
+        assert_that!(context.records.vms(), is_empty());
+    }
+
     /// A VM that could not be deleted keeps its record and its reservation.
     #[tokio::test]
     async fn failed_deletion_keeps_the_record_and_the_reservation() {
@@ -1223,7 +1262,7 @@ pub(crate) mod tests {
         };
         let context = context(provider, unused_github(), directory.path());
 
-        assert!(!run_runner(&context).await);
+        assert!(!run_runner(&context, false).await);
         let reloaded = Records::load(directory.path()).unwrap();
         assert_that!(
             reloaded.vms(),
@@ -1314,7 +1353,7 @@ pub(crate) mod tests {
         };
         let context = context(provider, unused_github(), directory.path());
 
-        assert!(run_runner(&context).await);
+        assert!(run_runner(&context, false).await);
         assert_that!(Records::load(directory.path()).unwrap().vms(), is_empty());
     }
 
