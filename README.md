@@ -123,35 +123,31 @@ A build needs 32 CPUs and 64 GiB of memory, more than GitHub's standard runners 
 
    ```text
    $ gh-runner up
-   serving owner/app, runs-on: ubuntu22-32c-64g
+   owner/app: serving, runs-on: ubuntu22-32c-64g
    waiting for queued jobs; press Ctrl-C to stop
    gh-runner-host-ubuntu22-32c-64g-n2l5owzhhwe1: launched at 10.144.119.184
-   gh-runner-host-ubuntu22-32c-64g-n2l5owzhhwe1: job started
-   gh-runner-host-ubuntu22-32c-64g-n2l5owzhhwe1: job finished
+   gh-runner-host-ubuntu22-32c-64g-n2l5owzhhwe1: job build started
+   gh-runner-host-ubuntu22-32c-64g-n2l5owzhhwe1: job build finished after 9m01s
    gh-runner-host-ubuntu22-32c-64g-n2l5owzhhwe1: VM deleted
    ```
 
 5. See what it is doing from another terminal, once with `gh-runner ps`, or in a dashboard that
-   follows it until <kbd>q</kbd> with `gh-runner ps --watch`:
+   follows it until <kbd>q</kbd> with `gh-runner ps --watch`, where the arrow keys select a VM to
+   show its messages:
 
    ```text
    $ gh-runner ps
-   gh-runner up: serving
+   gh-runner up on builder: serving, up 1h52m
    reserved: 4 of 8 CPUs, 8GiB of 12GiB memory
-   queued: ubuntu22-4c-8g 3 (read 21s ago)
-   GitHub: 4998 requests left, resets in 56m
+   queued: ubuntu22-4c-8g 0 (read 21s ago)
+   GitHub: 4812 of 5000 requests left, resets in 56m
 
-   NAME                                           REPOSITORY          LABEL           PHASE    AGE
-   gh-runner-builder-ubuntu22-4c-8g-o19lm1qvtiqp  romnn/gh-runner-qa  ubuntu22-4c-8g  running  8m
+   NAME                                           REPOSITORY          LABEL           PHASE    TIME  JOB
+   gh-runner-builder-ubuntu22-4c-8g-o19lm1qvtiqp  romnn/gh-runner-qa  ubuntu22-4c-8g  running  8m    integration-tests
 
-   latest messages:
-   guest images authorize the SSH key ~/.local/state/gh-runner/id_ed25519.pub
-   runs-on: ubuntu22-4c-8g  (incus image gh-runner/ubuntu22, 4 CPUs, 8GiB memory)
-   serving romnn/gh-runner-qa, runs-on: ubuntu22-4c-8g
-   waiting for queued jobs; press Ctrl-C to stop
-   gh-runner-builder-ubuntu22-4c-8g-o19lm1qvtiqp: launched at 10.144.119.243
-   gh-runner-builder-ubuntu22-4c-8g-o19lm1qvtiqp: registered in romnn/gh-runner-qa as runner 16
-   gh-runner-builder-ubuntu22-4c-8g-o19lm1qvtiqp: job started
+   latest events:
+   1h52m ago  romnn/gh-runner-qa: serving, runs-on: ubuntu22-4c-8g
+     47m ago  romnn/old-site: no longer serving
    ```
 
    Both reach `gh-runner up` through `/tmp`, so they do not see one that runs as a service with a

@@ -2,13 +2,13 @@
 //!
 //! Both run in the guest user's home directory, where the runner package was copied, and
 //! the runner lives in `actions-runner/` there.
-//! The runner's job-started hook creates `actions-runner/job-started`, which tells gh-runner
-//! that the runner took a job.
+//! The runner's job-started hook writes the job's id in its workflow, `GITHUB_JOB`, to
+//! `actions-runner/job-started`, which tells gh-runner that the runner took a job, and which.
 
 use crate::provider::GuestOs;
 use indoc::formatdoc;
 
-/// What [`job_started_script`] prints once the runner has started a job.
+/// What [`job_started_script`] prints on its first line once the runner has started a job.
 pub(crate) const JOB_STARTED: &str = "started";
 
 /// A value that cannot be embedded in a guest script safely.
@@ -53,7 +53,7 @@ pub(crate) fn start_script(
             tar -xzf '{package}' -C actions-runner
             rm '{package}'
             cd actions-runner
-            printf '#!/bin/sh\ntouch "%s/job-started"\n' "$PWD" > job-started.sh
+            printf '#!/bin/sh\nprintf %%s "$GITHUB_JOB" > "%s/job-started"\n' "$PWD" > job-started.sh
             chmod +x job-started.sh
             export ACTIONS_RUNNER_HOOK_JOB_STARTED="$PWD/job-started.sh"
             exec ./run.sh --jitconfig '{jit_config}'
@@ -70,7 +70,7 @@ pub(crate) fn start_script(
             Remove-Item '{package}'
             Set-Location actions-runner
             $marker = Join-Path $PWD 'job-started'
-            Set-Content -Path job-started.ps1 -Value "New-Item -ItemType File -Force -Path '$marker' | Out-Null"
+            Set-Content -Path job-started.ps1 -Value "[IO.File]::WriteAllText('$marker', [string]`$env:GITHUB_JOB)"
             $env:ACTIONS_RUNNER_HOOK_JOB_STARTED = Join-Path $PWD 'job-started.ps1'
             & .\run.cmd --jitconfig '{jit_config}'
             exit $LASTEXITCODE
@@ -80,15 +80,16 @@ pub(crate) fn start_script(
     })
 }
 
-/// Returns the script that prints [`JOB_STARTED`] once the runner has started a job.
+/// Returns the script that prints [`JOB_STARTED`] once the runner has started a job, and on
+/// the next line the job's id.
 pub(crate) fn job_started_script(os: GuestOs) -> String {
     match os {
-        GuestOs::Linux | GuestOs::MacOs => {
-            format!("if [ -e actions-runner/job-started ]; then echo {JOB_STARTED}; fi\n")
-        }
-        GuestOs::Windows => {
-            format!("if (Test-Path actions-runner\\job-started) {{ '{JOB_STARTED}' }}\n")
-        }
+        GuestOs::Linux | GuestOs::MacOs => format!(
+            "if [ -e actions-runner/job-started ]; then echo {JOB_STARTED}; cat actions-runner/job-started; fi\n"
+        ),
+        GuestOs::Windows => format!(
+            "if (Test-Path actions-runner\\job-started) {{ '{JOB_STARTED}'; Get-Content -Raw actions-runner\\job-started }}\n"
+        ),
     }
 }
 

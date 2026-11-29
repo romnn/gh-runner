@@ -17,6 +17,8 @@ use tokio::time::Instant;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Status {
     pub(crate) stage: Stage,
+    /// This machine's name.
+    pub(crate) host: String,
     /// The VMs that hold a reservation, or outside admission, the VMs the cleanup records
     /// name.
     pub(crate) vms: Vec<VmStatus>,
@@ -28,17 +30,23 @@ pub(crate) struct Status {
     pub(crate) queue: Vec<LabelQueue>,
     /// The GitHub rate limit, once a response reported it and until it resets.
     pub(crate) rate_limit: Option<RateLimitStatus>,
+    /// The served repositories whose latest demand read failed.
+    pub(crate) failing: Vec<RepositoryName>,
 }
 
 /// One VM of the status.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct VmStatus {
     pub(crate) name: String,
-    /// `None` for a VM an earlier run left behind, as are the label and the admission time.
+    /// `None` for a VM an earlier run left behind, as is the label.
     pub(crate) repository: Option<RepositoryName>,
     pub(crate) label: Option<Label>,
     pub(crate) phase: Phase,
-    pub(crate) admitted_at: Option<Instant>,
+    /// When the VM entered its phase as shown, or for a VM outside admission, when its
+    /// cleanup started.
+    pub(crate) phase_since: Instant,
+    /// The job its runner runs, once started, as the job's id in its workflow.
+    pub(crate) job: Option<String>,
 }
 
 /// The queued jobs of one runner label, summed over the served repositories it serves.
@@ -52,11 +60,19 @@ pub(crate) struct LabelQueue {
     pub(crate) partial: bool,
     /// When the oldest of the counted reads started, `None` while none is counted.
     pub(crate) read_at: Option<Instant>,
+    /// The counted jobs that no runner covers yet.
+    pub(crate) waiting: usize,
+    /// When the oldest job of a repository with waiting jobs was created, in seconds since
+    /// the Unix epoch.
+    pub(crate) oldest_created: Option<u64>,
+    /// The budgets without room for one more runner of the label, while jobs wait.
+    pub(crate) no_room: Vec<Budget>,
 }
 
 /// The GitHub rate limit as the latest response reported it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RateLimitStatus {
+    pub(crate) limit: u64,
     pub(crate) remaining: u64,
     pub(crate) resets_at: Instant,
     /// Whether demand reads pause until the reset, as the limit is down to its reserve.
@@ -64,12 +80,20 @@ pub(crate) struct RateLimitStatus {
 }
 
 impl Status {
-    /// Returns the status with `messages`, its times as of `now`.
-    #[cfg(any(unix, test))]
-    pub(crate) fn snapshot(&self, messages: Vec<Message>, now: Instant) -> Snapshot {
+    /// Returns the status with `messages` and the seconds since `up` started, its times as of
+    /// `now`.
+    pub(crate) fn snapshot(
+        &self,
+        messages: Vec<Message>,
+        uptime_secs: u64,
+        now: Instant,
+    ) -> Snapshot {
         let seconds_since = |then: Instant| now.saturating_duration_since(then).as_secs();
+        let unix_now = crate::runner::unix_now();
         Snapshot {
             stage: self.stage,
+            host: self.host.clone(),
+            uptime_secs,
             vms: self
                 .vms
                 .iter()
@@ -78,7 +102,8 @@ impl Status {
                     repository: vm.repository.as_ref().map(ToString::to_string),
                     label: vm.label.as_ref().map(ToString::to_string),
                     phase: vm.phase,
-                    age_secs: vm.admitted_at.map(seconds_since),
+                    phase_secs: seconds_since(vm.phase_since),
+                    job: vm.job.clone(),
                 })
                 .collect(),
             reserved_cpus: self.reserved_cpus,
@@ -93,6 +118,11 @@ impl Status {
                     queued: queue.queued,
                     partial: queue.partial,
                     read_age_secs: queue.read_at.map(seconds_since),
+                    waiting: queue.waiting,
+                    oldest_wait_secs: queue
+                        .oldest_created
+                        .map(|created| unix_now.saturating_sub(created)),
+                    no_room: queue.no_room.clone(),
                 })
                 .collect(),
             // A limit that has reset no longer holds, whatever it said.
@@ -100,6 +130,7 @@ impl Status {
                 .rate_limit
                 .filter(|rate_limit| rate_limit.resets_at > now)
                 .map(|rate_limit| RateLimitSnapshot {
+                    limit: rate_limit.limit,
                     remaining: rate_limit.remaining,
                     resets_in_secs: rate_limit
                         .resets_at
@@ -107,8 +138,28 @@ impl Status {
                         .as_secs(),
                     paused: rate_limit.paused,
                 }),
+            failing: self.failing.iter().map(ToString::to_string).collect(),
             messages,
         }
+    }
+}
+
+/// A budget that the reservations can fill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Budget {
+    /// The CPUs all VMs together may use.
+    Cpus,
+    /// The memory all VMs together may use.
+    Memory,
+}
+
+impl fmt::Display for Budget {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Cpus => "cpu",
+            Self::Memory => "mem",
+        })
     }
 }
 
@@ -191,6 +242,10 @@ impl fmt::Display for Phase {
 pub struct Snapshot {
     /// Where `up` is in its run.
     pub stage: Stage,
+    /// The name of the machine `up` runs on.
+    pub host: String,
+    /// The seconds since `up` started.
+    pub uptime_secs: u64,
     /// The VMs that hold a reservation, or outside admission, the VMs the cleanup records
     /// name.
     pub vms: Vec<VmSnapshot>,
@@ -206,6 +261,8 @@ pub struct Snapshot {
     pub queue: Vec<QueueSnapshot>,
     /// The GitHub rate limit, once a response reported it and until it resets.
     pub rate_limit: Option<RateLimitSnapshot>,
+    /// The served repositories whose latest demand read failed.
+    pub failing: Vec<String>,
     /// The latest messages, oldest first.
     pub messages: Vec<Message>,
 }
@@ -221,24 +278,28 @@ pub struct VmSnapshot {
     pub label: Option<String>,
     /// Where its runner is.
     pub phase: Phase,
-    /// The seconds since admission reserved it, `None` for a VM an earlier run left behind.
-    pub age_secs: Option<u64>,
+    /// The seconds since the VM entered its phase as shown, or for a VM an earlier run left
+    /// behind, since its cleanup started.
+    pub phase_secs: u64,
+    /// The job its runner runs, once started, as the job's id in its workflow.
+    pub job: Option<String>,
 }
 
 /// The column headings of [`VmSnapshot::cells`].
-pub const VM_COLUMNS: [&str; 5] = ["NAME", "REPOSITORY", "LABEL", "PHASE", "AGE"];
+pub const VM_COLUMNS: [&str; 6] = ["NAME", "REPOSITORY", "LABEL", "PHASE", "TIME", "JOB"];
 
 impl VmSnapshot {
-    /// Returns the VM's cells under [`VM_COLUMNS`].
+    /// Returns the VM's cells under [`VM_COLUMNS`], with `-` for what is unknown.
     #[must_use]
-    pub fn cells(&self) -> [String; 5] {
-        let unknown = || "unknown".to_owned();
+    pub fn cells(&self) -> [String; 6] {
+        let unknown = || "-".to_owned();
         [
             self.name.clone(),
             self.repository.clone().unwrap_or_else(unknown),
             self.label.clone().unwrap_or_else(unknown),
             self.phase.to_string(),
-            self.age_secs.map_or_else(unknown, age),
+            age(self.phase_secs),
+            self.job.clone().unwrap_or_default(),
         ]
     }
 }
@@ -257,6 +318,12 @@ pub struct QueueSnapshot {
     /// The seconds since the oldest of the counted reads started, `None` while none is
     /// counted.
     pub read_age_secs: Option<u64>,
+    /// The counted jobs that no runner covers yet.
+    pub waiting: usize,
+    /// The seconds since the oldest job of a repository with waiting jobs was created.
+    pub oldest_wait_secs: Option<u64>,
+    /// The budgets without room for one more runner of the label, while jobs wait.
+    pub no_room: Vec<Budget>,
 }
 
 impl QueueSnapshot {
@@ -268,10 +335,33 @@ impl QueueSnapshot {
             queued,
             partial,
             read_age_secs,
+            waiting,
+            oldest_wait_secs,
+            no_room,
         } = self;
         let partial = if *partial { ", partial" } else { "" };
+        // Such as `, 2 waiting 4m for memory`
+        let mut waiting_parts = Vec::new();
+        if *waiting > 0 {
+            waiting_parts.push(format!(", {waiting} waiting"));
+            waiting_parts.extend(oldest_wait_secs.map(age));
+            if !no_room.is_empty() {
+                let budgets: Vec<&str> = no_room
+                    .iter()
+                    .map(|budget| match budget {
+                        Budget::Cpus => "CPUs",
+                        Budget::Memory => "memory",
+                    })
+                    .collect();
+                waiting_parts.push(format!("for {}", budgets.join(" and ")));
+            }
+        }
+        let waiting_text = waiting_parts.join(" ");
         match read_age_secs {
-            Some(seconds) => format!("{label} {queued} (read {} ago{partial})", age(*seconds)),
+            Some(seconds) => format!(
+                "{label} {queued}{waiting_text} (read {} ago{partial})",
+                age(*seconds)
+            ),
             None if partial.is_empty() => format!("{label} 0 (no repository to read)"),
             None => format!("{label} not read yet"),
         }
@@ -281,6 +371,8 @@ impl QueueSnapshot {
 /// The GitHub rate limit of a [`Snapshot`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RateLimitSnapshot {
+    /// The requests allowed per hour.
+    pub limit: u64,
     /// The requests left until the reset.
     pub remaining: u64,
     /// The seconds until the limit resets.
@@ -306,6 +398,7 @@ impl Snapshot {
     #[must_use]
     pub fn rate_limit_text(&self) -> String {
         let Some(RateLimitSnapshot {
+            limit,
             remaining,
             resets_in_secs,
             paused,
@@ -319,7 +412,7 @@ impl Snapshot {
             ""
         };
         format!(
-            "{remaining} requests left, resets in {}{paused}",
+            "{remaining} of {limit} requests left, resets in {}{paused}",
             age(resets_in_secs)
         )
     }
@@ -332,6 +425,17 @@ pub fn age(seconds: u64) -> String {
         0..60 => format!("{seconds}s"),
         60..3600 => format!("{}m", seconds / 60),
         _ => format!("{}h{}m", seconds / 3600, seconds % 3600 / 60),
+    }
+}
+
+/// Formats `seconds` to the second below an hour, such as `45s` or `9m01s`, and to the minute
+/// above, such as `1h02m`.
+#[must_use]
+pub fn duration(seconds: u64) -> String {
+    match seconds {
+        0..60 => format!("{seconds}s"),
+        60..3600 => format!("{}m{:02}s", seconds / 60, seconds % 60),
+        _ => format!("{}h{:02}m", seconds / 3600, seconds % 3600 / 60),
     }
 }
 
@@ -361,9 +465,13 @@ pub fn table<const N: usize>(header: [&str; N], rows: &[[String; N]]) -> String 
 
 #[cfg(test)]
 mod tests {
-    use super::{LabelQueue, Phase, RateLimitStatus, Snapshot, Stage, Status, VmStatus, table};
+    use super::{
+        Budget, LabelQueue, Phase, RateLimitStatus, Snapshot, Stage, Status, VmStatus, duration,
+        table,
+    };
     use crate::config::{Config, HostResources, Label};
-    use crate::report::Message;
+    use crate::report::{Level, Message};
+    use crate::runner::unix_now;
     use std::num::NonZeroU32;
     use std::time::Duration;
     use tokio::time::Instant;
@@ -398,16 +506,19 @@ mod tests {
         );
     }
 
-    /// A status with a leftover VM, a partial and an unread label, and a paused rate limit.
+    /// A status with a leftover VM, a partial label whose jobs wait for memory and an unread
+    /// label, and a paused rate limit.
     fn status(now: Instant) -> Status {
         Status {
             stage: Stage::CleaningUpRegistrations { left: 1 },
+            host: "builder".to_owned(),
             vms: vec![VmStatus {
                 name: "gh-runner-left".to_owned(),
                 repository: None,
                 label: None,
                 phase: Phase::NotDeleted,
-                admitted_at: None,
+                phase_since: now - Duration::from_secs(4),
+                job: None,
             }],
             reserved_cpus: 4,
             cpu_budget: 16,
@@ -420,19 +531,27 @@ mod tests {
                     queued: 2,
                     partial: true,
                     read_at: Some(now - Duration::from_secs(75)),
+                    waiting: 2,
+                    oldest_created: Some(unix_now() - 250),
+                    no_room: vec![Budget::Memory],
                 },
                 LabelQueue {
                     label: label("b"),
                     queued: 0,
                     partial: true,
                     read_at: None,
+                    waiting: 0,
+                    oldest_created: None,
+                    no_room: Vec::new(),
                 },
             ],
             rate_limit: Some(RateLimitStatus {
+                limit: 5000,
                 remaining: 400,
                 resets_at: now + Duration::from_mins(182),
                 paused: true,
             }),
+            failing: vec!["o/r".parse().unwrap()],
         }
     }
 
@@ -441,27 +560,34 @@ mod tests {
     #[test]
     fn summaries_describe_what_is_known() {
         let now = Instant::now();
-        let snapshot = status(now).snapshot(Vec::new(), now);
+        let snapshot = status(now).snapshot(Vec::new(), 90, now);
         assert_eq!(
             snapshot.reserved_text(),
             "4 of 16 CPUs, 8GiB of 32424MiB memory"
         );
-        assert_eq!(snapshot.queue[0].text(), "a-4c-8g 2 (read 1m ago, partial)");
+        assert_eq!(
+            snapshot.queue[0].text(),
+            "a-4c-8g 2, 2 waiting 4m for memory (read 1m ago, partial)"
+        );
         assert_eq!(snapshot.queue[1].text(), "b-4c-8g not read yet");
         assert_eq!(
             snapshot.rate_limit_text(),
-            "400 requests left, resets in 3h2m; reading no jobs until it resets"
+            "400 of 5000 requests left, resets in 3h2m; reading no jobs until it resets"
         );
         assert_eq!(
             snapshot.vms[0].cells(),
-            [
-                "gh-runner-left",
-                "unknown",
-                "unknown",
-                "not deleted",
-                "unknown"
-            ]
+            ["gh-runner-left", "-", "-", "not deleted", "4s", ""]
         );
+        assert_eq!(snapshot.failing, ["o/r"]);
+    }
+
+    /// A duration counts seconds below an hour and minutes above, zero-padded after the
+    /// first unit.
+    #[test]
+    fn durations_keep_their_precision() {
+        assert_eq!(duration(45), "45s");
+        assert_eq!(duration(9 * 60 + 1), "9m01s");
+        assert_eq!(duration(3600 + 2 * 60 + 59), "1h02m");
     }
 
     /// A snapshot comes back from its JSON document unchanged.
@@ -469,10 +595,13 @@ mod tests {
     fn snapshots_round_trip_through_json() {
         let now = Instant::now();
         let messages = vec![Message {
-            text: "gh-runner-left: VM deleted".to_owned(),
-            error: false,
+            text: "VM deleted".to_owned(),
+            level: Level::Info,
+            vm: Some("gh-runner-left".to_owned()),
+            repository: None,
+            age_secs: 3,
         }];
-        let snapshot = status(now).snapshot(messages, now);
+        let snapshot = status(now).snapshot(messages, 90, now);
         let json = serde_json::to_string(&snapshot).unwrap();
         let decoded = serde_json::from_str::<Snapshot>(&json).unwrap();
         assert_eq!(decoded, snapshot);
@@ -485,10 +614,11 @@ mod tests {
         let now = Instant::now();
         let mut status = status(now);
         status.rate_limit = Some(RateLimitStatus {
+            limit: 5000,
             remaining: 0,
             resets_at: now - Duration::from_secs(1),
             paused: true,
         });
-        assert_eq!(status.snapshot(Vec::new(), now).rate_limit, None);
+        assert_eq!(status.snapshot(Vec::new(), 90, now).rate_limit, None);
     }
 }

@@ -30,7 +30,7 @@ mod up;
 pub use config::Config;
 pub use provider::Provider;
 pub use records::{RecordsError, data_directory};
-pub use report::{Message, Reporter};
+pub use report::{Level, Message, Reporter};
 pub use runner::Providers;
 pub use ssh::{SshError, ssh_key};
 pub use up::{UpError, up};

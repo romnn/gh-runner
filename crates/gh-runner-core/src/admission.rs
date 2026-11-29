@@ -10,7 +10,7 @@ use crate::config::{Config, RepositoryName, RunnerKind, Size};
 use crate::demand::{RepositoryDemand, Route};
 use crate::github::Repository;
 use crate::runner;
-use crate::status::{Phase, VmStatus};
+use crate::status::{Budget, Phase, VmStatus};
 use std::collections::BTreeMap;
 use tokio::time::Instant;
 
@@ -35,11 +35,12 @@ struct Reservation {
     cpus: u64,
     memory: u64,
     phase: Phase,
-    /// The VM's name, the repository by the name it was admitted under, and when, for the
-    /// status.
+    /// The VM's name, the repository by the name it was admitted under, when the VM entered
+    /// its phase as shown, and its runner's job, for the status.
     name: String,
     repository: RepositoryName,
-    admitted_at: Instant,
+    phase_since: Instant,
+    job: Option<String>,
 }
 
 /// The budgets and every runner's reservation.
@@ -102,7 +103,8 @@ impl Admission {
                         phase: Phase::Launching,
                         name: name.clone(),
                         repository: demand.repository.name.clone(),
-                        admitted_at: Instant::now(),
+                        phase_since: Instant::now(),
+                        job: None,
                     },
                 );
                 admitted.push(Admitted {
@@ -151,9 +153,22 @@ impl Admission {
         })
     }
 
+    /// Moves a runner to `phase`, which restarts the time in its phase when the phase shows
+    /// differently.
     pub(crate) fn set_phase(&mut self, id: RunnerId, phase: Phase) {
         if let Some(reservation) = self.reservations.get_mut(&id) {
+            if reservation.phase.to_string() != phase.to_string() {
+                reservation.phase_since = Instant::now();
+            }
             reservation.phase = phase;
+        }
+    }
+
+    /// Notes that a runner started `job`, its id in the workflow when known.
+    pub(crate) fn start_job(&mut self, id: RunnerId, job: Option<String>) {
+        self.set_phase(id, Phase::Running);
+        if let Some(reservation) = self.reservations.get_mut(&id) {
+            reservation.job = job;
         }
     }
 
@@ -171,7 +186,8 @@ impl Admission {
                 repository: Some(reservation.repository.clone()),
                 label: Some(reservation.route.label.clone()),
                 phase: reservation.phase,
-                admitted_at: Some(reservation.admitted_at),
+                phase_since: reservation.phase_since,
+                job: reservation.job.clone(),
             })
             .collect()
     }
@@ -194,16 +210,33 @@ impl Admission {
         )
     }
 
-    /// Returns the queued jobs of `route` in `demand` that none of its pending runners covers:
-    /// those without a job yet, confirmed or not.
+    /// Returns the queued jobs of `route` in `demand` that none of its pending runners covers.
     fn unmet(&self, route: &Route, demand: &RepositoryDemand) -> usize {
-        let pending = self.count(route, |phase| {
+        demand
+            .queued(&route.label)
+            .saturating_sub(self.pending(route))
+    }
+
+    /// Returns the runners of `route` without a job yet, confirmed or not.
+    pub(crate) fn pending(&self, route: &Route) -> usize {
+        self.count(route, |phase| {
             matches!(
                 phase,
                 Phase::Launching | Phase::Confirming | Phase::Registering | Phase::Waiting
             )
-        });
-        demand.queued(&route.label).saturating_sub(pending)
+        })
+    }
+
+    /// Returns the budgets that lack room for one more runner of `kind`.
+    pub(crate) fn no_room(&self, kind: &RunnerKind) -> Vec<Budget> {
+        let mut budgets = Vec::new();
+        if self.reserved_cpus() + u64::from(kind.cpus.get()) > self.cpu_budget {
+            budgets.push(Budget::Cpus);
+        }
+        if self.reserved_memory().bytes() + kind.memory.bytes() > self.memory_budget {
+            budgets.push(Budget::Memory);
+        }
+        budgets
     }
 
     fn count(&self, route: &Route, phase_matches: impl Fn(Phase) -> bool) -> usize {
@@ -225,7 +258,7 @@ mod tests {
     use crate::config::{Config, HostResources, RunnerKind};
     use crate::demand::{Job, RepositoryDemand};
     use crate::github::{Repository, RepositoryId};
-    use crate::status::Phase;
+    use crate::status::{Budget, Phase};
     use googletest::prelude::*;
     use std::num::NonZeroU32;
 
@@ -373,6 +406,48 @@ mod tests {
 
         admission.release(first.id);
         assert_eq!(labels(&admit(&mut admission, &other)), ["big-12c-24g"]);
+    }
+
+    /// The time in a phase restarts when the phase shows differently, but not from confirming
+    /// to registering, which both show as registering; a started job shows as running with its
+    /// id.
+    #[test]
+    fn the_phase_time_restarts_with_the_shown_phase() {
+        let mut admission = admission();
+        let demand = demand(&[("small-4c-8g", "2026-11-28T03:00:00Z")]);
+        let [runner] = admit(&mut admission, &demand).try_into().unwrap();
+        let since = |admission: &Admission| admission.vms()[0].phase_since;
+
+        let launched = since(&admission);
+        admission.set_phase(runner.id, Phase::Launching);
+        assert_eq!(since(&admission), launched);
+        admission.set_phase(runner.id, Phase::Confirming);
+        let confirming = since(&admission);
+        assert!(confirming > launched);
+        admission.set_phase(runner.id, Phase::Registering);
+        assert_eq!(since(&admission), confirming);
+
+        admission.start_job(runner.id, Some("build".to_owned()));
+        let [vm] = admission.vms().try_into().unwrap();
+        assert_eq!(vm.phase, Phase::Running);
+        assert_eq!(vm.job.as_deref(), Some("build"));
+        assert!(vm.phase_since > confirming);
+    }
+
+    /// A budget lacks room for a kind once the reservations leave less than the kind needs.
+    #[test]
+    fn no_room_names_the_full_budgets() {
+        let mut admission = admission();
+        let [small, big] = kinds().try_into().unwrap();
+        assert_that!(admission.no_room(&big), is_empty());
+
+        // One big runner leaves 4 CPUs and 8 GiB, which fit a small runner but not a big one.
+        admit(
+            &mut admission,
+            &demand(&[("big-12c-24g", "2026-11-28T03:00:00Z")]),
+        );
+        assert_eq!(admission.no_room(&big), [Budget::Cpus, Budget::Memory]);
+        assert_that!(admission.no_room(&small), is_empty());
     }
 
     /// Before registering, a runner rechecks that its job is still queued in a read of its own
