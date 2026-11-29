@@ -129,6 +129,8 @@ impl Admission {
     /// Confirmed runners come first: the runner may register only while its route has more
     /// queued jobs than confirmed runners without a job.
     /// A confirmed runner is registering from then on.
+    /// A refused runner leaves, so it is removing from then on and no longer covers a job when
+    /// the same read answers the next question.
     pub(crate) fn confirm(&mut self, id: RunnerId, demand: &RepositoryDemand) -> bool {
         let Some(Reservation {
             route,
@@ -138,24 +140,48 @@ impl Admission {
         else {
             return false;
         };
+        if route.repository != demand.repository.id {
+            return false;
+        }
         let confirmed_without_job = self.count(route, |phase| {
             matches!(phase, Phase::Registering | Phase::Waiting)
         });
-        let confirmed = route.repository == demand.repository.id
-            && demand.queued(&route.label) > confirmed_without_job;
-        if confirmed {
-            self.set_phase(id, Phase::Registering);
-        }
+        let confirmed = demand.queued(&route.label) > confirmed_without_job;
+        let next = if confirmed {
+            Phase::Registering
+        } else {
+            Phase::Removing
+        };
+        self.set_phase(id, next);
         confirmed
     }
 
     /// Decides from `demand`, a read of its repository, whether a runner that has waited long
-    /// for a job may retire: only while its route shows no unmet demand.
-    pub(crate) fn may_retire(&self, id: RunnerId, demand: &RepositoryDemand) -> bool {
-        self.reservations.get(&id).is_some_and(|reservation| {
-            reservation.route.repository == demand.repository.id
-                && self.unmet(&reservation.route, demand) == 0
-        })
+    /// for a job may retire.
+    ///
+    /// It may only while the other pending runners of its route still cover every queued job,
+    /// so a single idle runner stays while a job of its route is queued.
+    /// A retiring runner is removing from then on, so the next question the same read answers
+    /// no longer counts it; if its retirement fails, its runner reports it waiting again.
+    pub(crate) fn may_retire(&mut self, id: RunnerId, demand: &RepositoryDemand) -> bool {
+        let Some(Reservation {
+            route,
+            phase: Phase::Waiting,
+            ..
+        }) = self.reservations.get(&id)
+        else {
+            return false;
+        };
+        if route.repository != demand.repository.id {
+            return false;
+        }
+        // The runner itself is one of the pending runners, so the others cover every queued
+        // job when there are more pending runners than queued jobs.
+        let retiring = demand.queued(&route.label) < self.count(route, is_pending);
+        if retiring {
+            self.set_phase(id, Phase::Removing);
+        }
+        retiring
     }
 
     pub(crate) fn set_phase(&mut self, id: RunnerId, phase: Phase) {
@@ -229,12 +255,7 @@ impl Admission {
     /// Returns the queued jobs of `route` in `demand` that none of its pending runners covers:
     /// those without a job yet, confirmed or not.
     fn unmet(&self, route: &Route, demand: &RepositoryDemand) -> usize {
-        let pending = self.count(route, |phase| {
-            matches!(
-                phase,
-                Phase::Launching | Phase::Confirming | Phase::Registering | Phase::Waiting
-            )
-        });
+        let pending = self.count(route, is_pending);
         demand.queued(&route.label).saturating_sub(pending)
     }
 
@@ -251,9 +272,18 @@ impl Admission {
     }
 }
 
+/// Whether a runner in `phase` has no job yet and covers one: launching, confirming,
+/// registering or waiting.
+fn is_pending(phase: Phase) -> bool {
+    matches!(
+        phase,
+        Phase::Launching | Phase::Confirming | Phase::Registering | Phase::Waiting
+    )
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Admission, Admitted};
+    use super::{Admission, Admitted, RunnerId};
     use crate::config::{Config, HostResources, RunnerKind};
     use crate::demand::{Job, RepositoryDemand};
     use crate::github::{Repository, RepositoryId};
@@ -464,22 +494,93 @@ mod tests {
         assert!(!admission.confirm(first.id, &one_left));
     }
 
-    /// An idle runner may retire only while its route shows no unmet demand.
+    /// Returns the phase of runner `id`'s reservation.
+    fn phase(admission: &Admission, id: RunnerId) -> Option<Phase> {
+        admission
+            .reservations
+            .get(&id)
+            .map(|reservation| reservation.phase)
+    }
+
+    /// Admits runners for `jobs` queued jobs of the small kind and registers each, so they all
+    /// wait for a job.
+    fn waiting_runners(admission: &mut Admission, jobs: usize) -> Vec<Admitted> {
+        let queued = demand(&vec![("small-4c-8g", "2026-11-28T03:00:00Z"); jobs]);
+        let runners = admit(admission, &queued);
+        for runner in &runners {
+            assert!(admission.confirm(runner.id, &queued));
+            admission.set_phase(runner.id, Phase::Waiting);
+        }
+        runners
+    }
+
+    /// A single idle runner stays while a job of its route is queued, and retires once none is.
     #[test]
-    fn may_retire_only_without_unmet_demand() {
+    fn a_single_idle_runner_stays_while_its_job_is_queued() {
         let mut admission = admission();
+        let [runner] = waiting_runners(&mut admission, 1).try_into().unwrap();
+
+        // The queued job may still go to the runner.
         let one_job = demand(&[("small-4c-8g", "2026-11-28T03:00:00Z")]);
-        let [first] = admit(&mut admission, &one_job).try_into().unwrap();
-        assert!(admission.confirm(first.id, &one_job));
+        assert!(!admission.may_retire(runner.id, &one_job));
+        assert_eq!(phase(&admission, runner.id), Some(Phase::Waiting));
 
-        // The runner covers the one queued job.
+        // A job of another route does not keep it.
+        let other_route = demand(&[("big-12c-24g", "2026-11-28T03:00:00Z")]);
+        assert!(admission.may_retire(runner.id, &other_route));
+        assert_eq!(phase(&admission, runner.id), Some(Phase::Removing));
+    }
+
+    /// Several idle runners retire one at a time from one read, so the ones that stay still
+    /// cover the queued jobs.
+    #[test]
+    fn idle_runners_leave_enough_for_the_queued_jobs() {
+        let mut admission = admission();
+        let [first, second] = waiting_runners(&mut admission, 2).try_into().unwrap();
+        let one_job = demand(&[("small-4c-8g", "2026-11-28T03:00:00Z")]);
+
+        // The first retires as the second covers the job; the second then covers it alone.
         assert!(admission.may_retire(first.id, &one_job));
+        assert!(!admission.may_retire(second.id, &one_job));
+        assert_eq!(phase(&admission, first.id), Some(Phase::Removing));
+        assert_eq!(phase(&admission, second.id), Some(Phase::Waiting));
 
-        // A second queued job is not covered by any runner yet.
-        let two_jobs = demand(&[
-            ("small-4c-8g", "2026-11-28T03:00:00Z"),
-            ("small-4c-8g", "2026-11-28T03:00:01Z"),
-        ]);
-        assert!(!admission.may_retire(first.id, &two_jobs));
+        // GitHub refused the first runner's retirement, and its runner waits again, so it
+        // covers the job and the second may retire.
+        admission.set_phase(first.id, Phase::Waiting);
+        assert!(admission.may_retire(second.id, &one_job));
+    }
+
+    /// A runner waiting and a runner confirming for one queued job do not both leave, in
+    /// whichever order one read answers them.
+    #[test]
+    fn a_waiting_and_a_confirming_runner_do_not_both_leave() {
+        let one_job = demand(&[("small-4c-8g", "2026-11-28T03:00:00Z")]);
+        // Runner `waiting` registered for one job and `confirming` booted for another, which
+        // was taken elsewhere since.
+        let setup = || {
+            let mut admission = admission();
+            let two_jobs = demand(&[
+                ("small-4c-8g", "2026-11-28T03:00:00Z"),
+                ("small-4c-8g", "2026-11-28T03:00:01Z"),
+            ]);
+            let [waiting, confirming] = admit(&mut admission, &two_jobs).try_into().unwrap();
+            assert!(admission.confirm(waiting.id, &two_jobs));
+            admission.set_phase(waiting.id, Phase::Waiting);
+            admission.set_phase(confirming.id, Phase::Confirming);
+            (admission, waiting, confirming)
+        };
+
+        // The refused runner leaves, so the waiting one stays for the job.
+        let (mut admission, waiting, confirming) = setup();
+        assert!(!admission.confirm(confirming.id, &one_job));
+        assert_eq!(phase(&admission, confirming.id), Some(Phase::Removing));
+        assert!(!admission.may_retire(waiting.id, &one_job));
+
+        // The waiting runner retires, so the confirming one registers for the job.
+        let (mut admission, waiting, confirming) = setup();
+        assert!(admission.may_retire(waiting.id, &one_job));
+        assert!(admission.confirm(confirming.id, &one_job));
+        assert_eq!(phase(&admission, confirming.id), Some(Phase::Registering));
     }
 }

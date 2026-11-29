@@ -126,7 +126,7 @@ pub(crate) struct Question {
 pub(crate) enum QuestionKind {
     /// May the runner register? See [`crate::admission::Admission::confirm`].
     Confirm,
-    /// May the idle runner retire?
+    /// May the idle runner retire? See [`crate::admission::Admission::may_retire`].
     MayRetire,
 }
 
@@ -429,9 +429,7 @@ impl Runner<'_> {
                             started = Some(StartedJob { job, seen_at: Some(at) });
                         }
                         JobState::NotStarted if waiting_since.elapsed() >= IDLE_LIMIT => {
-                            retirement = Some(Box::pin(async move {
-                                self.ask(QuestionKind::MayRetire).await && self.retire(runner_id).await
-                            }));
+                            retirement = Some(Box::pin(self.retire(runner_id)));
                         }
                         JobState::NotStarted | JobState::Unknown => {}
                     }
@@ -576,12 +574,18 @@ impl Runner<'_> {
         Ok(package_name)
     }
 
-    /// Deletes the registration of a runner that waited long without a job, unless GitHub
-    /// refuses because a job just started; returns whether it retired.
+    /// Deletes the registration of a runner that waited long without a job once the loop
+    /// agrees, unless GitHub refuses because a job just started; returns whether it retired.
+    ///
+    /// The loop counts the runner as removing once it agrees, so a runner that did not retire
+    /// reports itself waiting again, which makes it cover a job again.
     async fn retire(&self, runner_id: u64) -> bool {
+        if !self.ask(QuestionKind::MayRetire).await {
+            return false;
+        }
         let name = self.name;
         let reporter = &self.context.reporter;
-        match self
+        let retired = match self
             .context
             .github
             .delete_runner(self.repository.id, runner_id)
@@ -608,7 +612,14 @@ impl Runner<'_> {
                 reporter.vm_eprint(name, format!("not retired: {}", error_chain(&err)));
                 false
             }
+        };
+        if !retired {
+            self.notify(Event::Phase {
+                id: self.id,
+                phase: Phase::Waiting,
+            });
         }
+        retired
     }
 
     /// Checks whether the runner started a job and, once it did, which.
