@@ -159,12 +159,14 @@ pub(crate) fn draw(frame: &mut Frame, shown: &Shown) {
         None => draw_events(frame, snapshot, since, messages),
     }
 
-    // A stale answer turns gray, so no color suggests a live state.
+    // A stale answer turns gray, so no color suggests a live state; the selection loses its
+    // background too, as dimmed text on it would be hard to read.
     if shown.failure.is_some() {
         frame.buffer_mut().set_style(
             body,
             Style::new()
                 .fg(Color::Reset)
+                .bg(Color::Reset)
                 .remove_modifier(Modifier::BOLD)
                 .add_modifier(Modifier::DIM),
         );
@@ -1223,6 +1225,16 @@ mod tests {
         assert_eq!(color(&screen, "no answer"), Color::Red);
         assert_eq!(color(&screen, "● build"), Color::Reset);
         assert!(rows(&screen).join("\n").contains("16s"));
+
+        // A selected VM's bar loses its background with its text color.
+        let stale_selected = Shown {
+            selected: Some(RUNNING),
+            ..stale
+        };
+        let screen = drawn(&stale_selected, 80, 24);
+        let (row, column) = find(&screen, "● build");
+        let cell = &screen[(column, row)];
+        assert_eq!((cell.fg, cell.bg), (Color::Reset, Color::Reset));
 
         let waiting = Shown {
             snapshot: None,
