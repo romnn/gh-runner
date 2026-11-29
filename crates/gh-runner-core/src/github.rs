@@ -134,8 +134,11 @@ pub(crate) struct JitConfig {
 /// The result of deleting a runner registration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Deletion {
-    /// The registration is gone, or never existed.
+    /// GitHub deleted the registration.
     Deleted,
+    /// GitHub answered 404, which it does both for a runner that does not exist and for a
+    /// repository that is gone or that the `gh` login can no longer see.
+    NotFound,
     /// GitHub refused because the runner is running a job.
     Busy,
 }
@@ -462,11 +465,10 @@ impl GitHub {
             .map(|runner| runner.id))
     }
 
-    /// Deletes the runner registration `runner_id`; a runner that does not exist counts as
-    /// deleted.
+    /// Deletes the runner registration `runner_id`.
     ///
-    /// The repository is named by id, so a 404 from a new repository of the same name never
-    /// counts as the deletion.
+    /// The repository is named by id, so a new repository of the same name never answers for
+    /// it.
     pub(crate) async fn delete_runner(
         &self,
         repository: RepositoryId,
@@ -479,7 +481,8 @@ impl GitHub {
             .send(self.client._delete(path.as_str(), None::<&()>))
             .await?;
         match response.status().as_u16() {
-            200..=299 | 404 => Ok(Deletion::Deleted),
+            200..=299 => Ok(Deletion::Deleted),
+            404 => Ok(Deletion::NotFound),
             _ => match self.error(&path, response).await {
                 // GitHub refuses to delete a runner that runs a job with 422 and a message such
                 // as "Bad request - Runner <name> is currently running a job and cannot be

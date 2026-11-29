@@ -416,6 +416,7 @@ async fn delete_leftovers(context: &Context, pending: &mut Vec<String>) -> Resul
     if !context.records.vms().is_empty() || !registrations.is_empty() {
         show_progress();
     }
+    // The VMs go first, so a 404 for the registration of a deleted VM drops its record.
     delete_vms(context, pending, &show_progress).await;
     for registration in registrations {
         runner::resolve_registration(context, &registration, runner::unix_now()).await;
@@ -533,6 +534,8 @@ fn recorded_vms(context: &Context, phase: Phase, since: Instant) -> Vec<VmStatus
 ///
 /// The VM of an abandoned runner may still run, so its registration stays for the next start,
 /// which deletes the VM first.
+/// A registration whose VM is still recorded stays on a 404, and a later attempt drops it once
+/// the VM deletion running alongside removed the VM record.
 /// The caller bounds the attempts, including a request that waits for a rate limit to pass.
 /// A record whose request is cut short stays for the next start.
 async fn resolve_registrations(context: &Context, abandoned: &[String], show_progress: &impl Fn()) {
@@ -1178,8 +1181,10 @@ mod tests {
     use crate::records::{Records, RegistrationRecord, VmRecord};
     use crate::report::{Level, Message};
     use crate::runner::tests::{FakeProvider, context, unused_github};
-    use crate::runner::{Event, Question, QuestionKind, VmDeletion};
-    use crate::scope::Scope;
+    use crate::runner::{
+        Event, Question, QuestionKind, VmDeletion, resolve_registration, unix_now,
+    };
+    use crate::scope::{Held, Scope};
     use crate::status::{LabelQueue, Phase, Stage, VmStatus};
     use googletest::prelude::*;
     use parking_lot::Mutex;
@@ -1644,6 +1649,75 @@ mod tests {
                 name: eq("gh-runner-abandoned"),
                 ..
             })]
+        );
+    }
+
+    /// A 404 for the registration of a VM that is still recorded, as after a failed deletion,
+    /// may come from a repository the `gh` login no longer sees, so the record stays and its
+    /// repository stays held: a listing without it stops `up`.
+    #[tokio::test]
+    async fn a_404_while_the_vm_is_recorded_keeps_the_repository_held() {
+        let directory = tempfile::tempdir().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let respond: test_server::Respond = Arc::new({
+            let requests = Arc::clone(&requests);
+            move |request| {
+                requests
+                    .lock()
+                    .push(format!("{} {}", request.method, request.path));
+                Some(Reply::json(404, r#"{"message": "Not Found"}"#))
+            }
+        });
+        let api = test_server::start(respond).await;
+        let github = GitHub::with_api(&api, "token".to_owned()).unwrap();
+        let context = Arc::new(context(FakeProvider::default(), github, directory.path()));
+        let name = "gh-runner-stuck";
+        context
+            .records
+            .add_vm(VmRecord {
+                name: name.to_owned(),
+                provider: ProviderKind::Incus,
+                location: None,
+                launching_since: None,
+            })
+            .unwrap();
+        let record = registration(name, 7);
+        context.records.add_registration(record.clone()).unwrap();
+
+        resolve_registration(&context, &record, unix_now()).await;
+
+        // The deletion is still asked for, and its 404 keeps the record, on disk too.
+        assert_that!(
+            *requests.lock(),
+            elements_are![eq("DELETE /repositories/1/actions/runners/7")]
+        );
+        assert_that!(
+            Records::load(directory.path()).unwrap().registrations(),
+            elements_are![eq(&record)]
+        );
+
+        // The loop holds the repository, so a complete listing that no longer shows it stops
+        // `up`.
+        let shutdown = watch::Sender::new(false);
+        let (events, _events) = mpsc::unbounded_channel();
+        let now = Instant::now();
+        let mut scope = Scope::new(
+            context.selection.kinds().collect(),
+            None,
+            &context.reporter,
+            now,
+        );
+        assert!(scope.apply(&listing(&[(1, "o/r")]), &[], now).unwrap());
+        let mut state = Admitter::new(&context, &shutdown, events, scope);
+        assert_that!(
+            state.held(),
+            elements_are![field!(Held.repository, eq(&record.repository))]
+        );
+        state.listed(&listing(&[]));
+        assert!(*shutdown.borrow());
+        assert_that!(
+            state.stopped,
+            err(matches_pattern!(UpError::IneligibleRepository { .. }))
         );
     }
 

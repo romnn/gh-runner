@@ -309,6 +309,7 @@ pub(crate) async fn run(
             phase: Phase::Removing,
         },
     );
+    // The VM goes first, so a 404 for its registration can then drop the record.
     let vm_gone = delete_vm(context, &record).await != VmDeletion::Failed;
     if vm_gone {
         notify(reporter, &events, Event::VmGone { id });
@@ -587,7 +588,7 @@ impl Runner<'_> {
         }
         let name = self.name;
         let reporter = &self.context.reporter;
-        let phase = match self
+        let not_retired = match self
             .context
             .github
             .delete_runner(self.repository.id, runner_id)
@@ -597,26 +598,32 @@ impl Runner<'_> {
                 if let Err(err) = self.context.records.remove_registration(name) {
                     reporter.vm_eprint(name, error_chain(&err));
                 }
-                reporter.vm_print(
-                    name,
-                    format!(
-                        "retired after {} minutes without a job",
-                        IDLE_LIMIT.as_secs() / 60
-                    ),
-                );
-                return true;
+                None
             }
+            // The runner is gone, or its repository is out of sight; either way it takes no
+            // job once its VM is deleted, and the cleanup after that resolves its record.
+            Ok(Deletion::NotFound) => None,
             Ok(Deletion::Busy) => {
                 reporter.vm_print(name, "not retired, GitHub reports it busy");
-                Phase::Running
+                Some(Phase::Running)
             }
             Err(err) => {
                 reporter.vm_eprint(name, format!("not retired: {}", error_chain(&err)));
-                Phase::Waiting
+                Some(Phase::Waiting)
             }
         };
-        self.notify(Event::Phase { id: self.id, phase });
-        false
+        if let Some(phase) = not_retired {
+            self.notify(Event::Phase { id: self.id, phase });
+            return false;
+        }
+        reporter.vm_print(
+            name,
+            format!(
+                "retired after {} minutes without a job",
+                IDLE_LIMIT.as_secs() / 60
+            ),
+        );
+        true
     }
 
     /// Checks whether the runner started a job and, once it did, which.
@@ -820,7 +827,14 @@ const REGISTRATION_EXPIRY_SECS: u64 = 24 * 60 * 60;
 
 /// Deletes the runner a registration record names and drops the record.
 ///
-/// A record with a runner id is deleted by id, and a 404 for it is conclusive.
+/// A record with a runner id is deleted by id.
+/// GitHub answers 404 both for a runner that is gone and for a repository the `gh` login can
+/// no longer see, so a 404 drops the record only once no VM record of its name is left.
+/// Until then the VM may still run the runner, and the record keeps its repository held for
+/// the safety rule.
+/// A record dropped on such a 404 can leave the runner listed on GitHub, which removes an
+/// offline ephemeral runner within a day.
+///
 /// Without an id, the runner is looked up by its exact name, and a miss settles nothing: the
 /// request may still create it.
 /// Such a record is dropped once it is older than a day, `now` being seconds since the Unix
@@ -878,6 +892,16 @@ pub(crate) async fn resolve_registration(
         Ok(Deletion::Deleted) => {
             reporter.vm_print(name, "runner registration deleted");
             drop_registration(context, name);
+        }
+        Ok(Deletion::NotFound) if context.records.vms().iter().all(|vm| vm.name != *name) => {
+            reporter.vm_print(name, "runner registration not found; forgetting it");
+            drop_registration(context, name);
+        }
+        Ok(Deletion::NotFound) => {
+            reporter.vm_eprint(
+                name,
+                "runner registration not found while its VM may still run; trying again later",
+            );
         }
         Ok(Deletion::Busy) => {
             reporter.vm_eprint(name, "GitHub reports the runner busy; trying again later");
@@ -1454,16 +1478,20 @@ pub(crate) mod tests {
         assert_that!(context.records.registrations(), is_empty());
     }
 
-    /// Resolves the record `registration` against a test server answering with `respond`,
-    /// and returns the records left.
+    /// Resolves the record `registration`, with the VM records `vms`, against a test server
+    /// answering with `respond`, and returns the registration records left.
     async fn resolve(
         respond: test_server::Respond,
         registration: RegistrationRecord,
+        vms: &[VmRecord],
     ) -> Vec<RegistrationRecord> {
         let directory = tempfile::tempdir().unwrap();
         let api = test_server::start(respond).await;
         let github = GitHub::with_api(&api, "token".to_owned()).unwrap();
         let context = context(FakeProvider::default(), github, directory.path());
+        for vm in vms {
+            context.records.add_vm(vm.clone()).unwrap();
+        }
         context
             .records
             .add_registration(registration.clone())
@@ -1489,19 +1517,37 @@ pub(crate) mod tests {
     async fn a_name_miss_keeps_the_registration() {
         let respond: test_server::Respond =
             Arc::new(|_| Some(Reply::json(200, r#"{"total_count": 0, "runners": []}"#)));
-        let left = resolve(respond, registration(None, 60)).await;
+        let left = resolve(respond, registration(None, 60), &[]).await;
         assert_that!(left, len(eq(1)));
     }
 
-    /// GitHub not knowing a runner id in the repository with the recorded id is conclusive.
+    /// A registration GitHub deletes is dropped, also while its VM is still recorded, as
+    /// GitHub confirmed that the runner is gone.
     #[tokio::test]
-    async fn a_404_for_a_known_id_resolves_the_registration() {
+    async fn a_deleted_registration_is_dropped() {
+        let respond: test_server::Respond = Arc::new(|request| {
+            assert_eq!(request.method, "DELETE");
+            assert_eq!(request.path, "/repositories/1/actions/runners/7");
+            Some(Reply::json(204, ""))
+        });
+        let vm = VmRecord {
+            launching_since: None,
+            ..launching(0)
+        };
+        let left = resolve(respond, registration(Some(7), 60), &[vm]).await;
+        assert_that!(left, is_empty());
+    }
+
+    /// A 404 for a registration whose VM record is gone is dropped, as no VM is left to run
+    /// the runner, whether GitHub removed it or no longer shows its repository.
+    #[tokio::test]
+    async fn a_404_once_the_vm_is_gone_drops_the_registration() {
         let respond: test_server::Respond = Arc::new(|request| {
             assert_eq!(request.method, "DELETE");
             assert_eq!(request.path, "/repositories/1/actions/runners/7");
             Some(Reply::json(404, r#"{"message": "Not Found"}"#))
         });
-        let left = resolve(respond, registration(Some(7), 60)).await;
+        let left = resolve(respond, registration(Some(7), 60), &[]).await;
         assert_that!(left, is_empty());
     }
 
@@ -1509,7 +1555,12 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn an_unknown_runner_is_forgotten_after_a_day() {
         let respond: test_server::Respond = Arc::new(|_| Some(Reply::json(500, "{}")));
-        let left = resolve(respond, registration(None, REGISTRATION_EXPIRY_SECS + 60)).await;
+        let left = resolve(
+            respond,
+            registration(None, REGISTRATION_EXPIRY_SECS + 60),
+            &[],
+        )
+        .await;
         assert_that!(left, is_empty());
     }
 
