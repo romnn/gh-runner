@@ -21,10 +21,17 @@ source "null" "ssh" {
 
 locals {
   # Packer's default PowerShell command, adapted to the SSH session the template runs in here
-  # instead of GitHub's WinRM session.
-  # Packer offers no variable for a step's `execution_policy`, so every step bypasses the policy,
-  # which allows whatever the steps' own `unrestricted` or `remotesigned` would.
-  ssh_execute_command = format("powershell -executionpolicy bypass \"& { %s }\"", join("; ", [
+  # instead of GitHub's WinRM session, for each execution policy a step can name.
+  # Packer offers no variable for a step's `execution_policy`, so every step picks the command for
+  # its own policy, and a step that names none picks packer's default, `bypass`.
+  # The policy reaches the programs a step starts too: the Service Fabric installer sets the
+  # current user's policy to `RemoteSigned`, which PowerShell refuses as overridden in a `bypass`
+  # session.
+  ssh_execute_command = {
+    for policy in ["bypass", "unrestricted", "remotesigned"] :
+    policy => format("powershell -executionpolicy %s \"& { %s }\"", policy, local.ssh_script)
+  }
+  ssh_script = join("; ", [
     "if (Test-Path variable:global:ProgressPreference) { set-variable -name variable:global:ProgressPreference -value 'SilentlyContinue' }",
     # PowerShell reports a missing script with an exit code of zero.
     "if (-not (Test-Path '{{.Path}}')) { Write-Error 'the uploaded script is missing'; exit 1 }",
@@ -39,5 +46,18 @@ locals {
     # directory, which over WinRM survives because the session holds files in it.
     "New-Item -ItemType Directory -Force -Path $env:SystemRoot\\Temp | Out-Null",
     "exit $code",
+  ])
+
+  # Packer's default command for a step that runs as the install user, started in that user's
+  # profile directory, as the template's WinRM session is.
+  # Packer runs such a step as a scheduled task, which starts in `C:\Windows\System32`, and `cmd`
+  # looks for a command in the current directory before the PATH: there, the MSYS2 test's
+  # `bash.exe` is WSL's.
+  profile_elevated_execute_command = format("powershell -executionpolicy bypass \"& { %s }\"", join("; ", [
+    "if (Test-Path variable:global:ProgressPreference) { set-variable -name variable:global:ProgressPreference -value 'SilentlyContinue' }",
+    "Set-Location $env:USERPROFILE",
+    ". {{.Vars}}",
+    "&'{{.Path}}'",
+    "exit $LastExitCode",
   ]))
 }
