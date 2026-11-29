@@ -262,10 +262,10 @@ pub(crate) async fn run(
         location: record.location.clone(),
     };
     let launched = provider.launch(&spec).await;
-    // Whatever its result, the launch creates no VM from now on, so a deletion that finds
-    // none may drop the record.
-    // Keeping the record of every failed launch would pile up one per poll while a launch
-    // keeps failing, as for a missing image.
+    // Once the launch returned, whatever its result, a deletion that finds no VM drops the
+    // record. A failed launch whose VM incus still creates is then left behind, as ADR 16
+    // accepts: keeping the record of every failed launch would pile up one per poll while a
+    // launch keeps failing, as for a missing image.
     record.launching_since = None;
     if let Err(err) = context.records.vm_launched(&name) {
         reporter.vm_eprint(&name, error_chain(&err));
