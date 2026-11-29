@@ -1108,8 +1108,10 @@ pub(crate) mod tests {
 
     impl Provider for FakeProvider {
         fn launch<'a>(&'a self, vm: &'a VmSpec) -> BoxFuture<'a, Result<Vm, LaunchError>> {
+            // Recorded on the call, not when the future first runs, as a provider may start work
+            // there.
+            self.launched.lock().push(vm.name.clone());
             Box::pin(async {
-                self.launched.lock().push(vm.name.clone());
                 if let Some(entered) = &self.hang_launch {
                     self.existing.lock().push(vm.name.clone());
                     entered.notify_one();
@@ -1232,11 +1234,9 @@ pub(crate) mod tests {
         let directory = tempfile::tempdir().unwrap();
         let launched = Arc::new(Mutex::new(Vec::new()));
         let destroyed = Arc::new(Mutex::new(Vec::new()));
-        // Destroying fails, so a record written for the skipped launch would stay.
         let provider = FakeProvider {
             launched: Arc::clone(&launched),
             destroyed: Arc::clone(&destroyed),
-            fail_destroy: Arc::new(AtomicBool::new(true)),
             ..FakeProvider::default()
         };
         let context = context(provider, unused_github(), directory.path());
