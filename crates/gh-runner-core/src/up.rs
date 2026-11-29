@@ -401,6 +401,7 @@ fn recorded_vms(context: &Context, phase: Phase, since: Instant) -> Vec<VmStatus
             phase,
             phases: vec![PhaseChange { phase, at: since }],
             job: None,
+            job_end: None,
         })
         .collect()
 }
@@ -737,6 +738,7 @@ impl<'a> Admitter<'a> {
             }
             Event::Phase { id, phase } => self.admission.set_phase(id, phase),
             Event::JobStarted { id, job, at } => self.admission.start_job(id, job, at),
+            Event::JobEnded { id, text, at } => self.admission.end_job(id, text, at),
             Event::VmGone { id } => self.admission.release(id),
             Event::Checked { rows, reply } => {
                 if let Err(err) = self.scope.check(&rows, false, &self.held()) {

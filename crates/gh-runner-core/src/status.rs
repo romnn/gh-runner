@@ -45,6 +45,15 @@ pub(crate) struct VmStatus {
     pub(crate) phases: Vec<PhaseChange>,
     /// The job its runner runs, once started, as the job's id in its workflow.
     pub(crate) job: Option<String>,
+    /// How its job ended, once it did.
+    pub(crate) job_end: Option<JobEnd>,
+}
+
+/// How and when a VM's job ended, as `up` reported it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct JobEnd {
+    pub(crate) text: String,
+    pub(crate) at: Instant,
 }
 
 /// When a VM entered a phase.
@@ -110,6 +119,12 @@ impl Status {
                         })
                         .collect(),
                     job: vm.job.clone(),
+                    job_end: vm.job_end.as_ref().map(|end| Message {
+                        text: end.text.clone(),
+                        level: crate::report::Level::Info,
+                        vm: None,
+                        age_secs: seconds_since(end.at),
+                    }),
                 })
                 .collect(),
             reserved_cpus: self.reserved_cpus,
@@ -262,6 +277,8 @@ pub struct VmSnapshot {
     pub phases: Vec<PhaseChangeSnapshot>,
     /// The job its runner runs, once started, as the job's id in its workflow.
     pub job: Option<String>,
+    /// How its job ended, as `up` reported it, once it did.
+    pub job_end: Option<Message>,
 }
 
 /// When a VM of a [`Snapshot`] entered a phase.
@@ -476,6 +493,7 @@ mod tests {
                     at: now - Duration::from_secs(4),
                 }],
                 job: None,
+                job_end: None,
             }],
             reserved_cpus: 4,
             cpu_budget: 16,

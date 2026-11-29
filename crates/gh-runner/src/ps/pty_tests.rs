@@ -224,6 +224,7 @@ fn scripted_read(directory: &Path) -> impl FnMut() -> Result<Snapshot, PsError> 
                 age_secs: 5,
             }],
             job: Some("build".to_owned()),
+            job_end: None,
         };
         Ok(Snapshot {
             stage: Stage::Serving,

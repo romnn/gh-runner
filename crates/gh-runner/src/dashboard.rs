@@ -716,7 +716,7 @@ struct Entry {
 }
 
 /// Draws the timeline of the selected VM `vm`, the newest rows that fit, oldest first: when
-/// it entered each phase, and its problems among the latest messages.
+/// it entered each phase, how its job ended, and its problems among the latest messages.
 fn draw_timeline(frame: &mut Frame, snapshot: &Snapshot, vm: &VmSnapshot, since: u64, area: Rect) {
     let place = vm.repository.as_deref().unwrap_or(EARLIER_RUN);
     let block = panel(Line::from(vec![
@@ -727,8 +727,18 @@ fn draw_timeline(frame: &mut Frame, snapshot: &Snapshot, vm: &VmSnapshot, since:
     frame.render_widget(block, area);
     let width = usize::from(inner.width);
 
-    // Phases first, so a problem in the same second follows the phase it happened in
-    let phases = vm.phases.iter().map(|change| {
+    // The phases, with the job's end before the deletion that follows it, then the problems,
+    // so a problem in the same second follows the phase it happened in
+    let mut entries = Vec::new();
+    let mut job_end = vm.job_end.as_ref().map(|end| {
+        let seconds = end.age_secs + since;
+        let line = message_line(seconds, end, "", width);
+        Entry { seconds, line }
+    });
+    for change in &vm.phases {
+        if matches!(change.phase, Phase::Removing | Phase::NotDeleted) {
+            entries.extend(job_end.take());
+        }
         let seconds = change.age_secs + since;
         let line = Line::from(vec![
             Span::styled(format!("{:>AGE_WIDTH$}  ", age(seconds)), dim()),
@@ -736,8 +746,9 @@ fn draw_timeline(frame: &mut Frame, snapshot: &Snapshot, vm: &VmSnapshot, since:
             Span::raw(" "),
             Span::raw(phase_entered(change.phase, vm.job.as_deref())),
         ]);
-        Entry { seconds, line }
-    });
+        entries.push(Entry { seconds, line });
+    }
+    entries.extend(job_end);
     let problems = snapshot
         .messages
         .iter()
@@ -749,7 +760,7 @@ fn draw_timeline(frame: &mut Frame, snapshot: &Snapshot, vm: &VmSnapshot, since:
             let line = message_line(seconds, message, "", width);
             Entry { seconds, line }
         });
-    let mut entries: Vec<Entry> = phases.chain(problems).collect();
+    entries.extend(problems);
     entries.sort_by_key(|entry| std::cmp::Reverse(entry.seconds));
     let skip = entries.len().saturating_sub(usize::from(inner.height));
     let lines: Vec<Line> = entries
@@ -819,6 +830,7 @@ mod tests {
                 })
                 .collect(),
             job: (phase == Phase::Running).then(|| "build".to_owned()),
+            job_end: None,
         }
     }
 
@@ -996,6 +1008,33 @@ mod tests {
             assert!(text.contains(line), "{line:?} in\n{text}");
         }
         assert!(text.contains("esc events"), "{text}");
+    }
+
+    /// A job that only the probe after its end saw shows how it ended, before the VM's
+    /// deletion, and no start.
+    #[test]
+    fn a_selected_vm_shows_how_its_job_ended() {
+        let mut snapshot = serving();
+        let name = "gh-runner-host-ubuntu22-4c-8g-abp7c3e1bb";
+        snapshot.vms[2] = VmSnapshot {
+            job_end: Some(message(
+                Level::Info,
+                None,
+                65,
+                "job finished, and the runner exited with exit status: 1; its output is in /l",
+            )),
+            ..vm(name, &[Phase::Launching, Phase::Waiting, Phase::Removing])
+        };
+        let selected = Shown {
+            selected: Some(name),
+            ..shown(&snapshot)
+        };
+        let screen = drawn(&selected, 80, 24);
+        let text = rows(&screen).join("\n");
+
+        let ended = find(&screen, "job finished, and the runner exited").0;
+        assert!(ended < find(&screen, "◌ deleting the VM").0, "{text}");
+        assert!(!text.contains("job started"), "{text}");
     }
 
     /// With more VMs than fit, the window of rows keeps the selected VM in view and the border

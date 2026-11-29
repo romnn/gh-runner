@@ -258,6 +258,7 @@ mod tests {
                     at: now - Duration::from_secs(90),
                 }],
                 job: Some("build".to_owned()),
+                job_end: None,
             }],
             reserved_cpus: 2,
             cpu_budget: 8,

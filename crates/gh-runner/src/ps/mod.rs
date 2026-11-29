@@ -506,6 +506,7 @@ mod tests {
             phase,
             phases: vec![PhaseChangeSnapshot { phase, age_secs: 5 }],
             job: None,
+            job_end: None,
         }
     }
 

@@ -82,6 +82,12 @@ pub(crate) enum Event {
         job: Option<String>,
         at: Instant,
     },
+    /// The runner's job ended at `at`, as `text` describes.
+    JobEnded {
+        id: RunnerId,
+        text: String,
+        at: Instant,
+    },
     /// The runner's VM is deleted, which frees its reservation before the runner task has
     /// resolved its registration.
     VmGone { id: RunnerId },
@@ -151,30 +157,44 @@ enum JobState {
     Unknown,
 }
 
-impl JobState {
-    /// Reads the output of [`guest::job_started_script`]: whether the runner started a job,
-    /// and the job's id, if the guest named it.
-    ///
-    /// The id comes from the guest, where the job may have changed it, so only an id as
-    /// GitHub allows it in a workflow counts: a letter or `_`, then letters, digits, `-` and
-    /// `_`, at most [`guest::MAX_JOB_LEN`] long.
-    /// Anything else, which could hold what a terminal takes as commands, names no job.
-    fn from_output(output: &str) -> Self {
-        let mut lines = output.lines().map(str::trim);
-        if lines.next() != Some(guest::JOB_STARTED) {
-            return Self::NotStarted;
-        }
-        let is_job_id = |id: &str| {
-            let mut characters = id.chars();
-            id.len() <= guest::MAX_JOB_LEN
-                && characters
-                    .next()
-                    .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
-                && characters.all(|character| {
-                    character.is_ascii_alphanumeric() || matches!(character, '-' | '_')
-                })
-        };
-        Self::Started(lines.next().filter(|id| is_job_id(id)).map(str::to_owned))
+/// Reads the output of [`guest::job_id_script`]: the job's id, if the guest named one.
+///
+/// The id comes from the guest, where the job may have changed it, so only an id as GitHub
+/// allows it in a workflow counts: a letter or `_`, then letters, digits, `-` and `_`, at most
+/// [`guest::MAX_JOB_LEN`] long.
+/// Anything else, which could hold what a terminal takes as commands, names no job.
+fn job_id(output: &str) -> Option<String> {
+    let id = output.lines().next()?.trim();
+    let mut characters = id.chars();
+    let valid = id.len() <= guest::MAX_JOB_LEN
+        && characters
+            .next()
+            .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && characters
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'));
+    valid.then(|| id.to_owned())
+}
+
+/// Describes how the runner wrapper ended with `status` after running `job`, its id if
+/// known, `seconds` after a probe saw the job start, or `None` when only the probe after the
+/// end saw it, its output kept in `log` when it failed.
+fn job_end_text(
+    job: Option<&str>,
+    seconds: Option<u64>,
+    status: ExitStatus,
+    log: &std::path::Path,
+) -> String {
+    let job = job.map(|job| format!(" {job}")).unwrap_or_default();
+    let after = seconds
+        .map(|seconds| format!(" after {}", age(seconds)))
+        .unwrap_or_default();
+    if status.success() {
+        format!("job{job} finished{after}")
+    } else {
+        format!(
+            "job{job} finished{after}, and the runner exited with {status}; its output is in {}",
+            log.display()
+        )
     }
 }
 
@@ -242,13 +262,11 @@ pub(crate) async fn run(
             }
         }
         Err(LaunchError::NoCapacity) => {
-            reporter.vm_print(
-                &name,
-                format!(
-                    "{} has no capacity now; retrying on a later poll",
-                    kind.provider
-                ),
-            );
+            // A session event, as it holds back every launch on the provider.
+            reporter.print(format!(
+                "{name}: {} has no capacity now; retrying on a later poll",
+                kind.provider
+            ));
         }
         Err(LaunchError::Other(err)) => {
             reporter.vm_eprint(
@@ -569,10 +587,19 @@ impl Runner<'_> {
         }
     }
 
+    /// Checks whether the runner started a job and, once it did, which.
+    ///
+    /// The id comes from a second script, so a job that keeps the marker from being read
+    /// still counts as started.
     async fn job_state(&self) -> JobState {
         let script = guest::job_started_script(self.vm.os);
         match self.context.ssh.run_script(&self.vm, &script).await {
-            Ok(output) => JobState::from_output(&output),
+            Ok(output) if output.trim() == guest::JOB_STARTED => {
+                let script = guest::job_id_script(self.vm.os);
+                let id = self.context.ssh.run_script(&self.vm, &script).await;
+                JobState::Started(id.ok().as_deref().and_then(job_id))
+            }
+            Ok(_) => JobState::NotStarted,
             Err(err) => {
                 self.context.reporter.vm_eprint(
                     self.name,
@@ -583,8 +610,9 @@ impl Runner<'_> {
         }
     }
 
-    /// Reports how the runner wrapper ended after `started`, the job it ran, if any, and
-    /// keeps its output unless the job ran and the wrapper succeeded.
+    /// Reports how the runner wrapper ended after `started`, the job it ran, if any, also to
+    /// the admission for the VM's timeline, and keeps its output unless the job ran and the
+    /// wrapper succeeded.
     fn report_exit(
         &self,
         status: ExitStatus,
@@ -605,25 +633,18 @@ impl Runner<'_> {
             );
             return;
         };
-        let job = job
-            .as_ref()
-            .map(|job| format!(" {job}"))
-            .unwrap_or_default();
-        let after = seen_at
-            .map(|seen_at| format!(" after {}", age(seen_at.elapsed().as_secs())))
-            .unwrap_or_default();
-        if status.success() {
-            reporter.vm_print(name, format!("job{job} finished{after}"));
-            if let Err(err) = std::fs::remove_file(log_path) {
-                reporter.vm_eprint(name, format!("failed to remove {log}: {err}"));
-            }
-        } else {
-            reporter.vm_print(
-                name,
-                format!(
-                    "job{job} finished{after}, and the runner exited with {status}; its output is in {log}"
-                ),
-            );
+        let seconds = seen_at.map(|seen_at| seen_at.elapsed().as_secs());
+        let text = job_end_text(job.as_deref(), seconds, status, log_path);
+        self.notify(Event::JobEnded {
+            id: self.id,
+            text: text.clone(),
+            at: Instant::now(),
+        });
+        reporter.vm_print(name, text);
+        if status.success()
+            && let Err(err) = std::fs::remove_file(log_path)
+        {
+            reporter.vm_eprint(name, format!("failed to remove {log}: {err}"));
         }
     }
 
@@ -837,7 +858,7 @@ fn random_suffix() -> String {
 pub(crate) mod tests {
     use super::ServeError;
     use super::{
-        Context, Event, JobState, MAX_NAME_LEN, Providers, REGISTRATION_EXPIRY_SECS, Runner,
+        Context, Event, MAX_NAME_LEN, Providers, REGISTRATION_EXPIRY_SECS, Runner, job_id,
         resolve_registration, run, runner_name, unix_now,
     };
     use crate::admission::{Admitted, RunnerId};
@@ -849,7 +870,7 @@ pub(crate) mod tests {
         Arch, BoxFuture, GuestOs, LaunchError, Provider, ProviderError, Vm, VmSpec,
     };
     use crate::records::{Records, RegistrationRecord, VmRecord};
-    use crate::report::Reporter;
+    use crate::report::{Message, Reporter};
     use crate::ssh::Ssh;
     use googletest::prelude::*;
     use parking_lot::Mutex;
@@ -858,6 +879,7 @@ pub(crate) mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::{mpsc, watch};
+    use tokio::time::Instant;
 
     pub(crate) fn config(name: &str, cpus: u32, memory: &str) -> Config {
         Config::parse(
@@ -874,29 +896,39 @@ pub(crate) mod tests {
         .unwrap()
     }
 
-    /// The job check's output says whether a job started, and names it only by an id GitHub
-    /// allows.
+    /// A job's end says how long it ran only when a probe saw it start, and keeps the log of a
+    /// failed wrapper.
+    #[cfg(unix)]
     #[test]
-    fn the_job_check_reads_the_marker() {
-        assert_eq!(JobState::from_output(""), JobState::NotStarted);
-        assert_eq!(JobState::from_output("started\n"), JobState::Started(None));
+    fn job_ends_say_what_is_known() {
+        use super::job_end_text;
+        use std::os::unix::process::ExitStatusExt as _;
+
+        let log = Path::new("/logs/gh-runner-a.log");
+        let success = std::process::ExitStatus::from_raw(0);
+        let failure = std::process::ExitStatus::from_raw(1 << 8);
         assert_eq!(
-            JobState::from_output("started\r\nbuild\r\n"),
-            JobState::Started(Some("build".to_owned()))
+            job_end_text(Some("build"), Some(540), success, log),
+            "job build finished after 9m"
         );
-        // An id GitHub would not allow, such as one with an escape sequence, a space or a
-        // leading digit, or one longer than the limit, names no job.
-        for id in ["te\u{1b}[2Jst", "a b", "1st", &"a".repeat(101)] {
-            assert_eq!(
-                JobState::from_output(&format!("started\n{id}")),
-                JobState::Started(None),
-                "{id}"
-            );
+        // Only the probe after the end saw the job, so its start is unknown.
+        assert_eq!(job_end_text(None, None, success, log), "job finished");
+        assert_eq!(
+            job_end_text(Some("build"), None, failure, log),
+            "job build finished, and the runner exited with exit status: 1; its output is in \
+             /logs/gh-runner-a.log"
+        );
+    }
+
+    /// The id read from the marker counts only as GitHub allows a job id.
+    #[test]
+    fn job_ids_follow_the_workflow_syntax() {
+        assert_eq!(job_id("build\r\n").as_deref(), Some("build"));
+        assert_eq!(job_id("_build-2\nignored").as_deref(), Some("_build-2"));
+        // Nothing, an escape sequence, a space, a leading digit, or one past the limit
+        for id in ["", "te\u{1b}[2Jst", "a b", "1st", &"a".repeat(101)] {
+            assert_eq!(job_id(id), None, "{id}");
         }
-        assert_eq!(
-            JobState::from_output("started\n_build-2\n"),
-            JobState::Started(Some("_build-2".to_owned()))
-        );
     }
 
     #[test]
@@ -1005,7 +1037,8 @@ pub(crate) mod tests {
     }
 
     /// A launch without capacity deletes whatever the provider may have left, drops the
-    /// record, and reports the VM gone, which frees the reservation.
+    /// record, reports the VM gone, which frees the reservation, and says so as an event of
+    /// the session.
     #[tokio::test]
     async fn no_capacity_cleans_up_and_frees_the_reservation() {
         let directory = tempfile::tempdir().unwrap();
@@ -1019,6 +1052,17 @@ pub(crate) mod tests {
         assert!(run_runner(&context).await);
         assert_that!(*destroyed.lock(), elements_are![eq("gh-runner-a")]);
         assert_that!(context.records.vms(), is_empty());
+
+        // The refusal is a session event, about no VM, as `up` always printed it.
+        let messages = context.reporter.snapshot(Instant::now()).messages;
+        assert_that!(
+            messages,
+            contains(matches_pattern!(Message {
+                text: eq("gh-runner-a: incus has no capacity now; retrying on a later poll"),
+                vm: none(),
+                ..
+            }))
+        );
     }
 
     /// A VM that could not be deleted keeps its record and its reservation.
