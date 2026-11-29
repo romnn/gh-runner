@@ -1,6 +1,6 @@
-# 17. A runner task owns its VM until the VM is gone, and only its report of that frees the reservation
+# 17. A runner task owns its VM until the VM is gone, and from a stop on `up` alone deletes registrations
 
-**Status:** accepted · **Date:** 2026-11-29
+**Status:** accepted · **Date:** 2026-11-29 · **Supersedes:** the deletion of registrations after a stop of [ADR 15](0015-a-stop-waits-a-bounded-time-for-its-runners.md) and [ADR 16](0016-a-vm-record-goes-only-with-proof-its-vm-is-gone.md)
 
 ## Context
 
@@ -15,18 +15,34 @@ checked before each retry started, so a repository that turned public or left th
 while such a VM ran did not stop `up`.
 The reservation was then freed in three places: by the runner's event, by its task's result,
 and by a retry that found no record.
+Once a stop began, a registration had two owners, the runner task and the cleanup after the
+drain, which skipped the registrations of the runners the drain cancelled, as their VMs might
+still run.
+Whether a task had ended then decided whether a registration that GitHub would delete was
+deleted, and in that cleanup one request that GitHub left waiting held up all the others.
 
 ## Decision
 
 A runner task owns its VM from the write of the VM's record until the VM is gone.
 A failed deletion is tried again 30 seconds after the failed try, and once more as soon as a
 stop began.
-After each try at the VM, the task tries to delete the runner's registration, if one is
-recorded.
+While `up` serves, the task tries to delete the runner's registration, if one is recorded,
+after each try at the VM.
 The next try at the VM does not wait for that deletion, which a GitHub rate limit can delay
 for minutes; it is cut short, and its record stays for a later try.
-The deletion after the last try, the one that finds the VM gone or the one after a stop, runs
-to its end, which the drain bounds.
+
+From the moment a stop begins, `up` alone deletes registrations.
+The runner tasks stop their registration work then, and only finish their VM work.
+One sweep starts at the stop, runs alongside the drain and through the minute of cleanup after
+it, and ends once no registration is recorded.
+Each pass reads the records again, so it finds the registrations that settled during the drain,
+and tries them all at once, so a request that GitHub leaves waiting holds up no other.
+Each try keeps the rules for one registration: a deletion GitHub confirms drops the record, a
+404 drops it only once its VM's record is gone, as GitHub also answers 404 for a repository the
+`gh` login no longer sees, and a request GitHub does not yet list by name stays recorded.
+The registrations of cancelled runners are tried like any other: GitHub refuses to delete a
+runner that runs a job, and one it deletes takes no new job, while the VM's record stays for
+the cleanup.
 
 The task sends `Event::VmGone` once its VM is deleted or absent, and at once when it launched
 none, as when a stop came first or the VM's record could not be written.
@@ -55,6 +71,10 @@ listing completes for 5 minutes.
 The last try of ADR 15 and the deletions of ADR 16 while `up` serves are each runner task's
 own, so no other task ever deletes a VM a runner task owns.
 The VM of a runner task that panicked is not tried again until the cleanup after the drain.
+A stop deletes every registration GitHub accepts to delete within the bounds of ADR 15, those of
+cancelled runners included, and a safety stop deletes the registrations in the repository that
+caused it without waiting for the drain.
+A registration that is left is reported, and the next start tries it again.
 
 ## References
 
@@ -64,5 +84,5 @@ The VM of a runner task that panicked is not tried again until the cleanup after
 - [ADR 16](0016-a-vm-record-goes-only-with-proof-its-vm-is-gone.md), whose `delete_vm` each try
   uses.
 - `run` and `remove` in `crates/gh-runner-core/src/runner.rs`, `Admission::held` in
-  `crates/gh-runner-core/src/admission.rs`, and `Admitter::task_ended` in
-  `crates/gh-runner-core/src/up.rs`.
+  `crates/gh-runner-core/src/admission.rs`, and `Admitter::task_ended`, `clean_up_from_stop`
+  and `resolve_registrations` in `crates/gh-runner-core/src/up.rs`.

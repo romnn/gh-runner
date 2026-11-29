@@ -225,7 +225,7 @@ struct StartedJob {
 /// failing keeps its reservation and its repository held.
 /// A shutdown never interrupts a launch, a registration request or a try at deleting the VM,
 /// whose results could appear after the cleanup looked for them; it ends every other step at
-/// once, except as [`remove`] says.
+/// once.
 /// A runner whose shutdown began before its launch launches nothing.
 /// A task that `up` cancels at its drain deadline leaves its records to the cleanup after the
 /// drain and the next start.
@@ -335,9 +335,9 @@ pub(crate) async fn run(
 /// A failed try at the VM is followed by the next one [`DELETION_RETRY_INTERVAL`] later,
 /// which cuts short a registration deletion that still waits, as for a GitHub rate limit;
 /// the registration's record stays for a later try.
-/// A shutdown cuts that wait short and makes the next try at the VM the last.
-/// The registration's deletion after the last try runs to its end, which the drain bounds,
-/// and a VM the last try does not delete keeps its record for the cleanup after the drain.
+/// From a shutdown on, `up` alone deletes registrations, so the shutdown cuts the task's
+/// deletion of its registration and its wait short, and the next try at the VM is the last.
+/// A VM the last try does not delete keeps its record for the cleanup after the drain.
 async fn remove(
     context: &Context,
     id: RunnerId,
@@ -348,12 +348,12 @@ async fn remove(
     loop {
         // A try that starts once a shutdown began is the last.
         let last = *shutdown.borrow();
-        let gone = delete_vm(context, record).await != VmDeletion::Failed;
-        if gone {
+        if delete_vm(context, record).await != VmDeletion::Failed {
             notify(&context.reporter, events, Event::VmGone { id });
+            until_shutdown(shutdown, resolve_recorded(context, &record.name)).await;
+            return;
         }
-        if gone || last {
-            resolve_recorded(context, &record.name).await;
+        if last {
             return;
         }
         // The deadline starts at the failed try, so the registration cannot delay the next.
@@ -1442,8 +1442,8 @@ pub(crate) mod tests {
         // The shutdown gave the VM one more try, and no try reported it gone.
         assert_that!(*destroyed.lock(), len(eq(3)));
         assert!(!reported_gone(&mut received));
-        // The last try still went on to the registration.
-        assert_that!(context.records.registrations(), is_empty());
+        // From the shutdown on, the registration is `up`'s to delete, so the task left it.
+        assert_that!(context.records.registrations(), len(eq(1)));
         let reloaded = Records::load(directory.path()).unwrap();
         assert_that!(
             reloaded.vms(),

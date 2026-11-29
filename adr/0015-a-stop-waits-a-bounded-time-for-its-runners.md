@@ -1,6 +1,6 @@
 # 15. A stop waits a bounded time for its runners and leaves the rest to the next start
 
-**Status:** accepted, its cleanup after the drain and at the next start superseded by [ADR 16](0016-a-vm-record-goes-only-with-proof-its-vm-is-gone.md) · **Date:** 2026-11-29 · **Supersedes:** the shutdown guarantee of [ADR 4](0004-one-job-per-fresh-vm.md)
+**Status:** accepted, its cleanup after the drain and at the next start superseded by [ADR 16](0016-a-vm-record-goes-only-with-proof-its-vm-is-gone.md), and its deletion of registrations after a stop by [ADR 17](0017-a-runner-task-owns-its-vm-until-it-is-gone.md) · **Date:** 2026-11-29 · **Supersedes:** the shutdown guarantee of [ADR 4](0004-one-job-per-fresh-vm.md)
 
 ## Context
 

@@ -925,11 +925,13 @@ pub(crate) mod test_server {
         pub(crate) if_none_match: Option<String>,
     }
 
-    /// An answer: a status, extra header lines such as `etag: "a"`, and a JSON body.
+    /// An answer: a status, extra header lines such as `etag: "a"`, and a JSON body, or no
+    /// answer at all while `stalled`.
     pub(crate) struct Reply {
         pub(crate) status: u16,
         pub(crate) headers: Vec<String>,
         pub(crate) body: String,
+        pub(crate) stalled: bool,
     }
 
     impl Reply {
@@ -938,6 +940,15 @@ pub(crate) mod test_server {
                 status,
                 headers: Vec::new(),
                 body: body.to_owned(),
+                stalled: false,
+            }
+        }
+
+        /// Takes the request and never answers it, as GitHub does with a request that hangs.
+        pub(crate) fn stalled() -> Self {
+            Self {
+                stalled: true,
+                ..Self::json(0, "")
             }
         }
     }
@@ -987,6 +998,10 @@ pub(crate) mod test_server {
                     let Some(reply) = respond(&request) else {
                         return;
                     };
+                    if reply.stalled {
+                        // The connection stays open, unanswered, as long as this task waits.
+                        std::future::pending::<()>().await;
+                    }
                     let mut response = format!(
                         "HTTP/1.1 {} X\r\ncontent-type: application/json\r\n\
                          content-length: {}\r\nconnection: close\r\n",
@@ -1134,6 +1149,7 @@ mod tests {
                     status,
                     headers: headers.into_iter().map(str::to_owned).collect(),
                     body: body.to_owned(),
+                    stalled: false,
                 })
             }
         });
@@ -1199,6 +1215,7 @@ mod tests {
                     status,
                     headers: headers.into_iter().map(str::to_owned).collect(),
                     body: body.to_owned(),
+                    stalled: false,
                 })
             }
         });

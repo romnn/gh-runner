@@ -20,7 +20,8 @@
 - `gh-runner up` keeps a runner whose VM it could not delete until the VM is gone: it tries
   again every 30 seconds and once more when it stops, and the runner's repository stays under
   the public-repository check meanwhile, so `up` stops when that repository goes out of sight,
-  or turns public while the runner's kind does not list its id.
+  or turns public while the runner's kind does not list its id; from the start of a stop, `up`
+  deletes the runner registrations, those of runners it cancels included.
 
 ## v0.1.0
 
