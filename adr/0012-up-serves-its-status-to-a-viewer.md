@@ -1,6 +1,6 @@
 # 12. `gh-runner up` serves its live status, and `gh-runner ps --watch` shows it
 
-**Status:** accepted · **Date:** 2026-11-28
+**Status:** accepted, its rows of VMs outside admission superseded by [ADR 16](0016-up-owns-its-vms-and-reconciles-them.md) · **Date:** 2026-11-28
 
 ## Context
 

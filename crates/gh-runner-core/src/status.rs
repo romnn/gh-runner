@@ -20,8 +20,8 @@ pub(crate) struct Status {
     pub(crate) stage: Stage,
     /// This machine's name.
     pub(crate) host: String,
-    /// The VMs that hold a reservation, or outside admission, the VMs the cleanup records
-    /// name.
+    /// The VMs that hold a reservation, or outside admission, the VMs a cleanup deletes or
+    /// could not delete.
     pub(crate) vms: Vec<VmStatus>,
     pub(crate) reserved_cpus: u64,
     pub(crate) cpu_budget: u64,
@@ -170,13 +170,13 @@ pub enum Stage {
     /// Taking the lock, preparing its files and listing the repositories to serve.
     #[default]
     Starting,
-    /// Deleting the VMs and runner registrations an earlier run left behind.
+    /// Deleting the VMs and runner registrations earlier runs left behind.
     CleaningUpLeftovers,
     /// Admitting runners for queued jobs.
     Serving,
     /// Deleting every VM after an interrupt or a stop.
     Stopping,
-    /// Deleting the runner registrations left once every VM is gone.
+    /// Deleting the VMs and runner registrations left once every runner task has ended.
     CleaningUpRegistrations {
         /// The registrations left to delete.
         left: usize,
@@ -216,8 +216,8 @@ pub enum Phase {
     Running,
     /// The VM and the registration are being deleted.
     Removing,
-    /// The VM is still recorded once its runner ended: its deletion failed, or the drain
-    /// deadline of a stop cancelled its runner; the next start deletes it.
+    /// The VM may still exist once its runner ended: its deletion failed, or the drain deadline
+    /// of a stop cancelled its runner; a later cleanup deletes it.
     NotDeleted,
 }
 
@@ -247,8 +247,8 @@ pub struct Snapshot {
     pub host: String,
     /// The seconds since `up` started.
     pub uptime_secs: u64,
-    /// The VMs that hold a reservation, or outside admission, the VMs the cleanup records
-    /// name.
+    /// The VMs that hold a reservation, or outside admission, the VMs a cleanup deletes or
+    /// could not delete.
     pub vms: Vec<VmSnapshot>,
     /// The CPUs the VMs' reservations hold.
     pub reserved_cpus: u64,

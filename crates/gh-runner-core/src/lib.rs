@@ -27,6 +27,7 @@ mod scope;
 pub mod selection;
 mod ssh;
 pub mod status;
+mod sweep;
 mod up;
 
 pub use config::Config;

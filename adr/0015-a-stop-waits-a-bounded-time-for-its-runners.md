@@ -1,6 +1,6 @@
 # 15. A stop waits a bounded time for its runners and leaves the rest to the next start
 
-**Status:** accepted · **Date:** 2026-11-29 · **Supersedes:** the shutdown guarantee of [ADR 4](0004-one-job-per-fresh-vm.md)
+**Status:** accepted, its cleanup of leftover VMs superseded by [ADR 16](0016-up-owns-its-vms-and-reconciles-them.md) · **Date:** 2026-11-29 · **Supersedes:** the shutdown guarantee of [ADR 4](0004-one-job-per-fresh-vm.md)
 
 ## Context
 

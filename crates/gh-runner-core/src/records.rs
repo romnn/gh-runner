@@ -1,24 +1,36 @@
-//! The data directory and the runtime directory with their locks, and the cleanup records
-//! that let a later start delete whatever a run left behind: the VMs, and the runner
-//! registrations.
+//! The data directory and the runtime directory with their locks, the installation's owner id,
+//! and the cleanup records that let a later start delete whatever a run left behind: the
+//! locations of its VMs, and the runner registrations.
 
 use crate::config::ProviderKind;
 use crate::github::Repository;
+use crate::provider::{Location, Owner};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-/// A VM gh-runner created or is about to create.
+/// A VM gh-runner 0.1 created or was about to create, which it recorded before creating it.
 ///
-/// It is written before the VM is created and removed once the VM is deleted.
+/// Later versions find their VMs by listing [`LocationRecord`]s instead, so they only remove
+/// these records once the VM is deleted.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct VmRecord {
     pub(crate) name: String,
     pub(crate) provider: ProviderKind,
-    /// Where the provider keeps the VM, as passed to the provider.
+    /// Where the provider kept the VM, as the config named it.
     pub(crate) location: Option<String>,
+}
+
+/// A location a run creates VMs in, recorded before the first VM there is created.
+///
+/// Every later start lists it for this installation's VMs; an empty listing does not remove
+/// it, as a VM whose creation was still under way can appear there later.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LocationRecord {
+    pub(crate) provider: ProviderKind,
+    pub(crate) location: Location,
 }
 
 /// A runner registration gh-runner requested and still has to delete.
@@ -51,6 +63,9 @@ pub(crate) struct RegistrationRecord {
 struct State {
     vms: Vec<VmRecord>,
     registrations: Vec<RegistrationRecord>,
+    /// Absent in the records of gh-runner 0.1.
+    #[serde(default)]
+    locations: Vec<LocationRecord>,
 }
 
 /// The cleanup records, kept in memory and in a JSON file that every change rewrites.
@@ -88,6 +103,15 @@ pub enum RecordsError {
     )]
     UnsafeRuntimeDirectory {
         /// The runtime directory.
+        path: PathBuf,
+    },
+    /// The owner file does not hold an owner id.
+    #[error(
+        "{path} does not hold a gh-runner owner id; restore it, or delete it and the VMs it \
+         owned, then start again"
+    )]
+    InvalidOwner {
+        /// The owner file.
         path: PathBuf,
     },
     /// The records file is not valid JSON of the expected shape.
@@ -209,6 +233,44 @@ fn try_lock(file: File, path: PathBuf) -> Result<File, RecordsError> {
     }
 }
 
+/// Returns this installation's owner, from the file `owner` in `data_directory`, which it
+/// creates with a new owner when it is missing.
+///
+/// The caller holds the data directory's [`lock`], so no other run creates the file at once.
+pub(crate) fn owner(data_directory: &Path) -> Result<Owner, RecordsError> {
+    let path = data_directory.join("owner");
+    match std::fs::read_to_string(&path) {
+        Ok(id) => Owner::parse(id.trim()).ok_or(RecordsError::InvalidOwner { path }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let owner = Owner::generate();
+            write_durably(&path, owner.as_str().as_bytes())?;
+            Ok(owner)
+        }
+        Err(source) => Err(RecordsError::Io { path, source }),
+    }
+}
+
+/// Writes `contents` to a temporary file, flushes it to disk, renames it over `path` and
+/// flushes the directory, so neither a crash nor a power loss leaves a half-written or missing
+/// file.
+fn write_durably(path: &Path, contents: &[u8]) -> Result<(), RecordsError> {
+    let temporary = path.with_extension("tmp");
+    let mut file = File::create(&temporary).map_err(io_error(&temporary))?;
+    file.write_all(contents).map_err(io_error(&temporary))?;
+    file.sync_all().map_err(io_error(&temporary))?;
+    std::fs::rename(&temporary, path).map_err(io_error(path))?;
+    // Flushing the directory makes the rename durable; the standard library offers no way to do
+    // that on Windows.
+    #[cfg(unix)]
+    {
+        let directory = path.parent().unwrap_or(Path::new("."));
+        File::open(directory)
+            .and_then(|directory| directory.sync_all())
+            .map_err(io_error(directory))?;
+    }
+    Ok(())
+}
+
 impl Records {
     /// Loads the records file in `data_directory`; a missing file holds no records.
     pub(crate) fn load(data_directory: &Path) -> Result<Self, RecordsError> {
@@ -229,6 +291,11 @@ impl Records {
         })
     }
 
+    /// Returns the records file.
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub(crate) fn vms(&self) -> Vec<VmRecord> {
         self.state.lock().vms.clone()
     }
@@ -241,8 +308,8 @@ impl Records {
         self.state.lock().registrations.len()
     }
 
-    pub(crate) fn has_vm(&self, name: &str) -> bool {
-        self.state.lock().vms.iter().any(|vm| vm.name == name)
+    pub(crate) fn locations(&self) -> Vec<LocationRecord> {
+        self.state.lock().locations.clone()
     }
 
     pub(crate) fn registration(&self, name: &str) -> Option<RegistrationRecord> {
@@ -254,9 +321,23 @@ impl Records {
             .cloned()
     }
 
-    /// Adds `vm` and saves it to disk before returning, so the VM may be created.
+    /// Adds `vm`, as gh-runner 0.1 did before creating it.
+    #[cfg(test)]
     pub(crate) fn add_vm(&self, vm: VmRecord) -> Result<(), RecordsError> {
         self.change(|state| state.vms.push(vm))
+    }
+
+    /// Adds `location` unless it is recorded already, and saves it to disk before returning, so
+    /// a VM may be created there.
+    pub(crate) fn add_location(&self, location: &LocationRecord) -> Result<(), RecordsError> {
+        if self.state.lock().locations.contains(location) {
+            return Ok(());
+        }
+        self.change(|state| {
+            if !state.locations.contains(location) {
+                state.locations.push(location.clone());
+            }
+        })
     }
 
     pub(crate) fn remove_vm(&self, name: &str) -> Result<(), RecordsError> {
@@ -302,46 +383,30 @@ impl Records {
         Ok(())
     }
 
-    /// Writes the records to a temporary file, flushes it to disk, renames it over the
-    /// records file and flushes the directory, so neither a crash nor a power loss leaves a
-    /// half-written or missing file.
+    /// Writes the records durably, as [`write_durably`] does.
     fn save(&self, state: &State) -> Result<(), RecordsError> {
         let json = serde_json::to_vec_pretty(state).map_err(|source| RecordsError::Corrupt {
             path: self.path.clone(),
             source,
         })?;
-        let temporary = self.path.with_extension("json.tmp");
-        let mut file = File::create(&temporary).map_err(io_error(&temporary))?;
-        file.write_all(&json).map_err(io_error(&temporary))?;
-        file.sync_all().map_err(io_error(&temporary))?;
-        std::fs::rename(&temporary, &self.path).map_err(io_error(&self.path))?;
-        // Flushing the directory makes the rename durable; the standard library offers no
-        // way to do that on Windows.
-        #[cfg(unix)]
-        {
-            let directory = self.path.parent().unwrap_or(Path::new("."));
-            File::open(directory)
-                .and_then(|directory| directory.sync_all())
-                .map_err(io_error(directory))?;
-        }
-        Ok(())
+        write_durably(&self.path, &json)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Records, RecordsError, RegistrationRecord, VmRecord, lock};
+    use super::{LocationRecord, Records, RecordsError, RegistrationRecord, lock, owner};
     #[cfg(unix)]
     use super::{lock_runtime, runtime_directory_in};
     use crate::config::ProviderKind;
     use crate::github::{Repository, RepositoryId};
+    use crate::provider::Location;
     use googletest::prelude::*;
 
-    fn vm(name: &str) -> VmRecord {
-        VmRecord {
-            name: name.to_owned(),
+    fn location(place: &str) -> LocationRecord {
+        LocationRecord {
             provider: ProviderKind::Incus,
-            location: Some("gh-runner".to_owned()),
+            location: Location::new(place.to_owned()),
         }
     }
 
@@ -365,21 +430,59 @@ mod tests {
     fn records_persist_across_loads() {
         let directory = tempfile::tempdir().unwrap();
         let records = Records::load(directory.path()).unwrap();
-        assert_that!(records.vms(), is_empty());
+        assert_that!(records.locations(), is_empty());
 
-        records.add_vm(vm("first")).unwrap();
-        records.add_vm(vm("second")).unwrap();
-        records.remove_vm("first").unwrap();
+        // A location is recorded once.
+        for place in ["local:default", "local:default/fast", "local:default"] {
+            records.add_location(&location(place)).unwrap();
+        }
         records.add_registration(registration("first")).unwrap();
         records.add_registration(registration("second")).unwrap();
         records.set_runner_id("second", 42).unwrap();
         records.remove_registration("first").unwrap();
 
         let reloaded = Records::load(directory.path()).unwrap();
-        assert_that!(reloaded.vms(), elements_are![eq(&vm("second"))]);
+        assert_that!(
+            reloaded.locations(),
+            elements_are![
+                eq(&location("local:default")),
+                eq(&location("local:default/fast"))
+            ]
+        );
         let mut expected = registration("second");
         expected.runner_id = Some(42);
         assert_that!(reloaded.registrations(), elements_are![eq(&expected)]);
+    }
+
+    /// The records of gh-runner 0.1 have no locations, and their VMs can be removed.
+    #[test]
+    fn records_of_gh_runner_0_1_load() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("records.json"),
+            r#"{"vms": [{"name": "gh-runner-a", "provider": "incus", "location": null}], "registrations": []}"#,
+        )
+        .unwrap();
+        let records = Records::load(directory.path()).unwrap();
+        assert_that!(records.locations(), is_empty());
+        assert_that!(records.vms(), len(eq(1)));
+        records.remove_vm("gh-runner-a").unwrap();
+        assert_that!(Records::load(directory.path()).unwrap().vms(), is_empty());
+    }
+
+    /// The owner is created once and read back on every later start, and a file that does
+    /// not hold one is an error rather than a new owner, which would disown the VMs.
+    #[test]
+    fn the_owner_persists() {
+        let directory = tempfile::tempdir().unwrap();
+        let first = owner(directory.path()).unwrap();
+        assert_eq!(owner(directory.path()).unwrap(), first);
+
+        std::fs::write(directory.path().join("owner"), "not an owner").unwrap();
+        assert_that!(
+            owner(directory.path()),
+            err(matches_pattern!(RecordsError::InvalidOwner { .. }))
+        );
     }
 
     #[test]

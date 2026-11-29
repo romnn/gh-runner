@@ -217,7 +217,7 @@ pub struct Label(String);
 
 impl Label {
     /// The longest label that still fits in a VM name, which is a hostname of at most 63
-    /// characters, beside `gh-runner-` and a 12-character random suffix.
+    /// characters, beside `gh-runner-` and a 12-character suffix of the owner and a nonce.
     pub const MAX_LEN: usize = 40;
 
     /// Returns the label as GitHub shows it.

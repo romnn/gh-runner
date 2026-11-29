@@ -9,7 +9,7 @@
 use crate::config::{Config, RepositoryName, RunnerKind, Size};
 use crate::demand::{RepositoryDemand, Route};
 use crate::github::Repository;
-use crate::runner;
+use crate::provider::Owner;
 use crate::status::{JobEnd, Phase, PhaseChange, VmStatus};
 use std::collections::BTreeMap;
 use tokio::time::Instant;
@@ -64,7 +64,7 @@ impl Admission {
     }
 
     /// Reserves and returns the runners to start now for `demand`, among the runner `kinds`,
-    /// each with a new VM name for `host`.
+    /// each with a new VM name of `owner` on `host`.
     ///
     /// The repository's routes are walked oldest queued job first.
     /// A route gets a runner for each queued job not yet covered by one of its pending runners,
@@ -73,6 +73,7 @@ impl Admission {
         &mut self,
         demand: &RepositoryDemand,
         kinds: &[&RunnerKind],
+        owner: &Owner,
         host: &str,
     ) -> Vec<Admitted> {
         let mut routes: Vec<_> = demand.routes.iter().collect();
@@ -94,7 +95,7 @@ impl Admission {
             while self.unmet(&route, demand) > 0 && self.fits(cpus, memory) {
                 let id = RunnerId(self.next_id);
                 self.next_id += 1;
-                let name = runner::new_name(host, &kind.label);
+                let name = owner.new_name(host, &kind.label);
                 self.reservations.insert(
                     id,
                     Reservation {
@@ -327,7 +328,12 @@ mod tests {
 
     fn admit(admission: &mut Admission, demand: &RepositoryDemand) -> Vec<Admitted> {
         let kinds = kinds();
-        admission.admit(demand, &kinds.iter().collect::<Vec<_>>(), "host")
+        admission.admit(
+            demand,
+            &kinds.iter().collect::<Vec<_>>(),
+            &crate::runner::tests::owner(),
+            "host",
+        )
     }
 
     fn labels(admitted: &[Admitted]) -> Vec<&str> {

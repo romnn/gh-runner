@@ -1,15 +1,15 @@
 //! One runner's life: launch its VM, register it, run its job, and delete everything again.
 
 use crate::admission::{Admitted, RunnerId};
-use crate::config::{Label, ProviderKind, RepositoryName, RunnerKind};
+use crate::config::{ProviderKind, RepositoryName, RunnerKind};
 use crate::error_chain;
 use crate::github::{
     Deletion, GitHub, GitHubError, JitConfig, ListedRepository, Listing, Repository, RepositoryId,
 };
 use crate::guest::{self, GuestError};
 use crate::package::{PackageError, Packages};
-use crate::provider::{BoxFuture, LaunchError, Provider, Vm, VmSpec};
-use crate::records::{Records, RecordsError, RegistrationRecord, VmRecord};
+use crate::provider::{BoxFuture, Claim, LaunchError, Owner, Provider, Vm, VmSpec};
+use crate::records::{LocationRecord, Records, RecordsError, RegistrationRecord};
 use crate::report::Reporter;
 use crate::selection::Selection;
 use crate::ssh::{Ssh, SshError};
@@ -33,9 +33,6 @@ const JOB_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 
 /// How long a runner may wait for a job before it may retire.
 const IDLE_LIMIT: Duration = Duration::from_mins(10);
-
-/// The longest VM name: incus instance names are hostnames.
-const MAX_NAME_LEN: usize = 63;
 
 /// The providers, one per [`ProviderKind`].
 pub struct Providers {
@@ -61,6 +58,8 @@ pub(crate) struct Context {
     pub(crate) providers: Providers,
     pub(crate) github: GitHub,
     pub(crate) records: Records,
+    /// This installation, whose VMs carry it in their names.
+    pub(crate) owner: Owner,
     pub(crate) ssh: Ssh,
     pub(crate) packages: Packages,
     /// This machine's name, as it may appear in a VM name.
@@ -208,13 +207,14 @@ struct StartedJob {
     seen_at: Option<Instant>,
 }
 
-/// Runs one admitted runner from launch to cleanup, and returns whether it reported its VM
-/// gone with [`Event::VmGone`], which frees its reservation.
+/// Runs one admitted runner from launch to cleanup, and returns whether its VM is gone, which
+/// it reported with [`Event::VmGone`] to free its reservation.
 ///
+/// The VM's location is recorded before the launch, so a later listing finds the VM whatever
+/// becomes of this task.
 /// A shutdown never interrupts a launch, a registration request or the VM's deletion, whose
 /// results could appear after the cleanup looked for them; it ends every other step at once.
 /// The registration left at the end is then resolved by the shutdown's own cleanup.
-/// A task that `up` cancels at its drain deadline leaves its records for the next start.
 pub(crate) async fn run(
     context: &Context,
     admitted: Admitted,
@@ -228,29 +228,39 @@ pub(crate) async fn run(
         kind,
     } = admitted;
     let reporter = &context.reporter;
-    let record = VmRecord {
-        name: name.clone(),
-        provider: kind.provider,
-        location: context
-            .selection
-            .config()
-            .location(kind.provider)
-            .map(str::to_owned),
+    let provider = context.providers.get(kind.provider);
+    let configured = context.selection.config().location(kind.provider);
+    let location = match provider.locate(configured).await {
+        Ok(location) => LocationRecord {
+            provider: kind.provider,
+            location,
+        },
+        Err(err) => {
+            reporter.vm_eprint(
+                &name,
+                format!(
+                    "not launched, finding its location failed: {}",
+                    error_chain(err.as_ref())
+                ),
+            );
+            notify(reporter, &events, Event::VmGone { id });
+            return true;
+        }
     };
-    if let Err(err) = context.records.add_vm(record.clone()) {
-        // Without a record the VM was never created, which the loop sees when this ends.
+    if let Err(err) = context.records.add_location(&location) {
+        // Without the record the VM is not created, so it is gone.
         reporter.vm_eprint(&name, format!("not launched: {}", error_chain(&err)));
-        return false;
+        notify(reporter, &events, Event::VmGone { id });
+        return true;
     }
 
-    let provider = context.providers.get(kind.provider);
     let spec = VmSpec {
         name: name.clone(),
         image: kind.image.clone(),
         cpus: kind.cpus,
         memory: kind.memory,
         disk: kind.disk,
-        location: record.location.clone(),
+        location: location.location.clone(),
     };
     match provider.launch(&spec).await {
         Ok(vm) => {
@@ -291,7 +301,7 @@ pub(crate) async fn run(
             phase: Phase::Removing,
         },
     );
-    let vm_gone = delete_vm(context, &record).await;
+    let vm_gone = delete_vm(context, &location, &name).await;
     if vm_gone {
         notify(reporter, &events, Event::VmGone { id });
     }
@@ -721,20 +731,17 @@ pub(crate) fn notify(reporter: &Reporter, events: &mpsc::UnboundedSender<Event>,
     }
 }
 
-/// Deletes a VM, drops its record once it is gone, and returns whether it is gone.
-pub(crate) async fn delete_vm(context: &Context, vm: &VmRecord) -> bool {
-    let name = &vm.name;
+/// Deletes this installation's VM `name` in `location`, and returns whether it is gone.
+pub(crate) async fn delete_vm(context: &Context, location: &LocationRecord, name: &str) -> bool {
     let reporter = &context.reporter;
-    let provider = context.providers.get(vm.provider);
-    if let Err(err) = provider.destroy(name, vm.location.as_deref()).await {
+    let provider = context.providers.get(location.provider);
+    let claim = Claim::Owner(&context.owner);
+    if let Err(err) = provider.destroy(name, &location.location, claim).await {
         reporter.vm_eprint(
             name,
             format!("deleting the VM failed: {}", error_chain(err.as_ref())),
         );
         return false;
-    }
-    if let Err(err) = context.records.remove_vm(name) {
-        reporter.vm_eprint(name, error_chain(&err));
     }
     reporter.vm_print(name, "VM deleted");
     true
@@ -836,51 +843,12 @@ pub(crate) fn unix_now() -> u64 {
         .map_or(0, |since| since.as_secs())
 }
 
-/// Returns a new VM and runner name for a runner with `label` on `host`.
-pub(crate) fn new_name(host: &str, label: &Label) -> String {
-    runner_name(host, label, &random_suffix())
-}
-
-/// Returns `gh-runner-<host>-<label>-<suffix>`, cutting the host part short, or leaving it
-/// out, where the whole name would exceed [`MAX_NAME_LEN`].
-///
-/// The suffix alone keeps names apart, so cutting the host part never makes two runners
-/// share a name; [`Label::MAX_LEN`] makes sure the rest fits.
-fn runner_name(host: &str, label: &Label, suffix: &str) -> String {
-    let name = format!("{label}-{suffix}");
-    // The host part and the dash after it take whatever room is left.
-    let room = MAX_NAME_LEN.saturating_sub("gh-runner-".len() + name.len() + 1);
-    let host: String = host
-        .chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() {
-                character.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
-        .take(room)
-        .collect();
-    match host.trim_matches('-') {
-        "" => format!("gh-runner-{name}"),
-        host => format!("gh-runner-{host}-{name}"),
-    }
-}
-
-/// Returns 12 random lowercase letters and digits, about 62 bits, enough to keep every
-/// runner's name unique without the host's name.
-fn random_suffix() -> String {
-    (0..12)
-        .map(|_| char::from_digit(fastrand::u32(0..36), 36).unwrap_or('0'))
-        .collect()
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::ServeError;
     use super::{
-        Context, Event, MAX_NAME_LEN, Providers, REGISTRATION_EXPIRY_SECS, Runner, job_id,
-        resolve_registration, run, runner_name, unix_now,
+        Context, Event, Providers, REGISTRATION_EXPIRY_SECS, Runner, job_id, resolve_registration,
+        run, unix_now,
     };
     use crate::admission::{Admitted, RunnerId};
     use crate::config::{Config, HostResources};
@@ -888,18 +856,20 @@ pub(crate) mod tests {
     use crate::github::{GitHub, Repository, RepositoryId};
     use crate::package::Packages;
     use crate::provider::{
-        Arch, BoxFuture, GuestOs, LaunchError, Provider, ProviderError, Vm, VmSpec,
+        Arch, BoxFuture, Claim, GuestOs, LaunchError, Location, Owner, Provider, ProviderError, Vm,
+        VmSpec,
     };
-    use crate::records::{Records, RegistrationRecord, VmRecord};
+    use crate::records::{LocationRecord, Records, RegistrationRecord};
     use crate::report::{Message, Reporter};
     use crate::selection::Selection;
     use crate::ssh::Ssh;
     use googletest::prelude::*;
     use parking_lot::Mutex;
+    use std::collections::BTreeMap;
     use std::num::NonZeroU32;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tokio::sync::{mpsc, watch};
     use tokio::time::Instant;
 
@@ -953,65 +923,90 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn runner_names_are_short_hostnames() {
-        let label = config("ubuntu22", 32, "16GiB").runners[0].label.clone();
-        assert_eq!(
-            runner_name("Romans-MacBook.local", &label, "a1b2c3d4e5f6"),
-            "gh-runner-romans-macbook-local-ubuntu22-32c-16g-a1b2c3d4e5f6"
-        );
-
-        // A long host name is cut short, keeping the whole suffix.
-        let shortened = runner_name(&"h".repeat(80), &label, "a1b2c3d4e5f6");
-        assert_eq!(shortened.len(), MAX_NAME_LEN);
-        assert_that!(shortened, ends_with("-ubuntu22-32c-16g-a1b2c3d4e5f6"));
-
-        // The longest label fits without the host part.
-        let longest = config(&"x".repeat(32), 32, "16GiB").runners[0]
-            .label
-            .clone();
-        let without_host = runner_name("myhost", &longest, "a1b2c3d4e5f6");
-        assert_eq!(without_host.len(), MAX_NAME_LEN);
-        assert_that!(without_host, starts_with("gh-runner-xxx"));
-
-        // A host name without letters or digits leaves no host part.
-        assert_eq!(
-            runner_name("..", &label, "a1b2c3d4e5f6"),
-            "gh-runner-ubuntu22-32c-16g-a1b2c3d4e5f6"
-        );
-    }
-
-    /// A provider that never has capacity, records what it destroys, and fails to destroy
-    /// or never returns from it when told to.
-    #[derive(Default)]
+    /// A provider whose VMs are names in a map, which half-creates every VM it launches and
+    /// then finds no capacity, records what it destroys, and fails or hangs when told to.
+    ///
+    /// Its clones share all of this, so a test keeps one to look at the provider it handed on.
+    #[derive(Clone, Default)]
     pub(crate) struct FakeProvider {
+        /// The VMs that exist, by name, with their locations.
+        pub(crate) vms: Arc<Mutex<BTreeMap<String, Location>>>,
         pub(crate) destroyed: Arc<Mutex<Vec<String>>>,
-        pub(crate) fail_destroy: bool,
+        pub(crate) fail_destroy: Arc<AtomicBool>,
         /// When set, `destroy` notifies it and never returns.
         /// The call holds a clone of it, which it drops only when it is cancelled.
         pub(crate) hang_destroy: Option<Arc<tokio::sync::Notify>>,
+        pub(crate) fail_inventory: Arc<AtomicBool>,
+        /// When set, `inventory` waits for a notification before it lists.
+        pub(crate) inventory_gate: Option<Arc<tokio::sync::Notify>>,
+    }
+
+    impl FakeProvider {
+        /// Returns whether the VM `name` exists.
+        pub(crate) fn has(&self, name: &str) -> bool {
+            self.vms.lock().contains_key(name)
+        }
     }
 
     impl Provider for FakeProvider {
-        fn launch<'a>(&'a self, _vm: &'a VmSpec) -> BoxFuture<'a, Result<Vm, LaunchError>> {
-            Box::pin(async { Err(LaunchError::NoCapacity) })
+        fn locate<'a>(
+            &'a self,
+            configured: Option<&'a str>,
+        ) -> BoxFuture<'a, Result<Location, ProviderError>> {
+            Box::pin(async move { Ok(Location::new(configured.unwrap_or("default").to_owned())) })
+        }
+
+        fn launch<'a>(&'a self, vm: &'a VmSpec) -> BoxFuture<'a, Result<Vm, LaunchError>> {
+            Box::pin(async {
+                self.vms.lock().insert(vm.name.clone(), vm.location.clone());
+                Err(LaunchError::NoCapacity)
+            })
+        }
+
+        fn inventory<'a>(
+            &'a self,
+            location: &'a Location,
+            owner: &'a Owner,
+        ) -> BoxFuture<'a, Result<Vec<String>, ProviderError>> {
+            Box::pin(async move {
+                if let Some(gate) = &self.inventory_gate {
+                    gate.notified().await;
+                }
+                if self.fail_inventory.load(Ordering::Relaxed) {
+                    return Err("the location is unreachable".into());
+                }
+                Ok(self
+                    .vms
+                    .lock()
+                    .iter()
+                    .filter(|(name, at)| *at == location && owner.owns(name))
+                    .map(|(name, _)| name.clone())
+                    .collect())
+            })
         }
 
         fn destroy<'a>(
             &'a self,
             name: &'a str,
-            _location: Option<&'a str>,
+            _location: &'a Location,
+            claim: Claim<'a>,
         ) -> BoxFuture<'a, Result<(), ProviderError>> {
             Box::pin(async move {
+                if let Claim::Owner(owner) = claim
+                    && !owner.owns(name)
+                {
+                    return Err("not this installation's VM".into());
+                }
                 self.destroyed.lock().push(name.to_owned());
                 if let Some(entered) = &self.hang_destroy {
                     let entered = Arc::clone(entered);
                     entered.notify_one();
                     std::future::pending::<()>().await;
                 }
-                if self.fail_destroy {
+                if self.fail_destroy.load(Ordering::Relaxed) {
                     Err("the VM is stuck".into())
                 } else {
+                    self.vms.lock().remove(name);
                     Ok(())
                 }
             })
@@ -1028,6 +1023,7 @@ pub(crate) mod tests {
             },
             github,
             records: Records::load(directory).unwrap(),
+            owner: owner(),
             // No test logs into a guest.
             ssh: Ssh {
                 key: PathBuf::from("unused"),
@@ -1037,6 +1033,11 @@ pub(crate) mod tests {
             logs: directory.to_owned(),
             reporter: Arc::new(Reporter::new()),
         }
+    }
+
+    /// The owner of every test's VMs.
+    pub(crate) fn owner() -> Owner {
+        Owner::parse("abc123").unwrap()
     }
 
     /// The repository `o/r` with the id 1.
@@ -1052,12 +1053,12 @@ pub(crate) mod tests {
         GitHub::new("unused".to_owned()).unwrap()
     }
 
-    /// Runs one admitted runner of the context's only kind to its end and returns whether
-    /// its VM is gone.
-    async fn run_runner(context: &Context) -> bool {
+    /// Runs one admitted runner of the context's only kind, named `name`, to its end and
+    /// returns whether its VM is gone.
+    async fn run_runner(context: &Context, name: &str) -> bool {
         let admitted = Admitted {
             id: RunnerId::default(),
-            name: "gh-runner-a".to_owned(),
+            name: name.to_owned(),
             repository: repository(),
             kind: context.selection.config().runners[0].clone(),
         };
@@ -1066,53 +1067,69 @@ pub(crate) mod tests {
         run(context, admitted, events, shutdown).await
     }
 
-    /// A launch without capacity deletes whatever the provider may have left, drops the
-    /// record, reports the VM gone, which frees the reservation, and says so as an event of
+    /// The location of the context's incus VMs.
+    fn default_location() -> LocationRecord {
+        LocationRecord {
+            provider: crate::config::ProviderKind::Incus,
+            location: Location::new("default".to_owned()),
+        }
+    }
+
+    /// A launch without capacity records its location first, deletes whatever the provider may
+    /// have left, reports the VM gone, which frees the reservation, and says so as an event of
     /// the session.
     #[tokio::test]
     async fn no_capacity_cleans_up_and_frees_the_reservation() {
         let directory = tempfile::tempdir().unwrap();
-        let destroyed = Arc::new(Mutex::new(Vec::new()));
-        let provider = FakeProvider {
-            destroyed: Arc::clone(&destroyed),
-            ..FakeProvider::default()
-        };
+        let provider = FakeProvider::default();
+        let (destroyed, vms) = (Arc::clone(&provider.destroyed), Arc::clone(&provider.vms));
         let context = context(provider, unused_github(), directory.path());
+        let name = context
+            .owner
+            .new_name("host", &context.selection.config().runners[0].label);
 
-        assert!(run_runner(&context).await);
-        assert_that!(*destroyed.lock(), elements_are![eq("gh-runner-a")]);
-        assert_that!(context.records.vms(), is_empty());
+        assert!(run_runner(&context, &name).await);
+        assert_that!(*destroyed.lock(), elements_are![eq(&name)]);
+        assert_that!(*vms.lock(), is_empty());
+        assert_that!(
+            Records::load(directory.path()).unwrap().locations(),
+            elements_are![eq(&default_location())]
+        );
 
         // The refusal is a session event, about no VM, as `up` always printed it.
         let messages = context.reporter.snapshot(Instant::now()).messages;
         assert_that!(
             messages,
             contains(matches_pattern!(Message {
-                text: eq("gh-runner-a: incus has no capacity now; retrying on a later poll"),
+                text: eq(&format!(
+                    "{name}: incus has no capacity now; retrying on a later poll"
+                )),
                 vm: none(),
                 ..
             }))
         );
     }
 
-    /// A VM that could not be deleted keeps its record and its reservation.
+    /// A VM that could not be deleted stays, and its location stays recorded for the listings
+    /// that find it.
     #[tokio::test]
-    async fn failed_deletion_keeps_the_record_and_the_reservation() {
+    async fn a_failed_deletion_leaves_the_vm_to_the_listings() {
         let directory = tempfile::tempdir().unwrap();
         let provider = FakeProvider {
-            fail_destroy: true,
+            fail_destroy: Arc::new(AtomicBool::new(true)),
             ..FakeProvider::default()
         };
+        let vms = Arc::clone(&provider.vms);
         let context = context(provider, unused_github(), directory.path());
+        let name = context
+            .owner
+            .new_name("host", &context.selection.config().runners[0].label);
 
-        assert!(!run_runner(&context).await);
-        let reloaded = Records::load(directory.path()).unwrap();
+        assert!(!run_runner(&context, &name).await);
+        assert!(vms.lock().contains_key(&name));
         assert_that!(
-            reloaded.vms(),
-            elements_are![matches_pattern!(VmRecord {
-                name: eq("gh-runner-a"),
-                ..
-            })]
+            Records::load(directory.path()).unwrap().locations(),
+            elements_are![eq(&default_location())]
         );
     }
 

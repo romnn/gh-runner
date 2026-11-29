@@ -4,14 +4,19 @@
 //! deletes the VM when the job ends.
 //! Apple's virtualization framework runs at most two macOS VMs per host, so the provider runs
 //! at most two at a time.
+//! A VM's location is tart's home, as an absolute path, and the shape of its name alone marks
+//! it as this gh-runner installation's: tart keeps no other mark on a VM.
 
 use gh_runner_core::Reporter;
 use gh_runner_core::provider::{
-    Arch, BoxFuture, GuestOs, LaunchError, Provider, ProviderError, Vm, VmSpec,
+    Arch, BoxFuture, Claim, GuestOs, LaunchError, Location, Owner, Provider, ProviderError, Vm,
+    VmSpec,
 };
 use parking_lot::Mutex;
+use serde::Deserialize;
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -79,6 +84,33 @@ pub enum TartError {
         /// What `tart ip` printed.
         output: String,
     },
+    /// No home is configured, and the user's home directory is unknown.
+    #[error("cannot find the home directory for tart's default home ~/.tart")]
+    NoHome,
+    /// The home could not be made an absolute path.
+    #[error("failed to resolve tart's home {}", home.display())]
+    Home {
+        /// The home.
+        home: PathBuf,
+        /// The error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// The home has no directory of VMs, as when the disk it is on is not mounted.
+    #[error("{} has no `vms` directory; is the disk it is on mounted?", home.display())]
+    NoVms {
+        /// The home.
+        home: PathBuf,
+    },
+    /// `tart list` printed JSON of an unexpected shape.
+    #[error("unexpected output from `tart list`")]
+    Json(#[source] serde_json::Error),
+    /// A VM to delete does not have this installation's name shape.
+    #[error("VM {name} is not this gh-runner installation's; not deleting it")]
+    NotOwned {
+        /// The VM's name.
+        name: String,
+    },
 }
 
 impl Tart {
@@ -95,6 +127,22 @@ impl Tart {
 }
 
 impl Provider for Tart {
+    /// Resolves the home to an absolute path: `configured`, or tart's default `~/.tart`.
+    fn locate<'a>(
+        &'a self,
+        configured: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Location, ProviderError>> {
+        Box::pin(async move {
+            let home = match configured {
+                Some(home) => PathBuf::from(home),
+                None => std::env::home_dir().ok_or(TartError::NoHome)?.join(".tart"),
+            };
+            let home =
+                std::path::absolute(&home).map_err(|source| TartError::Home { home, source })?;
+            Ok(Location::new(home.to_string_lossy().into_owned()))
+        })
+    }
+
     /// Clones, sizes and runs the VM, and refuses with [`LaunchError::NoCapacity`] while it
     /// already runs two VMs or when macOS refuses another VM, such as one tart runs for
     /// someone else.
@@ -107,13 +155,41 @@ impl Provider for Tart {
         })
     }
 
+    /// Lists the local VMs in the home whose names have the owner's shape, after checking that
+    /// the home holds a directory of VMs, so an unmounted disk does not look empty.
+    fn inventory<'a>(
+        &'a self,
+        location: &'a Location,
+        owner: &'a Owner,
+    ) -> BoxFuture<'a, Result<Vec<String>, ProviderError>> {
+        Box::pin(async move {
+            let home = location.as_str();
+            let vms = Path::new(home).join("vms");
+            if !vms.is_dir() {
+                return Err(TartError::NoVms { home: home.into() }.into());
+            }
+            let listed = tart(home, &["list", "--format", "json"]).await?;
+            Ok(owned(&listed, owner)?)
+        })
+    }
+
     /// Stops and deletes the VM, and frees its slot only once it is deleted.
     fn destroy<'a>(
         &'a self,
         name: &'a str,
-        location: Option<&'a str>,
+        location: &'a Location,
+        claim: Claim<'a>,
     ) -> BoxFuture<'a, Result<(), ProviderError>> {
         Box::pin(async move {
+            if let Claim::Owner(owner) = claim
+                && !owner.owns(name)
+            {
+                return Err(TartError::NotOwned {
+                    name: name.to_owned(),
+                }
+                .into());
+            }
+            let location = location.as_str();
             let run = self
                 .vms
                 .lock()
@@ -149,7 +225,7 @@ impl Tart {
     ) -> Result<Vm, LaunchError> {
         let other = |err: TartError| LaunchError::Other(Box::new(err));
         let name = vm.name.as_str();
-        let home = vm.location.as_deref();
+        let home = vm.location.as_str();
         // The VM holds a slot until it is deleted, even when the launch fails from here on;
         // `tart clone` can create the VM and still fail.
         self.vms
@@ -255,6 +331,27 @@ async fn forward_stderr(
     }
 }
 
+/// A VM as `tart list --format json` describes it.
+#[derive(Debug, Deserialize)]
+struct Listed {
+    /// `local` for a VM in the home's `vms` directory, `OCI` for a pulled image.
+    #[serde(rename = "Source")]
+    source: String,
+    #[serde(rename = "Name")]
+    name: String,
+}
+
+/// Returns the local VMs in `listed`, the output of `tart list --format json`, whose names
+/// have `owner`'s shape.
+fn owned(listed: &str, owner: &Owner) -> Result<Vec<String>, TartError> {
+    let listed: Vec<Listed> = serde_json::from_str(listed).map_err(TartError::Json)?;
+    Ok(listed
+        .into_iter()
+        .filter(|vm| vm.source == "local" && owner.owns(&vm.name))
+        .map(|vm| vm.name)
+        .collect())
+}
+
 /// Returns whether tart refused because the VM does not exist.
 fn is_missing(err: &TartError) -> bool {
     matches!(err, TartError::Failed { stderr, .. } if stderr.contains("does not exist"))
@@ -265,23 +362,20 @@ fn is_stopped(err: &TartError) -> bool {
     matches!(err, TartError::Failed { stderr, .. } if stderr.contains("is not running"))
 }
 
-/// Returns a `tart` command that keeps its VMs in `home`, or in tart's default home.
+/// Returns a `tart` command that keeps its VMs in `home`.
 ///
 /// It runs in a process group of its own: a terminal's Ctrl-C reaches its whole foreground
 /// process group, and gh-runner stops its VMs itself, after a launch has settled.
-fn command(home: Option<&str>) -> Command {
+fn command(home: &str) -> Command {
     let mut command = Command::new("tart");
-    command.stdin(Stdio::null());
+    command.stdin(Stdio::null()).env("TART_HOME", home);
     #[cfg(unix)]
     command.process_group(0);
-    if let Some(home) = home {
-        command.env("TART_HOME", home);
-    }
     command
 }
 
 /// Runs `tart` with `args` and returns its standard output.
-async fn tart(home: Option<&str>, args: &[&str]) -> Result<String, TartError> {
+async fn tart(home: &str, args: &[&str]) -> Result<String, TartError> {
     let output = command(home)
         .args(args)
         .kill_on_drop(true)
@@ -295,5 +389,30 @@ async fn tart(home: Option<&str>, args: &[&str]) -> Result<String, TartError> {
             command: args.join(" "),
             stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::owned;
+    use gh_runner_core::provider::Owner;
+
+    /// Only the local VMs with the owner's name shape are the owner's: not a pulled image, a
+    /// user's VM with a similar name, the base image or its build VM, nor another owner's VM.
+    #[test]
+    fn only_the_owners_local_vms_are_listed() {
+        let owner = Owner::parse("abc123").unwrap();
+        let listed = r#"[
+            {"Source": "local", "Name": "gh-runner-mac-macos-sequoia-4c-8g-abc123x9y8z7", "Running": false},
+            {"Source": "OCI", "Name": "gh-runner-mac-macos-sequoia-4c-8g-abc123aaaaaa", "Running": false},
+            {"Source": "local", "Name": "gh-runner-mac-macos-sequoia-4c-8g-mine", "Running": true},
+            {"Source": "local", "Name": "gh-runner-macos-sequoia", "Running": false},
+            {"Source": "local", "Name": "gh-runner-build-macos-sequoia", "Running": false},
+            {"Source": "local", "Name": "gh-runner-mac-macos-sequoia-4c-8g-zzz999x9y8z7", "Running": false}
+        ]"#;
+        assert_eq!(
+            owned(listed, &owner).unwrap(),
+            ["gh-runner-mac-macos-sequoia-4c-8g-abc123x9y8z7"]
+        );
     }
 }
