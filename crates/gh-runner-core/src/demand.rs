@@ -72,15 +72,6 @@ impl RepositoryDemand {
     }
 }
 
-/// Returns the seconds since the Unix epoch of `timestamp`, an RFC 3339 timestamp such as
-/// GitHub writes, or `None` when it is not one or lies before the epoch.
-pub(crate) fn unix_seconds(timestamp: &str) -> Option<u64> {
-    let time =
-        time::OffsetDateTime::parse(timestamp, &time::format_description::well_known::Rfc3339)
-            .ok()?;
-    u64::try_from(time.unix_timestamp()).ok()
-}
-
 /// Returns the runner label a job with `job_labels` runs on: the job asks for exactly one
 /// label, a runner kind's, compared case-insensitively as GitHub does.
 ///

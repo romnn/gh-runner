@@ -243,8 +243,8 @@ enum Pace {
 /// The rate limit as the latest response reported it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RateLimit {
-    /// The requests allowed per hour.
-    limit: u64,
+    /// The requests allowed per hour, which only the status shows.
+    limit: Option<u64>,
     remaining: u64,
     /// When the limit resets, in seconds since the Unix epoch.
     reset: u64,
@@ -743,13 +743,11 @@ impl GitHub {
                 .and_then(|value| value.to_str().ok())
                 .and_then(|value| value.parse().ok())
         };
-        if let (Some(limit), Some(remaining), Some(reset)) = (
-            header("x-ratelimit-limit"),
-            header("x-ratelimit-remaining"),
-            header("x-ratelimit-reset"),
-        ) {
+        if let (Some(remaining), Some(reset)) =
+            (header("x-ratelimit-remaining"), header("x-ratelimit-reset"))
+        {
             *self.rate_limit.lock() = Some(RateLimit {
-                limit,
+                limit: header("x-ratelimit-limit"),
                 remaining,
                 reset,
             });
@@ -1027,7 +1025,7 @@ mod tests {
         let now = 1_000;
         let limit = |remaining, reset| {
             Some(RateLimit {
-                limit: 5000,
+                limit: Some(5000),
                 remaining,
                 reset,
             })
@@ -1064,7 +1062,7 @@ mod tests {
         let github = GitHub::new("unused".to_owned()).unwrap();
         let reset = super::unix_seconds(std::time::SystemTime::now()) + 600;
         *github.rate_limit.lock() = Some(RateLimit {
-            limit: 5000,
+            limit: Some(5000),
             remaining: 500,
             reset,
         });
@@ -1073,6 +1071,29 @@ mod tests {
             err(matches_pattern!(GitHubError::RateLimitReserve))
         );
         assert_that!(github.gate(Pace::Discovery).await, ok(anything()));
+    }
+
+    /// A response without the hourly limit still paces the demand reads by what is left.
+    #[tokio::test]
+    async fn the_rate_limit_counts_without_its_hourly_limit() {
+        use http_body_util::BodyExt as _;
+
+        let github = GitHub::new("unused".to_owned()).unwrap();
+        let body = http_body_util::Empty::new().map_err(|never| match never {});
+        let response = http::Response::builder()
+            .header("x-ratelimit-remaining", "499")
+            .header("x-ratelimit-reset", "2000000000")
+            .body(body.boxed())
+            .unwrap();
+        github.note_rate_limit(&response);
+        assert_eq!(
+            *github.rate_limit.lock(),
+            Some(RateLimit {
+                limit: None,
+                remaining: 499,
+                reset: 2_000_000_000,
+            })
+        );
     }
 
     #[derive(Debug, Deserialize)]

@@ -8,9 +8,8 @@
 //! Beside it, the demand of one served repository at a time is read: each every 30 seconds, and
 //! every 5 seconds while a runner of it waits to register.
 
-use crate::admission::Admission;
 use crate::config::{Config, Label, RepositoryName, RepositoryPattern, RunnerKind};
-use crate::demand::{RepositoryDemand, Route, RouteDemand};
+use crate::demand::RepositoryDemand;
 use crate::github::{ListedRepository, Listing, PageCache, Repository, RepositoryId};
 use crate::records::RegistrationRecord;
 use crate::report::Reporter;
@@ -51,14 +50,18 @@ pub(crate) struct Served {
 #[derive(Debug)]
 pub(crate) struct Counted {
     pub(crate) read_at: Instant,
-    pub(crate) routes: HashMap<Label, RouteDemand>,
+    pub(crate) queued: HashMap<Label, usize>,
 }
 
 impl Counted {
     pub(crate) fn new(read_at: Instant, demand: &RepositoryDemand) -> Self {
         Self {
             read_at,
-            routes: demand.routes.clone(),
+            queued: demand
+                .routes
+                .iter()
+                .map(|(label, route)| (label.clone(), route.queued))
+                .collect(),
         }
     }
 }
@@ -294,9 +297,8 @@ impl<'a> Scope<'a> {
     }
 
     /// Returns the queued jobs per runner label, summed over the served repositories of each
-    /// from their latest complete reads, and those that the runners of `admission` do not
-    /// cover yet.
-    pub(crate) fn queue(&self, admission: &Admission) -> Vec<LabelQueue> {
+    /// from their latest complete reads.
+    pub(crate) fn queue(&self) -> Vec<LabelQueue> {
         self.kinds
             .iter()
             .map(|kind| {
@@ -305,58 +307,23 @@ impl<'a> Scope<'a> {
                     queued: 0,
                     partial: false,
                     read_at: None,
-                    waiting: 0,
-                    oldest_created: None,
-                    no_room: Vec::new(),
                 };
                 for served in self.served.values() {
                     if !served.labels.contains(&kind.label) {
                         continue;
                     }
                     queue.partial |= served.failing || served.counted.is_none();
-                    let Some(Counted { read_at, routes }) = &served.counted else {
-                        continue;
-                    };
-                    queue.read_at = Some(
-                        queue
-                            .read_at
-                            .map_or(*read_at, |oldest| oldest.min(*read_at)),
-                    );
-                    let Some(demand) = routes.get(&kind.label) else {
-                        continue;
-                    };
-                    queue.queued += demand.queued;
-                    let route = Route {
-                        repository: served.repository.id,
-                        label: kind.label.clone(),
-                    };
-                    let waiting = demand.queued.saturating_sub(admission.pending(&route));
-                    queue.waiting += waiting;
-                    // A creation time that does not parse leaves the oldest job's age unknown.
-                    if waiting > 0
-                        && let Some(created) = crate::demand::unix_seconds(&demand.oldest)
-                    {
-                        queue.oldest_created = Some(
+                    if let Some(Counted { read_at, queued }) = &served.counted {
+                        queue.queued += queued.get(&kind.label).copied().unwrap_or(0);
+                        queue.read_at = Some(
                             queue
-                                .oldest_created
-                                .map_or(created, |oldest| oldest.min(created)),
+                                .read_at
+                                .map_or(*read_at, |oldest| oldest.min(*read_at)),
                         );
                     }
                 }
-                if queue.waiting > 0 {
-                    queue.no_room = admission.no_room(kind);
-                }
                 queue
             })
-            .collect()
-    }
-
-    /// Returns the served repositories whose latest demand read failed.
-    pub(crate) fn failing(&self) -> Vec<RepositoryName> {
-        self.served
-            .values()
-            .filter(|served| served.failing)
-            .map(|served| served.repository.name.clone())
             .collect()
     }
 
@@ -412,10 +379,11 @@ impl<'a> Scope<'a> {
             } else {
                 changed = true;
                 let labels_text: Vec<&str> = labels.iter().map(Label::as_str).collect();
-                self.reporter.repository_print(
-                    &row.full_name,
-                    format!("serving, runs-on: {}", labels_text.join(", ")),
-                );
+                self.reporter.print(format!(
+                    "serving {}, runs-on: {}",
+                    row.full_name,
+                    labels_text.join(", ")
+                ));
                 Served {
                     repository: row.repository(),
                     labels,
@@ -430,7 +398,7 @@ impl<'a> Scope<'a> {
         for gone in std::mem::replace(&mut self.served, served).into_values() {
             changed = true;
             self.reporter
-                .repository_print(&gone.repository.name, "no longer serving");
+                .print(format!("no longer serving {}", gone.repository.name));
         }
         changed
     }
@@ -444,15 +412,13 @@ impl<'a> Scope<'a> {
             .map(|kind| kind.label.as_str())
             .collect();
         if !labels.is_empty() {
-            self.reporter.repository_warn(
-                &row.full_name,
-                format!(
-                    "not serving it, as it is public; to serve it with {}, add its id {} to \
-                     `public_repositories`",
-                    labels.join(", "),
-                    row.id.0
-                ),
-            );
+            self.reporter.print(format!(
+                "not serving {}, a public repository; to serve it with {}, add its id {} to \
+                 `public_repositories`",
+                row.full_name,
+                labels.join(", "),
+                row.id.0
+            ));
         }
     }
 
@@ -474,7 +440,6 @@ fn exact_names(kind: &RunnerKind) -> impl Iterator<Item = &RepositoryName> {
 #[cfg(test)]
 mod tests {
     use super::{CONFIRM_INTERVAL, Counted, Held, Next, READ_INTERVAL, STALE_LISTING, Scope};
-    use crate::admission::Admission;
     use crate::config::{Config, HostResources};
     use crate::demand::{Job, RepositoryDemand};
     use crate::github::{
@@ -793,14 +758,12 @@ mod tests {
 
     /// A label's total sums the latest complete read of every served repository, is as old as
     /// the oldest of them, and is partial while one is unread or its latest read failed.
-    /// The jobs that no runner covers wait since the oldest of them was created.
     #[test]
     fn the_queue_sums_complete_reads_and_marks_partial_totals() {
         let now = Instant::now();
         let mut scope = scope(now);
         listed(&mut scope, now);
-        let admission = Admission::new(&CONFIG);
-        let total = |scope: &Scope| scope.queue(&admission).into_iter().next().unwrap();
+        let total = |scope: &Scope| scope.queue().into_iter().next().unwrap();
         let label = CONFIG.runners[0].label.clone();
 
         // Nothing read yet
@@ -811,9 +774,6 @@ mod tests {
                 queued: 0,
                 partial: true,
                 read_at: None,
-                waiting: 0,
-                oldest_created: None,
-                no_room: Vec::new(),
             }
         );
 
@@ -838,20 +798,11 @@ mod tests {
                 queued: 3,
                 partial: false,
                 read_at: Some(now),
-                waiting: 3,
-                // 2026-11-28T03:00:00Z
-                oldest_created: Some(1_795_834_800),
-                no_room: Vec::new(),
             }
         );
-        assert_that!(scope.failing(), is_empty());
 
         // A failing repository keeps its earlier count, which makes the total partial.
         scope.served.get_mut(&RepositoryId(2)).unwrap().failing = true;
-        assert_eq!(
-            scope.failing(),
-            [scope.served[&RepositoryId(2)].repository.name.clone()]
-        );
         assert_that!(
             total(&scope),
             matches_pattern!(LabelQueue {
@@ -895,13 +846,12 @@ mod tests {
         let served = scope.served.get_mut(&RepositoryId(1)).unwrap();
         let demand = RepositoryDemand::new(served.repository.clone(), &[], &served.labels);
         served.counted = Some(Counted::new(now, &demand));
-        let admission = Admission::new(&config);
-        assert!(!scope.queue(&admission)[0].partial);
+        assert!(!scope.queue()[0].partial);
 
         // Transferred to `second`, the repository has the other label and no count yet.
         assert!(scope.apply(&listing("second/r"), &[], now).unwrap());
         assert_that!(
-            scope.queue(&admission),
+            scope.queue(),
             elements_are![
                 matches_pattern!(LabelQueue {
                     partial: eq(&false),

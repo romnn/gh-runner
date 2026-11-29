@@ -15,7 +15,7 @@ use crate::report::Reporter;
 use crate::runner::{self, Context, Event, Providers, Question, QuestionKind};
 use crate::scope::{Counted, Held, Next, STALE_LISTING, Scope};
 use crate::ssh::{Ssh, SshError};
-use crate::status::{Phase, Stage, Status, VmStatus};
+use crate::status::{Phase, PhaseChange, Stage, Status, VmStatus};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -379,7 +379,6 @@ fn publish(context: &Context, stage: Stage, vms: Vec<VmStatus>) {
         memory_budget: context.config.memory_budget,
         queue: Vec::new(),
         rate_limit: context.github.rate_limit_status(),
-        failing: Vec::new(),
     });
 }
 
@@ -400,7 +399,7 @@ fn recorded_vms(context: &Context, phase: Phase, since: Instant) -> Vec<VmStatus
             repository: None,
             label: None,
             phase,
-            phase_since: since,
+            phases: vec![PhaseChange { phase, at: since }],
             job: None,
         })
         .collect()
@@ -651,9 +650,8 @@ impl<'a> Admitter<'a> {
             cpu_budget: u64::from(context.config.cpu_budget.get()),
             reserved_memory: self.admission.reserved_memory(),
             memory_budget: context.config.memory_budget,
-            queue: self.scope.queue(&self.admission),
+            queue: self.scope.queue(),
             rate_limit: context.github.rate_limit_status(),
-            failing: self.scope.failing(),
         });
     }
 
@@ -668,8 +666,8 @@ impl<'a> Admitter<'a> {
         if resumes.is_some() != self.paused {
             self.paused = resumes.is_some();
             if self.paused {
-                context.reporter.warn(
-                    "the GitHub rate limit is down to its reserve: reading no jobs until it resets",
+                context.reporter.print(
+                    "the GitHub rate limit is down to its reserve; reading no jobs until it resets",
                 );
             } else {
                 context
@@ -738,7 +736,7 @@ impl<'a> Admitter<'a> {
                 self.questions.push(question);
             }
             Event::Phase { id, phase } => self.admission.set_phase(id, phase),
-            Event::JobStarted { id, job } => self.admission.start_job(id, job),
+            Event::JobStarted { id, job, at } => self.admission.start_job(id, job, at),
             Event::VmGone { id } => self.admission.release(id),
             Event::Checked { rows, reply } => {
                 if let Err(err) = self.scope.check(&rows, false, &self.held()) {
@@ -823,13 +821,11 @@ impl<'a> Admitter<'a> {
                 }
                 Err(err) => {
                     if !std::mem::replace(&mut served.failing, true) {
-                        self.context.reporter.repository_eprint(
-                            &served.repository.name,
-                            format!(
-                                "reading its jobs failed: {}; starting nothing for it until it reads cleanly",
-                                error_chain(&err)
-                            ),
-                        );
+                        self.context.reporter.eprint(format!(
+                            "reading the jobs of {} failed, starting nothing for it until it reads cleanly: {}",
+                            served.repository.name,
+                            error_chain(&err)
+                        ));
                     }
                     None
                 }
@@ -1127,10 +1123,6 @@ mod tests {
                 queued: 1,
                 partial: false,
                 read_at: Some(started),
-                // The runner admitted for the job covers it.
-                waiting: 0,
-                oldest_created: None,
-                no_room: Vec::new(),
             }]
         );
         assert_that!(

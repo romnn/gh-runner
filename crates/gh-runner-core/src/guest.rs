@@ -11,6 +11,10 @@ use indoc::formatdoc;
 /// What [`job_started_script`] prints on its first line once the runner has started a job.
 pub(crate) const JOB_STARTED: &str = "started";
 
+/// The longest job id gh-runner takes from the guest; [`job_started_script`] prints one more
+/// byte, so a longer id shows as too long rather than cut.
+pub(crate) const MAX_JOB_LEN: usize = 100;
+
 /// A value that cannot be embedded in a guest script safely.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum GuestError {
@@ -81,14 +85,23 @@ pub(crate) fn start_script(
 }
 
 /// Returns the script that prints [`JOB_STARTED`] once the runner has started a job, and on
-/// the next line the job's id.
+/// the next line the job's id, at most one byte longer than [`MAX_JOB_LEN`].
+///
+/// The job can rewrite the marker, so the script reads no more of it than that, and a marker
+/// it cannot read still shows that a job started.
 pub(crate) fn job_started_script(os: GuestOs) -> String {
+    let bytes = MAX_JOB_LEN + 1;
     match os {
         GuestOs::Linux | GuestOs::MacOs => format!(
-            "if [ -e actions-runner/job-started ]; then echo {JOB_STARTED}; cat actions-runner/job-started; fi\n"
+            "if [ -e actions-runner/job-started ]; then echo {JOB_STARTED}; \
+             head -c {bytes} actions-runner/job-started 2>/dev/null || true; fi\n"
         ),
+        // One line, which PowerShell runs as one statement.
         GuestOs::Windows => format!(
-            "if (Test-Path actions-runner\\job-started) {{ '{JOB_STARTED}'; Get-Content -Raw actions-runner\\job-started }}\n"
+            "if (Test-Path actions-runner\\job-started) {{ '{JOB_STARTED}'; try {{ \
+             $file = [IO.File]::OpenRead((Join-Path $PWD 'actions-runner\\job-started')); \
+             $bytes = New-Object byte[] {bytes}; $count = $file.Read($bytes, 0, {bytes}); \
+             $file.Close(); [Text.Encoding]::UTF8.GetString($bytes, 0, $count) }} catch {{}} }}\n"
         ),
     }
 }

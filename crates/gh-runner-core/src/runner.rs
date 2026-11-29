@@ -12,7 +12,7 @@ use crate::provider::{BoxFuture, LaunchError, Provider, Vm, VmSpec};
 use crate::records::{Records, RecordsError, RegistrationRecord, VmRecord};
 use crate::report::Reporter;
 use crate::ssh::{Ssh, SshError};
-use crate::status::{Phase, duration};
+use crate::status::{Phase, age};
 use std::future::Future;
 use std::path::PathBuf;
 use std::process::ExitStatus;
@@ -76,8 +76,12 @@ pub(crate) enum Event {
     Ask(Question),
     /// The runner moved to another phase.
     Phase { id: RunnerId, phase: Phase },
-    /// The runner started its job, the job's id in its workflow when known.
-    JobStarted { id: RunnerId, job: Option<String> },
+    /// The runner started its job at `at`, the job's id in its workflow when known.
+    JobStarted {
+        id: RunnerId,
+        job: Option<String>,
+        at: Instant,
+    },
     /// The runner's VM is deleted, which frees its reservation before the runner task has
     /// resolved its registration.
     VmGone { id: RunnerId },
@@ -147,30 +151,30 @@ enum JobState {
     Unknown,
 }
 
-/// The longest job id kept from the guest.
-const MAX_JOB_LEN: usize = 100;
-
 impl JobState {
     /// Reads the output of [`guest::job_started_script`]: whether the runner started a job,
     /// and the job's id, if the guest named it.
     ///
-    /// The id comes from the guest, where the job may have changed it, so it is cut to one line
-    /// of at most [`MAX_JOB_LEN`] characters without control characters, which a terminal
-    /// could take as commands.
+    /// The id comes from the guest, where the job may have changed it, so only an id as
+    /// GitHub allows it in a workflow counts: a letter or `_`, then letters, digits, `-` and
+    /// `_`, at most [`guest::MAX_JOB_LEN`] long.
+    /// Anything else, which could hold what a terminal takes as commands, names no job.
     fn from_output(output: &str) -> Self {
-        let mut lines = output.lines();
-        if lines.next().map(str::trim) != Some(guest::JOB_STARTED) {
+        let mut lines = output.lines().map(str::trim);
+        if lines.next() != Some(guest::JOB_STARTED) {
             return Self::NotStarted;
         }
-        let job: String = lines
-            .next()
-            .unwrap_or_default()
-            .trim()
-            .chars()
-            .filter(|character| !character.is_control())
-            .take(MAX_JOB_LEN)
-            .collect();
-        Self::Started((!job.is_empty()).then_some(job))
+        let is_job_id = |id: &str| {
+            let mut characters = id.chars();
+            id.len() <= guest::MAX_JOB_LEN
+                && characters
+                    .next()
+                    .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+                && characters.all(|character| {
+                    character.is_ascii_alphanumeric() || matches!(character, '-' | '_')
+                })
+        };
+        Self::Started(lines.next().filter(|id| is_job_id(id)).map(str::to_owned))
     }
 }
 
@@ -238,7 +242,7 @@ pub(crate) async fn run(
             }
         }
         Err(LaunchError::NoCapacity) => {
-            reporter.vm_warn(
+            reporter.vm_print(
                 &name,
                 format!(
                     "{} has no capacity now; retrying on a later poll",
@@ -373,13 +377,14 @@ impl Runner<'_> {
                     next_probe = Instant::now() + JOB_CHECK_INTERVAL;
                     match state {
                         JobState::Started(job) => {
+                            let at = Instant::now();
+                            self.notify(Event::JobStarted { id: self.id, job: job.clone(), at });
                             let text = match &job {
                                 Some(job) => format!("job {job} started"),
                                 None => "job started".to_owned(),
                             };
                             context.reporter.vm_print(name, text);
-                            self.notify(Event::JobStarted { id: self.id, job: job.clone() });
-                            started = Some(StartedJob { job, seen_at: Some(Instant::now()) });
+                            started = Some(StartedJob { job, seen_at: Some(at) });
                         }
                         JobState::NotStarted if waiting_since.elapsed() >= IDLE_LIMIT => {
                             retirement = Some(Box::pin(async move {
@@ -605,7 +610,7 @@ impl Runner<'_> {
             .map(|job| format!(" {job}"))
             .unwrap_or_default();
         let after = seen_at
-            .map(|seen_at| format!(" after {}", duration(seen_at.elapsed().as_secs())))
+            .map(|seen_at| format!(" after {}", age(seen_at.elapsed().as_secs())))
             .unwrap_or_default();
         if status.success() {
             reporter.vm_print(name, format!("job{job} finished{after}"));
@@ -869,8 +874,8 @@ pub(crate) mod tests {
         .unwrap()
     }
 
-    /// The job check's output says whether a job started, and names it without anything a
-    /// terminal could take as a command.
+    /// The job check's output says whether a job started, and names it only by an id GitHub
+    /// allows.
     #[test]
     fn the_job_check_reads_the_marker() {
         assert_eq!(JobState::from_output(""), JobState::NotStarted);
@@ -879,9 +884,18 @@ pub(crate) mod tests {
             JobState::from_output("started\r\nbuild\r\n"),
             JobState::Started(Some("build".to_owned()))
         );
+        // An id GitHub would not allow, such as one with an escape sequence, a space or a
+        // leading digit, or one longer than the limit, names no job.
+        for id in ["te\u{1b}[2Jst", "a b", "1st", &"a".repeat(101)] {
+            assert_eq!(
+                JobState::from_output(&format!("started\n{id}")),
+                JobState::Started(None),
+                "{id}"
+            );
+        }
         assert_eq!(
-            JobState::from_output("started\nte\u{1b}[2Jst\nignored"),
-            JobState::Started(Some("te[2Jst".to_owned()))
+            JobState::from_output("started\n_build-2\n"),
+            JobState::Started(Some("_build-2".to_owned()))
         );
     }
 

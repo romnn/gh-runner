@@ -235,7 +235,7 @@ mod tests {
     use super::{PsError, WRITE_TIMEOUT, decode, read_from, serve, socket};
     use crate::config::Size;
     use crate::report::Reporter;
-    use crate::status::{Phase, Stage, Status, VmStatus};
+    use crate::status::{Phase, PhaseChange, Stage, Status, VmStatus};
     use googletest::prelude::*;
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -253,7 +253,10 @@ mod tests {
                 repository: Some("o/r".parse().unwrap()),
                 label: None,
                 phase: Phase::Running,
-                phase_since: now - Duration::from_secs(90),
+                phases: vec![PhaseChange {
+                    phase: Phase::Running,
+                    at: now - Duration::from_secs(90),
+                }],
                 job: Some("build".to_owned()),
             }],
             reserved_cpus: 2,
@@ -262,7 +265,6 @@ mod tests {
             memory_budget: Size::from_bytes(16 << 30),
             queue: Vec::new(),
             rate_limit: None,
-            failing: Vec::new(),
         }
     }
 
@@ -281,7 +283,7 @@ mod tests {
         let snapshot = read_from(directory.path(), DEADLINE).await.unwrap();
         assert_eq!(snapshot.stage, Stage::Stopping);
         assert_eq!(snapshot.vms[0].name, "gh-runner-a");
-        assert_eq!(snapshot.vms[0].phase_secs, 90);
+        assert_eq!(snapshot.vms[0].phase_secs(), 90);
         assert_eq!(snapshot.messages[0].text, "job build started");
         assert_eq!(snapshot.messages[0].vm.as_deref(), Some("gh-runner-a"));
 
