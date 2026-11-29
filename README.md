@@ -200,6 +200,9 @@ memory = "64GiB"
 # The root disk of each VM, incus only; default: the image's own size.
 disk = "300GiB"
 
+# Public repositories it may serve, by id; default: none. Not recommended, see below.
+public_repositories = [123456789]
+
 [[runners]]
 repositories = ["owner/app"]
 provider = "tart"
@@ -207,6 +210,15 @@ image = "gh-runner-macos-sequoia"
 cpus = 4
 memory = "8GiB"
 ```
+
+## Public repositories
+
+gh-runner serves only private repositories unless a runner lists a public one's id in
+`public_repositories`; `up` prints the id when its patterns match a public repository. This is not
+recommended: a pull request from a fork can run any code in the VM. Each job gets a fresh VM whose
+disk is deleted afterwards, but the job still reaches the host's network, uses its CPUs and memory,
+and sees any host directory that an incus profile shares into the VMs. In the repository's Actions
+settings, require approval for all external contributors.
 
 ## License
 

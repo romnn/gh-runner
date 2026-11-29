@@ -1,6 +1,6 @@
 # 11. Each runner serves the repositories its patterns name, among those the `gh` login administers
 
-**Status:** accepted · **Date:** 2026-11-28
+**Status:** superseded by [ADR 13](0013-runners-serve-public-repositories-only-by-id.md) · **Date:** 2026-11-28
 
 ## Context
 

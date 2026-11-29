@@ -2,7 +2,7 @@
 //! their queued jobs until stopped.
 
 use crate::admission::{Admission, RunnerId};
-use crate::config::{Config, RepositoryName, Size};
+use crate::config::{Config, Label, RepositoryName, Size};
 use crate::demand::{Job, RepositoryDemand};
 use crate::error_chain;
 use crate::github::{GitHub, GitHubError, Listing, PageCache, Repository, RepositoryId};
@@ -13,7 +13,7 @@ use crate::ps;
 use crate::records::{self, Records, RecordsError};
 use crate::report::Reporter;
 use crate::runner::{self, Context, Event, Providers, Question, QuestionKind};
-use crate::scope::{Counted, Next, STALE_LISTING, Scope};
+use crate::scope::{Counted, Held, Next, STALE_LISTING, Scope};
 use crate::ssh::{Ssh, SshError};
 use crate::status::{Phase, Stage, Status, VmStatus};
 use std::collections::HashMap;
@@ -27,15 +27,18 @@ use tokio::time::Instant;
 /// A reason `gh-runner up` stopped with an error.
 #[derive(Debug, thiserror::Error)]
 pub enum UpError {
-    /// A repository that is served, has runners, or is named exactly is public, at startup or
-    /// since.
+    /// A repository that a runner kind without consent serves, holds or names exactly is
+    /// public, at startup or since.
     #[error(
-        "{repository} is public; gh-runner refuses public repositories, because pull requests \
-         from forks could run code on this machine"
+        "{repository} is public, and a runner that does not list its id {id} in \
+         `public_repositories` names, serves or holds it; pull requests from forks could run \
+         code on this machine"
     )]
     PublicRepository {
         /// The public repository.
         repository: RepositoryName,
+        /// Its id, which `public_repositories` takes.
+        id: u64,
     },
     /// A repository named exactly, or one with runners, is missing from the repositories the
     /// `gh` login can see, or is not private, or the login does not administer it.
@@ -106,6 +109,29 @@ const LISTING_INTERVAL: Duration = Duration::from_secs(30);
 
 /// How long to wait between two tries to delete the remaining registrations.
 const REGISTRATION_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Prints each runner kind's label and VM, and the public repositories it may serve.
+fn print_runner_kinds(config: &Config, reporter: &Reporter) {
+    for kind in &config.runners {
+        reporter.print(format!(
+            "runs-on: {}  ({} image {}, {} CPUs, {} memory)",
+            kind.label, kind.provider, kind.image, kind.cpus, kind.memory
+        ));
+        if !kind.public_repositories.is_empty() {
+            let ids: Vec<String> = kind
+                .public_repositories
+                .iter()
+                .map(u64::to_string)
+                .collect();
+            reporter.print(format!(
+                "runs-on: {} may serve the public repositories {}; a pull request from a fork \
+                 can run code in its VMs",
+                kind.label,
+                ids.join(", ")
+            ));
+        }
+    }
+}
 
 /// Runs `gh-runner up` until SIGINT or SIGTERM, then deletes every VM and registration.
 ///
@@ -228,20 +254,15 @@ async fn run(
     let _endpoint = endpoint?;
     publish(&context, Stage::Starting, Vec::new());
 
-    for kind in &context.config.runners {
-        context.reporter.print(format!(
-            "runs-on: {}  ({} image {}, {} CPUs, {} memory)",
-            kind.label, kind.provider, kind.image, kind.cpus, kind.memory
-        ));
-    }
+    print_runner_kinds(&context.config, &context.reporter);
     // The repositories to serve, listed after the cleanup, so the records it left count as
     // runners for the safety rule.
     let mut scope = Scope::new(&context.config.runners, &context.reporter, Instant::now());
-    let held: Vec<Repository> = context
+    let held: Vec<Held> = context
         .records
         .registrations()
-        .into_iter()
-        .map(|registration| registration.repository)
+        .iter()
+        .map(|registration| Held::record(&context.config, registration))
         .collect();
     // Startup holds no runners yet, so the whole listing is checked at its end.
     let listing = runner::until_shutdown(
@@ -419,6 +440,8 @@ struct Tracked {
     name: String,
     /// The repository its runner is for.
     repository: Repository,
+    /// The label of its runner's kind.
+    label: Label,
 }
 
 /// A finished demand read: the active jobs of a served repository, and the `ETag`s the read
@@ -464,7 +487,14 @@ async fn discover(
                     let public: Vec<_> =
                         rows.iter().filter(|row| row.is_public()).cloned().collect();
                     if !public.is_empty() {
-                        runner::notify(&context.reporter, &events, Event::Checked(public));
+                        runner::notify(
+                            &context.reporter,
+                            &events,
+                            Event::Checked {
+                                rows: public,
+                                reply: None,
+                            },
+                        );
                     }
                 })
                 .await
@@ -695,9 +725,14 @@ impl<'a> Admitter<'a> {
             }
             Event::Phase { id, phase } => self.admission.set_phase(id, phase),
             Event::VmGone { id } => self.admission.release(id),
-            Event::Checked(rows) => {
+            Event::Checked { rows, reply } => {
                 if let Err(err) = self.scope.check(&rows, false, &self.held()) {
                     self.stop(err);
+                }
+                // `stop` sets the shutdown flag at once, while `stopping` follows on the next turn
+                // of the loop.
+                if let Some(reply) = reply {
+                    answer(reply, !*self.shutdown.borrow());
                 }
             }
             Event::Listed(listing) => self.listed(&listing),
@@ -810,6 +845,7 @@ impl<'a> Admitter<'a> {
                 id: admitted.id,
                 name: admitted.name.clone(),
                 repository: admitted.repository.clone(),
+                label: admitted.kind.label.clone(),
             };
             let task = self.tasks.spawn({
                 let context = Arc::clone(context);
@@ -841,16 +877,17 @@ impl<'a> Admitter<'a> {
     }
 
     /// Returns the repositories that hold a runner task or a registration record.
-    fn held(&self) -> Vec<Repository> {
+    fn held(&self) -> Vec<Held> {
+        let config = &self.context.config;
         self.tracked
             .values()
-            .map(|task| task.repository.clone())
+            .map(|task| Held::task(config, &task.repository, &task.label))
             .chain(
                 self.context
                     .records
                     .registrations()
-                    .into_iter()
-                    .map(|registration| registration.repository),
+                    .iter()
+                    .map(|registration| Held::record(config, registration)),
             )
             .collect()
     }
@@ -1170,6 +1207,8 @@ mod tests {
                 name: "gh-runner-old".to_owned(),
                 runner_id: None,
                 requested_at: 0,
+                label: None,
+                public_consent: false,
             })
             .unwrap();
 
@@ -1358,5 +1397,44 @@ mod tests {
         };
         drop(reader);
         assert_eq!(status.and_then(|status| status.code()), Some(130));
+    }
+
+    /// A runner's check that shows a repository turned public under a kind without consent
+    /// stops `up`, and the runner is refused at once.
+    #[tokio::test]
+    async fn a_check_that_stops_up_refuses_the_runner() {
+        let directory = tempfile::tempdir().unwrap();
+        let context = Arc::new(context(
+            FakeProvider::default(),
+            unused_github(),
+            directory.path(),
+        ));
+        let config = Config::parse(
+            "[[runners]]\nrepositories = [\"o/*\"]\nprovider = \"incus\"\nimage = \"i\"\n\
+             cpus = 2\nmemory = \"2GiB\"\n",
+            HostResources {
+                cpus: NonZeroU32::new(4).unwrap(),
+                memory: "8GiB".parse().unwrap(),
+                tart_home: None,
+            },
+        )
+        .unwrap();
+        let shutdown = watch::Sender::new(false);
+        let (events, _events) = mpsc::unbounded_channel();
+        let now = Instant::now();
+        let mut scope = Scope::new(&config.runners, &context.reporter, now);
+        assert!(scope.apply(&listing(&[(1, "o/r")]), &[], now).unwrap());
+        let mut state = Admitter::new(&context, &shutdown, events, scope);
+        let mut public = listing(&[(1, "o/r")]).rows;
+        public[0].visibility = "public".to_owned();
+        let (reply, decision) = oneshot::channel();
+
+        state.handle_event(Event::Checked {
+            rows: public,
+            reply: Some(reply),
+        });
+
+        assert_eq!(decision.await, Ok(false));
+        assert!(*shutdown.borrow());
     }
 }

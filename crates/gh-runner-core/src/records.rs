@@ -35,6 +35,15 @@ pub(crate) struct RegistrationRecord {
     pub(crate) runner_id: Option<u64>,
     /// When the registration was requested, in seconds since the Unix epoch.
     pub(crate) requested_at: u64,
+    /// The label of the runner's kind; records written before it existed have none.
+    #[serde(default)]
+    pub(crate) label: Option<String>,
+    /// Whether the runner's kind listed the repository as a public one it may serve when the
+    /// registration was requested.
+    /// A public repository's record counts as consented only with this and the current
+    /// config's consent.
+    #[serde(default)]
+    pub(crate) public_consent: bool,
 }
 
 /// Everything the records file holds.
@@ -345,6 +354,8 @@ mod tests {
             name: name.to_owned(),
             runner_id: None,
             requested_at: 1_000,
+            label: None,
+            public_consent: false,
         }
     }
 
