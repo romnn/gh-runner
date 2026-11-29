@@ -814,7 +814,7 @@ fn phase_entered(phase: Phase, job: Option<&str>) -> String {
             None => "job started".to_owned(),
         },
         Phase::Removing => "deleting the VM".to_owned(),
-        Phase::NotDeleted => "deleting the VM failed".to_owned(),
+        Phase::NotDeleted => "not deleted, left for the next start".to_owned(),
     }
 }
 

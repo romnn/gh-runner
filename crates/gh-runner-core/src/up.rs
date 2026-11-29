@@ -22,7 +22,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio::task::JoinSet;
+use tokio::task::{JoinError, JoinSet};
 use tokio::time::Instant;
 
 /// A reason `gh-runner up` stopped with an error.
@@ -615,16 +615,7 @@ async fn admit(mut state: Admitter<'_>, mut events: mpsc::UnboundedReceiver<Even
             () = tokio::time::sleep_until(state.drain_deadline.unwrap_or_else(Instant::now)),
                 if state.drain_deadline.is_some() => break,
             Some(event) = events.recv() => state.handle_event(event),
-            Some(joined) = state.tasks.join_next_with_id() => {
-                let (task, reported_gone) = match joined {
-                    Ok((task, reported_gone)) => (task, reported_gone),
-                    Err(err) => {
-                        context.reporter.eprint(format!("a runner task failed: {err}"));
-                        (err.id(), false)
-                    }
-                };
-                state.task_ended(task, reported_gone);
-            }
+            Some(joined) = state.tasks.join_next_with_id() => state.task_ended(joined),
             () = tokio::time::sleep_until(state.scope.stale_at()),
                 if state.drain_deadline.is_none() && holding => {
                 if let Err(err) = state.scope.check_fresh(Instant::now(), holding) {
@@ -639,26 +630,7 @@ async fn admit(mut state: Admitter<'_>, mut events: mpsc::UnboundedReceiver<Even
         }
     }
 
-    // The tasks still tracked here are those the drain deadline cut short.
-    let abandoned: Vec<String> = state
-        .tracked
-        .values()
-        .map(|tracked| tracked.name.clone())
-        .collect();
-    if !abandoned.is_empty() {
-        context.reporter.eprint(format!(
-            "{} runner tasks did not finish within {}; their VMs and registrations stay for the \
-             next start",
-            abandoned.len(),
-            age(DRAIN_BUDGET.as_secs())
-        ));
-        state.tasks.shutdown().await;
-        publish(
-            context,
-            Stage::Stopping,
-            recorded_vms(context, Phase::NotDeleted, Instant::now()),
-        );
-    }
+    let abandoned = state.abandon().await;
     Stopped {
         reason: state.stopped,
         abandoned,
@@ -835,7 +807,17 @@ impl<'a> Admitter<'a> {
         }
     }
 
-    fn task_ended(&mut self, task: tokio::task::Id, reported_gone: bool) {
+    /// Takes the result of a runner task that ended; a task that failed reported nothing.
+    fn task_ended(&mut self, joined: Result<(tokio::task::Id, bool), JoinError>) {
+        let (task, reported_gone) = match joined {
+            Ok((task, reported_gone)) => (task, reported_gone),
+            Err(err) => {
+                self.context
+                    .reporter
+                    .eprint(format!("a runner task failed: {err}"));
+                (err.id(), false)
+            }
+        };
         if let Some(ended) = self.tracked.remove(&task)
             && !reported_gone
         {
@@ -846,6 +828,37 @@ impl<'a> Admitter<'a> {
                 self.undeleted.push(ended);
             }
         }
+    }
+
+    /// Cancels the runner tasks still running once the loop ended, which only the drain
+    /// deadline leaves, and returns the names of their runners.
+    ///
+    /// A task that ended by then counts as ended, although the loop did not take its result.
+    async fn abandon(&mut self) -> Vec<String> {
+        while let Some(joined) = self.tasks.try_join_next_with_id() {
+            self.task_ended(joined);
+        }
+        let abandoned: Vec<String> = self
+            .tracked
+            .values()
+            .map(|tracked| tracked.name.clone())
+            .collect();
+        if !abandoned.is_empty() {
+            let context = self.context;
+            context.reporter.eprint(format!(
+                "{} runner tasks did not finish within {}; their VMs and registrations stay for \
+                 the next start",
+                abandoned.len(),
+                age(DRAIN_BUDGET.as_secs())
+            ));
+            self.tasks.shutdown().await;
+            publish(
+                context,
+                Stage::Stopping,
+                recorded_vms(context, Phase::NotDeleted, Instant::now()),
+            );
+        }
+        abandoned
     }
 
     /// Takes a listing: the safety rule checks it, and a complete one updates the served set.
@@ -1442,6 +1455,61 @@ mod tests {
             })]
         );
         assert_that!(reloaded.registration(&name), some(anything()));
+    }
+
+    /// At the drain deadline, a task that ended before the loop took its result counts as
+    /// ended, so only the task still running is cancelled and named.
+    #[tokio::test]
+    async fn a_task_that_ended_by_the_deadline_is_not_abandoned() {
+        let directory = tempfile::tempdir().unwrap();
+        let context = Arc::new(context(
+            FakeProvider::default(),
+            unused_github(),
+            directory.path(),
+        ));
+        let label = context.selection.config().runners[0].label.clone();
+        let shutdown = watch::Sender::new(false);
+        let (events, _events) = mpsc::unbounded_channel();
+        let scope = Scope::new(
+            context.selection.kinds().collect(),
+            None,
+            &context.reporter,
+            Instant::now(),
+        );
+        let mut state = Admitter::new(&context, &shutdown, events, scope);
+        let tracked = |name: &str| super::Tracked {
+            id: RunnerId::default(),
+            name: name.to_owned(),
+            repository: Repository {
+                id: RepositoryId(1),
+                name: "o/r".parse().unwrap(),
+            },
+            label: label.clone(),
+        };
+        let ended = state.tasks.spawn(async { false });
+        state.tracked.insert(ended.id(), tracked("gh-runner-ended"));
+        let running = state.tasks.spawn(std::future::pending::<bool>());
+        state
+            .tracked
+            .insert(running.id(), tracked("gh-runner-running"));
+        // The first task ends, and its result waits in the join set.
+        while !ended.is_finished() {
+            tokio::task::yield_now().await;
+        }
+
+        let abandoned = state.abandon().await;
+
+        // Only the running task was cancelled, and the message counts it alone.
+        assert_that!(abandoned, elements_are![eq("gh-runner-running")]);
+        assert!(running.is_finished());
+        let messages = context.reporter.snapshot(Instant::now()).messages;
+        assert_that!(
+            messages,
+            contains(field!(
+                Message.text,
+                starts_with("1 runner tasks did not finish")
+            ))
+        );
     }
 
     /// The final sweep leaves the registration of an abandoned runner, whose VM may still run,
