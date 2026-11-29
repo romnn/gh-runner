@@ -5,21 +5,26 @@
 //! registration an earlier run left may hold a public repository.
 //! A [`Selection`] only narrows what this run admits new runners for: the kinds named on the
 //! command line, those whose patterns match the one repository `--repo` names, and those whose
-//! provider runs on this host.
+//! provider is installed on this host.
 
-use crate::config::{Config, Label, ProviderKind, RepositoryName, RunnerKind, Size};
+use crate::config::{
+    Config, Label, ProviderKind, RepositoryName, RepositoryPattern, RunnerKind, Size,
+};
 use crate::github::{Listing, Repository};
+use crate::report::Reporter;
+use crate::scope;
 use crate::up::UpError;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::fmt;
 use std::num::NonZeroU32;
 
-/// The config and the runner kinds of it that this `gh-runner up` starts runners for.
+/// The config and which of its runner kinds this `gh-runner up` starts runners for.
 #[derive(Debug)]
 pub struct Selection {
     config: Config,
-    /// The kinds this run may start runners for, in the order of the config.
-    kinds: Vec<RunnerKind>,
+    /// The labels of the kinds this run may start runners for.
+    labels: BTreeSet<Label>,
     /// Whether the kinds were named on the command line, so each must serve `repository`.
     named: bool,
     /// The one repository to serve, as `--repo` names it.
@@ -27,7 +32,15 @@ pub struct Selection {
     skipped: Vec<Skipped>,
 }
 
-/// A runner kind left out because its provider does not run on this host.
+/// The runner kinds `up` admits runners for, each checked against the budgets, and the one
+/// repository it serves with `--repo`, by id.
+#[derive(Debug)]
+pub(crate) struct Serving<'a> {
+    pub(crate) kinds: Vec<&'a RunnerKind>,
+    pub(crate) pinned: Option<Repository>,
+}
+
+/// A runner kind left out because its provider is not installed on this host.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Skipped {
     /// The kind's label.
@@ -40,7 +53,7 @@ impl fmt::Display for Skipped {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
-            "{} ({} does not run on this host)",
+            "{} ({} is not on PATH)",
             self.label, self.provider
         )
     }
@@ -57,9 +70,9 @@ pub enum SelectionError {
         /// The labels the config defines.
         known: Vec<Label>,
     },
-    /// A named runner's provider does not run on this host.
-    #[error("runner {label} uses {provider}, which does not run on this host")]
-    Unsupported {
+    /// A named runner's provider is not installed on this host.
+    #[error("runner {label} needs {provider}, which is not on PATH")]
+    ProviderNotFound {
         /// The runner's label.
         label: Label,
         /// Its provider.
@@ -79,13 +92,13 @@ pub enum SelectionError {
         /// The repository.
         repository: RepositoryName,
     },
-    /// Every candidate runner's provider does not run on this host.
-    #[error("no runner runs on this host: {}", join(skipped))]
+    /// No candidate runner's provider is installed on this host.
+    #[error("no runner's provider is on PATH: {}", join(skipped))]
     NothingRuns {
         /// The runners left out.
         skipped: Vec<Skipped>,
     },
-    /// A selected runner kind needs more CPUs than the CPU budget.
+    /// A runner kind this run starts needs more CPUs than the CPU budget.
     #[error("runner {label} needs {cpus} CPUs, more than the CPU budget of {budget}")]
     ExceedsCpuBudget {
         /// The runner's label.
@@ -95,7 +108,7 @@ pub enum SelectionError {
         /// The CPU budget.
         budget: NonZeroU32,
     },
-    /// A selected runner kind needs more memory than the memory budget.
+    /// A runner kind this run starts needs more memory than the memory budget.
     #[error("runner {label} needs {memory} of memory, more than the memory budget of {budget}")]
     ExceedsMemoryBudget {
         /// The runner's label.
@@ -118,11 +131,14 @@ impl Selection {
     /// `labels` named, or every kind when none is, among those whose patterns match
     /// `repository` when `--repo` names one.
     ///
-    /// A candidate whose provider does not run on this host is skipped, unless it was named.
+    /// A candidate whose provider `installed` denies, such as [`ProviderKind::on_path`], is
+    /// skipped, unless it was named.
+    /// Without `--repo`, each selected kind must fit the budgets now; with it, the kinds that
+    /// may serve the repository must, once the startup listing shows which those are.
     ///
     /// # Errors
     ///
-    /// Returns [`SelectionError::UnknownLabel`], [`SelectionError::Unsupported`] or
+    /// Returns [`SelectionError::UnknownLabel`], [`SelectionError::ProviderNotFound`] or
     /// [`SelectionError::DoesNotCover`] for a named runner that is unknown, cannot run here
     /// or does not serve `repository`, [`SelectionError::NoRunnerCovers`] and
     /// [`SelectionError::NothingRuns`] when nothing is selected, and
@@ -132,17 +148,7 @@ impl Selection {
         config: Config,
         labels: &[String],
         repository: Option<RepositoryName>,
-    ) -> Result<Self, SelectionError> {
-        Self::select(config, labels, repository, ProviderKind::runs_here)
-    }
-
-    /// Selects as [`Selection::new`] does, with `runs_here` saying which providers run on this
-    /// host.
-    fn select(
-        config: Config,
-        labels: &[String],
-        repository: Option<RepositoryName>,
-        runs_here: impl Fn(ProviderKind) -> bool,
+        installed: impl Fn(ProviderKind) -> bool,
     ) -> Result<Self, SelectionError> {
         if let Some(label) = labels.iter().find(|label| config.kind(label).is_none()) {
             return Err(SelectionError::UnknownLabel {
@@ -155,7 +161,7 @@ impl Selection {
             });
         }
         let named = !labels.is_empty();
-        let mut kinds = Vec::new();
+        let mut selected = BTreeSet::new();
         let mut skipped = Vec::new();
         let mut covered = false;
         for kind in &config.runners {
@@ -177,9 +183,9 @@ impl Selection {
                 continue;
             }
             covered = true;
-            if !runs_here(kind.provider) {
+            if !installed(kind.provider) {
                 if named {
-                    return Err(SelectionError::Unsupported {
+                    return Err(SelectionError::ProviderNotFound {
                         label: kind.label.clone(),
                         provider: kind.provider,
                     });
@@ -190,35 +196,25 @@ impl Selection {
                 });
                 continue;
             }
-            if kind.cpus > config.cpu_budget {
-                return Err(SelectionError::ExceedsCpuBudget {
-                    label: kind.label.clone(),
-                    cpus: kind.cpus,
-                    budget: config.cpu_budget,
-                });
-            }
-            if kind.memory > config.memory_budget {
-                return Err(SelectionError::ExceedsMemoryBudget {
-                    label: kind.label.clone(),
-                    memory: kind.memory,
-                    budget: config.memory_budget,
-                });
-            }
-            kinds.push(kind.clone());
+            selected.insert(kind.label.clone());
         }
-        if kinds.is_empty() {
+        if selected.is_empty() {
             return Err(match repository {
                 Some(repository) if !covered => SelectionError::NoRunnerCovers { repository },
                 _ => SelectionError::NothingRuns { skipped },
             });
         }
-        Ok(Self {
+        let selection = Self {
             config,
-            kinds,
+            labels: selected,
             named,
             repository,
             skipped,
-        })
+        };
+        if selection.repository.is_none() {
+            selection.check_fit(selection.kinds())?;
+        }
+        Ok(selection)
     }
 
     /// Returns the whole config, every runner kind included.
@@ -227,32 +223,47 @@ impl Selection {
         &self.config
     }
 
-    /// Returns the runner kinds this run starts runners for, in the order of the config.
-    #[must_use]
-    pub fn kinds(&self) -> &[RunnerKind] {
-        &self.kinds
+    /// Returns the runner kinds this run may start runners for, in the order of the config;
+    /// with `--repo`, `up` starts only those of them that may serve the repository.
+    pub fn kinds(&self) -> impl Iterator<Item = &RunnerKind> {
+        self.config
+            .runners
+            .iter()
+            .filter(|kind| self.labels.contains(&kind.label))
     }
 
-    /// Returns the runner kinds left out because their provider does not run on this host.
+    /// Returns the runner kinds left out because their provider is not installed on this host.
     #[must_use]
     pub fn skipped(&self) -> &[Skipped] {
         &self.skipped
     }
 
-    /// Returns the repository `--repo` names, by its id in `listing`, the startup listing, so
-    /// that a later repository of the same name is never served.
+    /// Returns the runner kinds `up` admits runners for and, with `--repo`, the repository by
+    /// its id in `listing`, the startup listing, so that a later repository of the same name is
+    /// never served.
     ///
-    /// It returns `None` without `--repo`, and when the listing failed before the page that
-    /// shows the repository, as `up` then stops with the listing's error.
+    /// With `--repo`, the kinds are those that may serve the repository, and each must fit the
+    /// budgets; a kind whose wildcard pattern matches a public repository it does not list is
+    /// left out, which it reports through `reporter`.
+    /// It returns no kinds when the listing failed before the page that shows the repository,
+    /// as `up` then stops with the listing's error.
     ///
     /// # Errors
     ///
     /// Returns [`UpError::IneligibleRepository`] when a complete listing does not show the
-    /// repository, and [`UpError::PublicRepository`] or [`UpError::IneligibleRepository`]
-    /// when a runner named on the command line cannot serve it.
-    pub(crate) fn pin(&self, listing: &Listing) -> Result<Option<Repository>, UpError> {
+    /// repository, [`UpError::PublicRepository`] or [`UpError::IneligibleRepository`] when a
+    /// kind named on the command line or by an exact pattern, or every kind, cannot serve it,
+    /// and [`UpError::Selection`] when a kind that may serve it does not fit the budgets.
+    pub(crate) fn serve(
+        &self,
+        listing: &Listing,
+        reporter: &Reporter,
+    ) -> Result<Serving<'_>, UpError> {
         let Some(name) = &self.repository else {
-            return Ok(None);
+            return Ok(Serving {
+                kinds: self.kinds().collect(),
+                pinned: None,
+            });
         };
         let Some(row) = listing
             .rows
@@ -260,29 +271,83 @@ impl Selection {
             .find(|row| row.full_name.eq_ignore_ascii_case(name))
         else {
             if listing.error.is_some() {
-                return Ok(None);
+                return Ok(Serving {
+                    kinds: Vec::new(),
+                    pinned: None,
+                });
             }
             return Err(UpError::IneligibleRepository {
                 repository: name.clone(),
             });
         };
-        let refused = self.named
-            && self
-                .kinds
-                .iter()
-                .any(|kind| !row.is_eligible_for(Some(kind)));
-        if !refused {
-            Ok(Some(row.repository()))
-        } else if row.is_public() {
-            Err(UpError::PublicRepository {
-                repository: row.full_name.clone(),
-                id: row.id.0,
-            })
-        } else {
-            Err(UpError::IneligibleRepository {
-                repository: row.full_name.clone(),
-            })
+        let refusal = || {
+            if row.is_public() {
+                UpError::PublicRepository {
+                    repository: row.full_name.clone(),
+                    id: row.id.0,
+                }
+            } else {
+                UpError::IneligibleRepository {
+                    repository: row.full_name.clone(),
+                }
+            }
+        };
+        let mut kinds = Vec::new();
+        let mut refused = Vec::new();
+        for kind in self.kinds() {
+            if row.is_eligible_for(Some(kind)) {
+                kinds.push(kind);
+                continue;
+            }
+            let exact = kind.repositories.iter().any(|pattern| match pattern {
+                RepositoryPattern::Exact(exact) => exact.eq_ignore_ascii_case(&row.full_name),
+                RepositoryPattern::Any | RepositoryPattern::Owner(_) => false,
+            });
+            if self.named || exact {
+                return Err(refusal());
+            }
+            refused.push(kind.label.as_str());
         }
+        if kinds.is_empty() {
+            return Err(refusal());
+        }
+        if !refused.is_empty() {
+            reporter.print(scope::refused_text(row, &refused));
+        }
+        self.check_fit(kinds.iter().copied())?;
+        Ok(Serving {
+            kinds,
+            pinned: Some(row.repository()),
+        })
+    }
+
+    /// Fails unless each of `kinds` fits the budgets on its own.
+    fn check_fit<'a>(
+        &self,
+        kinds: impl IntoIterator<Item = &'a RunnerKind>,
+    ) -> Result<(), SelectionError> {
+        let Config {
+            cpu_budget,
+            memory_budget,
+            ..
+        } = self.config;
+        for kind in kinds {
+            if kind.cpus > cpu_budget {
+                return Err(SelectionError::ExceedsCpuBudget {
+                    label: kind.label.clone(),
+                    cpus: kind.cpus,
+                    budget: cpu_budget,
+                });
+            }
+            if kind.memory > memory_budget {
+                return Err(SelectionError::ExceedsMemoryBudget {
+                    label: kind.label.clone(),
+                    memory: kind.memory,
+                    budget: memory_budget,
+                });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -290,9 +355,11 @@ impl Selection {
 mod tests {
     use super::{Selection, SelectionError, Skipped};
     use crate::config::{Config, HostResources, ProviderKind};
-    use crate::github::{Repository, RepositoryId};
+    use crate::github::{ListedRepository, Listing, Permissions, Repository, RepositoryId};
     use crate::records::RegistrationRecord;
+    use crate::report::Reporter;
     use crate::scope::Held;
+    use crate::up::UpError;
     use googletest::prelude::*;
     use std::num::NonZeroU32;
 
@@ -325,18 +392,14 @@ mod tests {
     ) -> Result<Selection, SelectionError> {
         let labels: Vec<String> = labels.iter().map(|label| (*label).to_owned()).collect();
         let repository = repository.map(|repository| repository.parse().unwrap());
-        // tart does not run on this pretended host, whatever the real one is.
-        Selection::select(config, &labels, repository, |provider| {
+        // Only incus is installed on this pretended host, whatever the real one has.
+        Selection::new(config, &labels, repository, |provider| {
             provider == ProviderKind::Incus
         })
     }
 
     fn labels(selection: &Selection) -> Vec<&str> {
-        selection
-            .kinds()
-            .iter()
-            .map(|kind| kind.label.as_str())
-            .collect()
+        selection.kinds().map(|kind| kind.label.as_str()).collect()
     }
 
     /// A runner too large for the budgets fails only when this run would start it.
@@ -379,10 +442,10 @@ mod tests {
         );
     }
 
-    /// A runner whose provider does not run here is skipped, an error when named, and leaving
+    /// A runner whose provider is not installed is skipped, an error when named, and leaving
     /// nothing to run is an error.
     #[gtest]
-    fn unsupported_runners_are_skipped_unless_named() {
+    fn runners_without_their_provider_are_skipped_unless_named() {
         let both = config(&format!(
             "{}{}",
             runner("linux", r#"["o/*"]"#, "incus", ""),
@@ -399,7 +462,7 @@ mod tests {
         );
         expect_that!(
             select(both, &["mac-2c-4g"], None),
-            err(matches_pattern!(SelectionError::Unsupported { .. }))
+            err(matches_pattern!(SelectionError::ProviderNotFound { .. }))
         );
         expect_that!(
             select(config(&runner("mac", r#"["o/*"]"#, "tart", "")), &[], None),
@@ -454,5 +517,46 @@ mod tests {
             public_consent: true,
         };
         expect_true!(Held::record(selection.config(), &record).public_consent);
+    }
+
+    /// With `--repo`, a kind too large for the budgets that may not serve the repository does
+    /// not keep a fitting one from serving it, and only the fitting one is admitted; without
+    /// `--repo`, or for a private repository both may serve, it is an error.
+    #[gtest]
+    fn repo_checks_the_budgets_after_consent() {
+        let config = config(&format!(
+            "{}{}",
+            runner("small", r#"["o/*"]"#, "incus", "public_repositories = [5]"),
+            runner("big", r#"["o/*"]"#, "incus", "").replace("cpus = 2", "cpus = 16"),
+        ));
+        let listing = |visibility: &str| Listing {
+            rows: vec![ListedRepository {
+                id: RepositoryId(5),
+                full_name: "o/app".parse().unwrap(),
+                visibility: visibility.to_owned(),
+                permissions: Permissions { admin: true },
+            }],
+            error: None,
+        };
+        let reporter = Reporter::new();
+        let selection = select(config.clone(), &[], Some("o/app")).unwrap();
+
+        let serving = selection.serve(&listing("public"), &reporter).unwrap();
+        let admitted: Vec<&str> = serving
+            .kinds
+            .iter()
+            .map(|kind| kind.label.as_str())
+            .collect();
+        expect_that!(admitted, elements_are![eq(&"small-2c-4g")]);
+        expect_that!(
+            selection.serve(&listing("private"), &reporter),
+            err(matches_pattern!(UpError::Selection(matches_pattern!(
+                SelectionError::ExceedsCpuBudget { .. }
+            ))))
+        );
+        expect_that!(
+            select(config, &[], None),
+            err(matches_pattern!(SelectionError::ExceedsCpuBudget { .. }))
+        );
     }
 }

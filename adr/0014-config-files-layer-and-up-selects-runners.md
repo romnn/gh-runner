@@ -24,31 +24,39 @@ file's path, and finding no file at all fails with the paths looked at.
 `up` prints the files it read, in that order, then the budgets and the locations of the
 providers it uses.
 
-Each file parses on its own: unknown keys fail, a runner's label derives in its file, two
-runners of one file with the same label fail, and a relative tart home is relative to its own
-file's directory.
+Each file parses on its own: unknown keys and values of the wrong type fail, a runner's label
+derives in its file, and a relative tart home is relative to its own file's directory.
 The machine settings `cpu_budget`, `memory_budget`, `incus.storage_pool` and `tart.home` merge
 key by key, the nearer file winning, and the host's values fill what no file sets.
 Runners merge by label: a nearer file's runner replaces the farther one with the same label as
 a whole.
+Only the runner that wins its label is checked, and only by `up`: its label must be a hostname
+part, its `repositories` not empty, and a tart runner sets no `disk`.
+Two runners of one file with the same label fail there, as neither wins, unless a nearer file
+replaces that label.
 
 `up [RUNNER...]` starts runners only for the kinds with the labels it names.
 `up --repo owner/name` starts runners only for the kinds whose patterns match the repository,
-and serves only it, by the id the startup listing shows for that name, so a rename keeps it
-and a new repository under the old name is never served.
+and serves only it, by the id the startup listing shows for that name, so a new repository
+under the old name is never served, nor stops `up` by matching an exact pattern for that name.
+A renamed repository keeps being served only while one of the kind's patterns still matches its
+new name.
 Its patterns and public-repository consent apply as without `--repo`: a kind that matches by
 wildcard and lacks consent for a public repository is skipped, while one that matches it by an
 exact pattern, or was named, fails; exact patterns for other repositories are ignored.
-A kind whose provider does not run on this host is skipped, which `up` prints and the status
-shows, or fails when named: tart runs only on macOS, incus everywhere, as its command line can
-drive a remote server.
-Each kind `up` starts must fit the budgets on its own; selecting nothing to run fails.
+A kind whose provider's program, `incus` or `tart`, is not on `PATH` is skipped, which `up`
+prints and the status shows, or fails when named; gh-runner only looks the program up.
+So a Mac without incus skips the incus runners of a shared config, and a host whose incus
+drives a remote server keeps them.
+Each kind `up` starts must fit the budgets on its own; with `--repo`, that is checked once the
+startup listing shows which kinds may serve the repository, and `up` starts only those.
+Selecting nothing to run fails.
 
 The config stays whole: the safety rule judges every registration record and runner task
 against the consent the merged config gives its label, whatever kinds `up` starts.
 
 `gh-runner image build` and `gh-runner image ls` read the same files for the provider location
-they need, accept files without runners, and fall back to the provider's default.
+they need, do not check the runners, and fall back to the provider's default.
 
 ## Consequences
 

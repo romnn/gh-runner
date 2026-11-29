@@ -132,7 +132,7 @@ fn up(
         reporter.print(format!("config: {}", path.display()));
     }
     let config = files.config(&HostResources::detect()?)?;
-    let selection = Selection::new(config, runners, repo)?;
+    let selection = Selection::new(config, runners, repo, ProviderKind::on_path)?;
     let config = selection.config();
     reporter.print(format!(
         "budgets: {} CPUs, {} memory",
@@ -140,11 +140,7 @@ fn up(
     ));
     // The locations of the providers this run starts VMs with
     for provider in [ProviderKind::Incus, ProviderKind::Tart] {
-        if !selection
-            .kinds()
-            .iter()
-            .any(|kind| kind.provider == provider)
-        {
+        if !selection.kinds().any(|kind| kind.provider == provider) {
             continue;
         }
         let (name, default) = match provider {

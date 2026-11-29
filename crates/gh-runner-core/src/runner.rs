@@ -1012,7 +1012,7 @@ pub(crate) mod tests {
     /// Builds a context whose incus provider is `provider`, with its files in `directory`.
     pub(crate) fn context(provider: FakeProvider, github: GitHub, directory: &Path) -> Context {
         Context {
-            selection: Selection::new(config("small", 2, "2GiB"), &[], None).unwrap(),
+            selection: Selection::new(config("small", 2, "2GiB"), &[], None, |_| true).unwrap(),
             providers: Providers {
                 incus: Box::new(provider),
                 tart: Box::new(FakeProvider::default()),
@@ -1050,7 +1050,7 @@ pub(crate) mod tests {
             id: RunnerId::default(),
             name: "gh-runner-a".to_owned(),
             repository: repository(),
-            kind: context.selection.kinds()[0].clone(),
+            kind: context.selection.config().runners[0].clone(),
         };
         let (events, _events) = mpsc::unbounded_channel();
         let (_shutdown, shutdown) = watch::channel(false);
@@ -1140,7 +1140,7 @@ pub(crate) mod tests {
         });
         let (_shutdown, mut shutdown) = watch::channel(shutting_down);
         let runner_id = {
-            let kind = context.selection.kinds()[0].clone();
+            let kind = context.selection.config().runners[0].clone();
             let repository = repository();
             let runner = Runner {
                 context: &context,

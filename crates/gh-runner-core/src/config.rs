@@ -69,14 +69,28 @@ pub enum ProviderKind {
 }
 
 impl ProviderKind {
-    /// Returns whether the provider runs on this host: tart only on macOS, incus everywhere, as
-    /// its command line can also drive a remote server.
+    /// Returns whether the provider's command line program, `incus` or `tart`, is on `PATH`,
+    /// which is how gh-runner tells that the provider can run on this host.
+    ///
+    /// The program is only looked up, not run.
     #[must_use]
-    pub fn runs_here(self) -> bool {
-        match self {
-            Self::Incus => true,
-            Self::Tart => cfg!(target_os = "macos"),
-        }
+    pub fn on_path(self) -> bool {
+        std::env::var_os("PATH").is_some_and(|path| self.found_in(&path))
+    }
+
+    /// Returns whether the provider's program is a file in one of the directories of `path`,
+    /// a value of `PATH`.
+    fn found_in(self, path: &std::ffi::OsStr) -> bool {
+        let program = match self {
+            Self::Incus => "incus",
+            Self::Tart => "tart",
+        };
+        let file = if cfg!(windows) {
+            format!("{program}.exe")
+        } else {
+            program.to_owned()
+        };
+        std::env::split_paths(path).any(|directory| directory.join(&file).is_file())
     }
 }
 
@@ -481,7 +495,7 @@ struct RawTart {
     home: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawRunner {
     repositories: Vec<RepositoryPattern>,
@@ -550,8 +564,21 @@ struct Layer {
     incus_storage_pool: Option<String>,
     /// An absolute path, a relative one resolved against the directory of its file.
     tart_home: Option<String>,
-    /// Each with a label no other has.
-    runners: Vec<RunnerKind>,
+    /// One per label, in the order the labels first appear.
+    runners: Vec<Definition>,
+}
+
+/// The `[[runners]]` entries of one config file that derive the same label, checked only once
+/// they win, so that a runner being edited breaks neither the image commands nor a farther
+/// file that a nearer one overrides.
+#[derive(Debug)]
+struct Definition {
+    /// The derived label, not yet checked to be a hostname part.
+    label: String,
+    /// The config file that defines it.
+    path: PathBuf,
+    /// More than one only when the file repeats the label.
+    runners: Vec<RawRunner>,
 }
 
 impl ConfigFiles {
@@ -563,8 +590,9 @@ impl ConfigFiles {
     /// # Errors
     ///
     /// Returns [`ConfigError::Read`] when a file cannot be read for another reason, or the file
-    /// `--config` names cannot be read at all, and the errors of a file's settings otherwise,
-    /// such as [`ConfigError::Parse`] and [`ConfigError::DuplicateLabel`].
+    /// `--config` names cannot be read at all, [`ConfigError::Parse`] when a file is not valid
+    /// TOML of the config's shape, and [`ConfigError::TartHome`] when a relative tart home
+    /// cannot be resolved.
     pub fn read(sources: Sources) -> Result<Self, ConfigError> {
         let (searched, required) = match sources {
             Sources::File(path) => (vec![path], true),
@@ -613,12 +641,15 @@ impl ConfigFiles {
         }
     }
 
-    /// Returns the merged config, taking unset budgets and tart's home from `host`.
+    /// Returns the merged config, taking unset budgets and tart's home from `host`, and checks
+    /// the runner that wins each label.
     ///
     /// # Errors
     ///
-    /// Returns [`ConfigError::NoConfigFile`] when no file was read, and
-    /// [`ConfigError::NoRunners`] when no file defines a runner.
+    /// Returns [`ConfigError::NoConfigFile`] when no file was read,
+    /// [`ConfigError::NoRunners`] when no file defines a runner, and
+    /// [`ConfigError::InvalidLabel`], [`ConfigError::DuplicateLabel`],
+    /// [`ConfigError::NoRepositories`] or [`ConfigError::DiskOnTart`] for a winning runner.
     pub fn config(self, host: &HostResources) -> Result<Config, ConfigError> {
         if self.read.is_empty() {
             return Err(ConfigError::NoConfigFile {
@@ -636,6 +667,10 @@ impl ConfigFiles {
         if runners.is_empty() {
             return Err(ConfigError::NoRunners);
         }
+        let runners = runners
+            .into_iter()
+            .map(Definition::into_kind)
+            .collect::<Result<_, _>>()?;
         Ok(Config {
             cpu_budget: cpu_budget.unwrap_or(host.cpus),
             memory_budget: memory_budget.unwrap_or(host.memory),
@@ -658,18 +693,25 @@ impl Layer {
             .home
             .map(|home| absolute_tart_home(path, home))
             .transpose()?;
-        let mut runners: Vec<RunnerKind> = Vec::with_capacity(raw.runners.len());
+        let mut runners: Vec<Definition> = Vec::new();
         for runner in raw.runners {
-            let kind = runner_kind(path, runner)?;
-            // Derived labels are lowercase, so this also catches labels that GitHub, which
-            // compares labels case-insensitively, would treat as equal.
-            if runners.iter().any(|other| other.label == kind.label) {
-                return Err(ConfigError::DuplicateLabel {
-                    label: kind.label,
+            let label = label_text(
+                runner.name.as_deref(),
+                &runner.image,
+                runner.cpus,
+                runner.memory,
+            );
+            match runners
+                .iter_mut()
+                .find(|definition| definition.label == label)
+            {
+                Some(definition) => definition.runners.push(runner),
+                None => runners.push(Definition {
+                    label,
                     path: path.to_owned(),
-                });
+                    runners: vec![runner],
+                }),
             }
-            runners.push(kind);
         }
         Ok(Self {
             cpu_budget: raw.cpu_budget,
@@ -693,60 +735,63 @@ impl Layer {
         self.memory_budget = memory_budget.or(self.memory_budget);
         self.incus_storage_pool = incus_storage_pool.or(self.incus_storage_pool.take());
         self.tart_home = tart_home.or(self.tart_home.take());
-        for kind in runners {
+        for definition in runners {
             match self
                 .runners
                 .iter_mut()
-                .find(|farther| farther.label == kind.label)
+                .find(|farther| farther.label == definition.label)
             {
-                Some(farther) => *farther = kind,
-                None => self.runners.push(kind),
+                Some(farther) => *farther = definition,
+                None => self.runners.push(definition),
             }
         }
     }
 }
 
-/// Derives the label of `runner`, a `[[runners]]` entry of the config file at `path`, and
-/// checks the settings that do not depend on other files.
-fn runner_kind(path: &Path, runner: RawRunner) -> Result<RunnerKind, ConfigError> {
-    let RawRunner {
-        repositories,
-        provider,
-        image,
-        name,
-        cpus,
-        memory,
-        disk,
-        public_repositories,
-    } = runner;
-    let label = derive_label(name.as_deref(), &image, cpus, memory).map_err(|label| {
-        ConfigError::InvalidLabel {
+impl Definition {
+    /// Checks the winning definition of a label and returns its runner kind.
+    fn into_kind(self) -> Result<RunnerKind, ConfigError> {
+        let Self {
             label,
-            path: path.to_owned(),
+            path,
+            runners,
+        } = self;
+        let label = checked_label(label).map_err(|label| ConfigError::InvalidLabel {
+            label,
+            path: path.clone(),
+        })?;
+        // Derived labels are lowercase, so this also catches labels that GitHub, which
+        // compares labels case-insensitively, would treat as equal.
+        let Ok([runner]) = <[RawRunner; 1]>::try_from(runners) else {
+            return Err(ConfigError::DuplicateLabel { label, path });
+        };
+        let RawRunner {
+            repositories,
+            provider,
+            image,
+            name: _,
+            cpus,
+            memory,
+            disk,
+            public_repositories,
+        } = runner;
+        if repositories.is_empty() {
+            return Err(ConfigError::NoRepositories { label, path });
         }
-    })?;
-    if repositories.is_empty() {
-        return Err(ConfigError::NoRepositories {
+        if provider == ProviderKind::Tart && disk.is_some() {
+            return Err(ConfigError::DiskOnTart { label, path });
+        }
+        Ok(RunnerKind {
+            repositories,
+            provider,
+            image,
             label,
-            path: path.to_owned(),
-        });
+            cpus,
+            memory,
+            disk,
+            public_repositories,
+        })
     }
-    if provider == ProviderKind::Tart && disk.is_some() {
-        return Err(ConfigError::DiskOnTart {
-            label,
-            path: path.to_owned(),
-        });
-    }
-    Ok(RunnerKind {
-        repositories,
-        provider,
-        image,
-        label,
-        cpus,
-        memory,
-        disk,
-        public_repositories,
-    })
 }
 
 impl Config {
@@ -797,19 +842,18 @@ fn absolute_tart_home(path: &Path, home: String) -> Result<String, ConfigError> 
         })
 }
 
-/// Derives `<name>-<cpus>c-<memory in whole GiB>g`, where the name defaults to the last path
-/// part of the image without its tag, or returns the label when it is not a hostname part.
-fn derive_label(
-    name: Option<&str>,
-    image: &str,
-    cpus: NonZeroU32,
-    memory: Size,
-) -> Result<Label, String> {
+/// Derives `<name>-<cpus>c-<memory in whole GiB>g` in lowercase, where the name defaults to the
+/// last path part of the image without its tag.
+fn label_text(name: Option<&str>, image: &str, cpus: NonZeroU32, memory: Size) -> String {
     let name = name.unwrap_or_else(|| {
         let last_part = image.rsplit('/').next().unwrap_or(image);
         last_part.split(':').next().unwrap_or(last_part)
     });
-    let label = format!("{name}-{cpus}c-{}g", memory.whole_gib()).to_lowercase();
+    format!("{name}-{cpus}c-{}g", memory.whole_gib()).to_lowercase()
+}
+
+/// Returns `label` as a [`Label`], or gives it back when it is not a hostname part.
+fn checked_label(label: String) -> Result<Label, String> {
     let valid = label.len() <= Label::MAX_LEN
         && !label.starts_with('-')
         && label.chars().all(|character| {
@@ -835,6 +879,15 @@ mod tests {
             memory: "128GiB".parse().unwrap(),
             tart_home: None,
         }
+    }
+
+    /// Returns `path` as the absolute path of this platform, as a configured tart home becomes.
+    fn native(path: &str) -> String {
+        std::path::absolute(path)
+            .unwrap()
+            .into_os_string()
+            .into_string()
+            .unwrap()
     }
 
     fn parse(text: &str) -> std::result::Result<Config, ConfigError> {
@@ -913,9 +966,10 @@ mod tests {
         assert_eq!(config.cpu_budget.get(), 48);
         assert_eq!(config.memory_budget.whole_gib(), 20);
         assert_eq!(config.location(ProviderKind::Incus), Some("gh-runner"));
+        // A rooted path without a drive gets the current one on Windows.
         assert_eq!(
             config.location(ProviderKind::Tart),
-            Some("/Volumes/SSD/tart")
+            Some(native("/Volumes/SSD/tart").as_str())
         );
 
         let labels: Vec<&str> = config
@@ -1244,7 +1298,10 @@ mod tests {
         assert_eq!(config.cpu_budget.get(), 4);
         assert_eq!(config.memory_budget.whole_gib(), 16);
         assert_eq!(config.location(ProviderKind::Incus), Some("far"));
-        assert_eq!(config.location(ProviderKind::Tart), Some("/near"));
+        assert_eq!(
+            config.location(ProviderKind::Tart),
+            Some(native("/near").as_str())
+        );
         // `small` is the near file's, and keeps its place before `big`.
         let labels: Vec<&str> = config
             .runners
@@ -1293,5 +1350,61 @@ mod tests {
             Some("/Users/u/.tart")
         );
         assert_eq!(files.location(ProviderKind::Incus, &host), None);
+    }
+
+    /// A runner is checked only where it wins its label, and only for `up`: a farther file's
+    /// broken runners that a nearer file replaces are fine, and the image commands read the
+    /// location keys of a file whose runners are broken.
+    #[test]
+    fn runners_are_checked_only_where_they_win_and_only_for_up() {
+        let directory = tempfile::tempdir().unwrap();
+        let broken = format!(
+            "[tart]\nhome = \"vms\"\n{}{}{}",
+            runner("small", "o/*").replace("[\"o/*\"]", "[]"),
+            runner("big", "o/*"),
+            runner("big", "o/other")
+        );
+        let far = write_config(&directory.path().join("far"), &broken);
+        let near = write_config(
+            &directory.path().join("near"),
+            &format!("{}{}", runner("small", "o/*"), runner("big", "o/*")),
+        );
+
+        let config = ConfigFiles::read(Sources::Discovered(vec![far.clone(), near]))
+            .unwrap()
+            .config(&host())
+            .unwrap();
+        let labels: Vec<&str> = config
+            .runners
+            .iter()
+            .map(|kind| kind.label.as_str())
+            .collect();
+        assert_eq!(labels, ["small-2c-4g", "big-2c-4g"]);
+
+        let alone = ConfigFiles::read(Sources::File(far)).unwrap();
+        assert_eq!(
+            alone.location(ProviderKind::Tart, &host()).map(Into::into),
+            Some(
+                std::path::absolute(directory.path().join("far").join("vms"))
+                    .unwrap()
+                    .into_os_string()
+            )
+        );
+        assert_that!(
+            alone.config(&host()),
+            err(matches_pattern!(ConfigError::NoRepositories { .. }))
+        );
+    }
+
+    /// A provider counts as installed when its program is a file in a directory of `PATH`.
+    #[test]
+    fn a_provider_is_installed_when_its_program_is_on_path() {
+        let empty = tempfile::tempdir().unwrap();
+        let tools = tempfile::tempdir().unwrap();
+        let program = if cfg!(windows) { "incus.exe" } else { "incus" };
+        std::fs::write(tools.path().join(program), "").unwrap();
+        let path = std::env::join_paths([empty.path(), tools.path()]).unwrap();
+        assert!(ProviderKind::Incus.found_in(&path));
+        assert!(!ProviderKind::Tart.found_in(&path));
     }
 }

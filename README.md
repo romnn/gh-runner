@@ -198,8 +198,8 @@ home = "/Volumes/SSD/tart"
 # or "*" for every repository the gh login administers. New ones are picked up live.
 repositories = ["owner/*"]
 
-# "incus" on a Linux host, "tart" on a Mac; up skips a runner whose provider
-# does not run on the host.
+# "incus" on a Linux host, "tart" on a Mac; up skips a runner whose provider,
+# incus or tart, is not on PATH.
 provider = "incus"
 
 # The base image each VM boots from, by its incus alias or tart VM name.

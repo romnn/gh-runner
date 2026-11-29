@@ -14,7 +14,7 @@ use crate::records::{self, Records, RecordsError};
 use crate::report::Reporter;
 use crate::runner::{self, Context, Event, Providers, Question, QuestionKind};
 use crate::scope::{Counted, Held, Next, STALE_LISTING, Scope};
-use crate::selection::Selection;
+use crate::selection::{Selection, SelectionError, Serving};
 use crate::ssh::{Ssh, SshError};
 use crate::status::{Phase, PhaseChange, Stage, Status, VmStatus};
 use std::collections::HashMap;
@@ -56,6 +56,9 @@ pub enum UpError {
         STALE_LISTING.as_secs() / 60
     )]
     StaleListing,
+    /// A runner kind that may serve the repository `--repo` names does not fit the budgets.
+    #[error(transparent)]
+    Selection(#[from] SelectionError),
     /// A GitHub request failed during startup.
     #[error(transparent)]
     GitHub(#[from] GitHubError),
@@ -284,13 +287,8 @@ async fn run(
     let stopped = if let Some(listing) = listing
         && !*shutdown.borrow()
     {
-        let pinned = context.selection.pin(&listing)?;
-        let mut scope = Scope::new(
-            context.selection.kinds(),
-            pinned,
-            &context.reporter,
-            Instant::now(),
-        );
+        let Serving { kinds, pinned } = context.selection.serve(&listing, &context.reporter)?;
+        let mut scope = Scope::new(kinds, pinned, &context.reporter, Instant::now());
         scope.apply(&listing, &held, Instant::now())?;
         if let Some(err) = listing.error {
             return Err(err.into());
@@ -873,7 +871,7 @@ impl<'a> Admitter<'a> {
         let context = self.context;
         for admitted in self
             .admission
-            .admit(demand, context.selection.kinds(), &context.host)
+            .admit(demand, self.scope.kinds(), &context.host)
         {
             let tracked = Tracked {
                 id: admitted.id,
@@ -1064,7 +1062,12 @@ mod tests {
         let shutdown = watch::Sender::new(false);
         let (events, _events) = mpsc::unbounded_channel();
         let now = Instant::now();
-        let mut scope = Scope::new(&config.runners, None, &context.reporter, now);
+        let mut scope = Scope::new(
+            config.runners.iter().collect(),
+            None,
+            &context.reporter,
+            now,
+        );
         assert!(
             scope
                 .apply(&listing(&[(1, "o/r"), (2, "o/other")]), &[], now)
@@ -1119,11 +1122,16 @@ mod tests {
             unused_github(),
             directory.path(),
         ));
-        let label = context.selection.kinds()[0].label.clone();
+        let label = context.selection.config().runners[0].label.clone();
         let shutdown = watch::Sender::new(false);
         let (events, _events) = mpsc::unbounded_channel();
         let now = Instant::now();
-        let mut scope = Scope::new(context.selection.kinds(), None, &context.reporter, now);
+        let mut scope = Scope::new(
+            context.selection.kinds().collect(),
+            None,
+            &context.reporter,
+            now,
+        );
         assert!(scope.apply(&listing(&[(1, "o/r")]), &[], now).unwrap());
         let mut state = Admitter::new(&context, &shutdown, events, scope);
 
@@ -1283,7 +1291,7 @@ mod tests {
         let shutdown = watch::Sender::new(false);
         let (events, _events) = mpsc::unbounded_channel();
         let scope = Scope::new(
-            context.selection.kinds(),
+            context.selection.kinds().collect(),
             None,
             &context.reporter,
             Instant::now(),
@@ -1340,8 +1348,13 @@ mod tests {
         let reporter = Arc::new(crate::Reporter::new());
 
         let result = super::run(
-            crate::Selection::new(crate::runner::tests::config("small", 2, "2GiB"), &[], None)
-                .unwrap(),
+            crate::Selection::new(
+                crate::runner::tests::config("small", 2, "2GiB"),
+                &[],
+                None,
+                |_| true,
+            )
+            .unwrap(),
             providers,
             "unused".to_owned(),
             Arc::clone(&reporter),
@@ -1464,7 +1477,12 @@ mod tests {
         let shutdown = watch::Sender::new(false);
         let (events, _events) = mpsc::unbounded_channel();
         let now = Instant::now();
-        let mut scope = Scope::new(&config.runners, None, &context.reporter, now);
+        let mut scope = Scope::new(
+            config.runners.iter().collect(),
+            None,
+            &context.reporter,
+            now,
+        );
         assert!(scope.apply(&listing(&[(1, "o/r")]), &[], now).unwrap());
         let mut state = Admitter::new(&context, &shutdown, events, scope);
         let mut public = listing(&[(1, "o/r")]).rows;
