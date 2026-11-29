@@ -2,7 +2,7 @@
 //! their queued jobs until stopped.
 
 use crate::admission::{Admission, RunnerId};
-use crate::config::{Config, Label, RepositoryName, Size};
+use crate::config::{Label, RepositoryName, Size};
 use crate::demand::{Job, RepositoryDemand};
 use crate::error_chain;
 use crate::github::{GitHub, GitHubError, Listing, PageCache, Repository, RepositoryId};
@@ -14,6 +14,7 @@ use crate::records::{self, Records, RecordsError};
 use crate::report::Reporter;
 use crate::runner::{self, Context, Event, Providers, Question, QuestionKind};
 use crate::scope::{Counted, Held, Next, STALE_LISTING, Scope};
+use crate::selection::{Selection, SelectionError, Serving};
 use crate::ssh::{Ssh, SshError};
 use crate::status::{Phase, PhaseChange, Stage, Status, VmStatus};
 use std::collections::HashMap;
@@ -40,8 +41,9 @@ pub enum UpError {
         /// Its id, which `public_repositories` takes.
         id: u64,
     },
-    /// A repository named exactly, or one with runners, is missing from the repositories the
-    /// `gh` login can see, or is not private, or the login does not administer it.
+    /// A repository named exactly, by a pattern or `--repo`, or one with runners, is missing
+    /// from the repositories the `gh` login can see, or is not private, or the login does not
+    /// administer it.
     #[error("{repository} is not a private repository that the `gh` login administers")]
     IneligibleRepository {
         /// The repository.
@@ -54,6 +56,9 @@ pub enum UpError {
         STALE_LISTING.as_secs() / 60
     )]
     StaleListing,
+    /// A runner kind that may serve the repository `--repo` names does not fit the budgets.
+    #[error(transparent)]
+    Selection(#[from] SelectionError),
     /// A GitHub request failed during startup.
     #[error(transparent)]
     GitHub(#[from] GitHubError),
@@ -110,9 +115,13 @@ const LISTING_INTERVAL: Duration = Duration::from_secs(30);
 /// How long to wait between two tries to delete the remaining registrations.
 const REGISTRATION_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
-/// Prints each runner kind's label and VM, and the public repositories it may serve.
-fn print_runner_kinds(config: &Config, reporter: &Reporter) {
-    for kind in &config.runners {
+/// Prints each runner kind left out, then each one this run starts runners for, with its label
+/// and VM, and the public repositories it may serve.
+fn print_runner_kinds(selection: &Selection, reporter: &Reporter) {
+    for skipped in selection.skipped() {
+        reporter.detail(format!("skipped: {skipped}"));
+    }
+    for kind in selection.kinds() {
         reporter.detail(format!(
             "runs-on: {}  ({} image {}, {} CPUs, {} memory)",
             kind.label, kind.provider, kind.image, kind.cpus, kind.memory
@@ -133,14 +142,18 @@ fn print_runner_kinds(config: &Config, reporter: &Reporter) {
     }
 }
 
-/// Runs `gh-runner up` until SIGINT or SIGTERM, then deletes every VM and registration.
+/// Runs `gh-runner up` for the runner kinds of `selection` until SIGINT or SIGTERM, then
+/// deletes every VM and registration.
 ///
 /// It listens for interrupts first, then takes the GitHub token from `gh auth token`, or else
 /// `env_token`, the value of `GH_TOKEN`.
 /// It takes the locks that keep a second `up` on its data directory or of this user away,
 /// deletes whatever an earlier run left behind, and lists the repositories the `gh` login can
 /// see before admitting runners: every exactly named repository must be private and
-/// administered by the login.
+/// administered by the login, and so must the one `--repo` names, whose id it then serves
+/// alone.
+/// The safety rule checks the registrations an earlier run left against the whole config,
+/// whatever kinds `selection` starts.
 /// From the start until it returns, it prints its messages through `reporter`, publishes its
 /// status there, and on Unix serves both to `gh-runner ps`.
 /// The safety rule of [`Scope::check`] stops it as an interrupt does, for example when a
@@ -158,7 +171,7 @@ fn print_runner_kinds(config: &Config, reporter: &Reporter) {
 /// some VMs or registrations could not be deleted at the end, and the other variants when
 /// startup fails.
 pub async fn up(
-    config: Config,
+    selection: Selection,
     providers: Providers,
     env_token: Option<String>,
     reporter: Arc<Reporter>,
@@ -170,8 +183,9 @@ pub async fn up(
     reporter.publish(Status {
         stage: Stage::Starting,
         host: host_name(),
-        cpu_budget: u64::from(config.cpu_budget.get()),
-        memory_budget: config.memory_budget,
+        cpu_budget: u64::from(selection.config().cpu_budget.get()),
+        memory_budget: selection.config().memory_budget,
+        skipped: selection.skipped().to_vec(),
         ..Status::default()
     });
     let token = runner::until_shutdown(&mut shutdown.subscribe(), crate::github::token(env_token))
@@ -184,7 +198,7 @@ pub async fn up(
     #[cfg(unix)]
     let runtime_directory = records::runtime_directory()?;
     run(
-        config,
+        selection,
         providers,
         token,
         reporter,
@@ -199,7 +213,7 @@ pub async fn up(
 /// Runs `up` once it has its token, until `shutdown` is set, with its files in
 /// `data_directory` and, on Unix, its lock and socket in `runtime_directory`.
 async fn run(
-    config: Config,
+    selection: Selection,
     providers: Providers,
     token: String,
     reporter: Arc<Reporter>,
@@ -239,7 +253,7 @@ async fn run(
         packages: Packages::new(data_directory),
         host: host_name(),
         logs,
-        config,
+        selection,
         reporter,
     });
     context.reporter.detail(format!(
@@ -255,15 +269,14 @@ async fn run(
     let _endpoint = endpoint?;
     publish(&context, Stage::Starting, Vec::new());
 
-    print_runner_kinds(&context.config, &context.reporter);
+    print_runner_kinds(&context.selection, &context.reporter);
     // The repositories to serve, listed after the cleanup, so the records it left count as
     // runners for the safety rule.
-    let mut scope = Scope::new(&context.config.runners, &context.reporter, Instant::now());
     let held: Vec<Held> = context
         .records
         .registrations()
         .iter()
-        .map(|registration| Held::record(&context.config, registration))
+        .map(|registration| Held::record(context.selection.config(), registration))
         .collect();
     // Startup holds no runners yet, so the whole listing is checked at its end.
     let listing = runner::until_shutdown(
@@ -274,6 +287,8 @@ async fn run(
     let stopped = if let Some(listing) = listing
         && !*shutdown.borrow()
     {
+        let Serving { kinds, pinned } = context.selection.serve(&listing, &context.reporter)?;
+        let mut scope = Scope::new(kinds, pinned, &context.reporter, Instant::now());
         scope.apply(&listing, &held, Instant::now())?;
         if let Some(err) = listing.error {
             return Err(err.into());
@@ -374,11 +389,12 @@ fn publish(context: &Context, stage: Stage, vms: Vec<VmStatus>) {
         host: context.host.clone(),
         vms,
         reserved_cpus: 0,
-        cpu_budget: u64::from(context.config.cpu_budget.get()),
+        cpu_budget: u64::from(context.selection.config().cpu_budget.get()),
         reserved_memory: Size::default(),
-        memory_budget: context.config.memory_budget,
+        memory_budget: context.selection.config().memory_budget,
         queue: Vec::new(),
         rate_limit: context.github.rate_limit_status(),
+        skipped: context.selection.skipped().to_vec(),
     });
 }
 
@@ -622,7 +638,7 @@ impl<'a> Admitter<'a> {
             context,
             shutdown,
             events,
-            admission: Admission::new(&context.config),
+            admission: Admission::new(context.selection.config()),
             scope,
             tasks: JoinSet::new(),
             tracked: HashMap::new(),
@@ -648,11 +664,12 @@ impl<'a> Admitter<'a> {
             host: context.host.clone(),
             vms: self.admission.vms(),
             reserved_cpus: self.admission.reserved_cpus(),
-            cpu_budget: u64::from(context.config.cpu_budget.get()),
+            cpu_budget: u64::from(context.selection.config().cpu_budget.get()),
             reserved_memory: self.admission.reserved_memory(),
-            memory_budget: context.config.memory_budget,
+            memory_budget: context.selection.config().memory_budget,
             queue: self.scope.queue(),
             rate_limit: context.github.rate_limit_status(),
+            skipped: context.selection.skipped().to_vec(),
         });
     }
 
@@ -854,7 +871,7 @@ impl<'a> Admitter<'a> {
         let context = self.context;
         for admitted in self
             .admission
-            .admit(demand, &context.config.runners, &context.host)
+            .admit(demand, self.scope.kinds(), &context.host)
         {
             let tracked = Tracked {
                 id: admitted.id,
@@ -891,9 +908,10 @@ impl<'a> Admitter<'a> {
         }
     }
 
-    /// Returns the repositories that hold a runner task or a registration record.
+    /// Returns the repositories that hold a runner task or a registration record, with the
+    /// consent the whole config gives them.
     fn held(&self) -> Vec<Held> {
-        let config = &self.context.config;
+        let config = self.context.selection.config();
         self.tracked
             .values()
             .map(|task| Held::task(config, &task.repository, &task.label))
@@ -1034,7 +1052,7 @@ mod tests {
         let config = Config::parse(
             "[[runners]]\nrepositories = [\"o/*\"]\nprovider = \"incus\"\nimage = \"i\"\n\
              cpus = 2\nmemory = \"2GiB\"\n",
-            HostResources {
+            &HostResources {
                 cpus: NonZeroU32::new(4).unwrap(),
                 memory: "8GiB".parse().unwrap(),
                 tart_home: None,
@@ -1044,7 +1062,12 @@ mod tests {
         let shutdown = watch::Sender::new(false);
         let (events, _events) = mpsc::unbounded_channel();
         let now = Instant::now();
-        let mut scope = Scope::new(&config.runners, &context.reporter, now);
+        let mut scope = Scope::new(
+            config.runners.iter().collect(),
+            None,
+            &context.reporter,
+            now,
+        );
         assert!(
             scope
                 .apply(&listing(&[(1, "o/r"), (2, "o/other")]), &[], now)
@@ -1099,11 +1122,16 @@ mod tests {
             unused_github(),
             directory.path(),
         ));
-        let label = context.config.runners[0].label.clone();
+        let label = context.selection.config().runners[0].label.clone();
         let shutdown = watch::Sender::new(false);
         let (events, _events) = mpsc::unbounded_channel();
         let now = Instant::now();
-        let mut scope = Scope::new(&context.config.runners, &context.reporter, now);
+        let mut scope = Scope::new(
+            context.selection.kinds().collect(),
+            None,
+            &context.reporter,
+            now,
+        );
         assert!(scope.apply(&listing(&[(1, "o/r")]), &[], now).unwrap());
         let mut state = Admitter::new(&context, &shutdown, events, scope);
 
@@ -1262,7 +1290,12 @@ mod tests {
         context.records.add_vm(vm.clone()).unwrap();
         let shutdown = watch::Sender::new(false);
         let (events, _events) = mpsc::unbounded_channel();
-        let scope = Scope::new(&context.config.runners, &context.reporter, Instant::now());
+        let scope = Scope::new(
+            context.selection.kinds().collect(),
+            None,
+            &context.reporter,
+            Instant::now(),
+        );
         let mut state = Admitter::new(&context, &shutdown, events, scope);
 
         state.stop(UpError::StaleListing);
@@ -1315,7 +1348,13 @@ mod tests {
         let reporter = Arc::new(crate::Reporter::new());
 
         let result = super::run(
-            crate::runner::tests::config("small", 2, "2GiB"),
+            crate::Selection::new(
+                crate::runner::tests::config("small", 2, "2GiB"),
+                &[],
+                None,
+                |_| true,
+            )
+            .unwrap(),
             providers,
             "unused".to_owned(),
             Arc::clone(&reporter),
@@ -1428,7 +1467,7 @@ mod tests {
         let config = Config::parse(
             "[[runners]]\nrepositories = [\"o/*\"]\nprovider = \"incus\"\nimage = \"i\"\n\
              cpus = 2\nmemory = \"2GiB\"\n",
-            HostResources {
+            &HostResources {
                 cpus: NonZeroU32::new(4).unwrap(),
                 memory: "8GiB".parse().unwrap(),
                 tart_home: None,
@@ -1438,7 +1477,12 @@ mod tests {
         let shutdown = watch::Sender::new(false);
         let (events, _events) = mpsc::unbounded_channel();
         let now = Instant::now();
-        let mut scope = Scope::new(&config.runners, &context.reporter, now);
+        let mut scope = Scope::new(
+            config.runners.iter().collect(),
+            None,
+            &context.reporter,
+            now,
+        );
         assert!(scope.apply(&listing(&[(1, "o/r")]), &[], now).unwrap());
         let mut state = Admitter::new(&context, &shutdown, events, scope);
         let mut public = listing(&[(1, "o/r")]).rows;

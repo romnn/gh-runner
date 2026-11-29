@@ -4,6 +4,7 @@
 //! A runner kind serves the repositories of the `gh` login's listing that match one of its
 //! patterns and that the login administers, when they are private, or public and the kind lists
 //! their id in `public_repositories`.
+//! With `--repo`, it serves only that repository, by the id the startup listing gave it.
 //! The listing is read at startup and every 30 seconds by a task of its own.
 //! Beside it, the demand of one served repository at a time is read: each every 30 seconds, and
 //! every 5 seconds while a runner of it waits to register.
@@ -117,7 +118,9 @@ pub(crate) enum Next {
 /// The served repositories and when the latest listing completed.
 #[derive(Debug)]
 pub(crate) struct Scope<'a> {
-    kinds: &'a [RunnerKind],
+    kinds: Vec<&'a RunnerKind>,
+    /// The one repository to serve, as `--repo` named it at startup.
+    pinned: Option<Repository>,
     /// Where changes of the served set are reported.
     reporter: &'a Reporter,
     served: BTreeMap<RepositoryId, Served>,
@@ -128,10 +131,17 @@ pub(crate) struct Scope<'a> {
 }
 
 impl<'a> Scope<'a> {
-    /// Returns a scope for the runner `kinds` that serves nothing yet.
-    pub(crate) fn new(kinds: &'a [RunnerKind], reporter: &'a Reporter, now: Instant) -> Self {
+    /// Returns a scope for the runner `kinds` that serves nothing yet, and of the repositories
+    /// they match only `pinned`, if given.
+    pub(crate) fn new(
+        kinds: Vec<&'a RunnerKind>,
+        pinned: Option<Repository>,
+        reporter: &'a Reporter,
+        now: Instant,
+    ) -> Self {
         Self {
             kinds,
+            pinned,
             reporter,
             served: BTreeMap::new(),
             listed_at: now,
@@ -145,6 +155,8 @@ impl<'a> Scope<'a> {
     /// A public row stops `up` when a kind without consent for its id serves it or names it
     /// in an exact pattern, or when a runner task or registration record without consent holds
     /// it, as `held` lists them.
+    /// With a pinned repository, an exact pattern counts only for the row of its id, so a new
+    /// repository under an old name of it does not stop `up`.
     /// A complete listing also stops it when a repository of `held` is missing from it or no
     /// longer eligible.
     pub(crate) fn check(
@@ -161,9 +173,13 @@ impl<'a> Scope<'a> {
                     .iter()
                     .any(|label| self.kind(label).is_none_or(refuses))
             });
-            let named = self.kinds.iter().filter(|kind| refuses(kind)).any(|kind| {
-                exact_names(kind).any(|name| name.eq_ignore_ascii_case(&row.full_name))
-            });
+            let named = self
+                .pinned
+                .as_ref()
+                .is_none_or(|pinned| pinned.id == row.id)
+                && self.kinds.iter().filter(|kind| refuses(kind)).any(|kind| {
+                    exact_names(kind).any(|name| name.eq_ignore_ascii_case(&row.full_name))
+                });
             let held = held
                 .iter()
                 .any(|held| held.repository.id == row.id && !held.public_consent);
@@ -227,8 +243,14 @@ impl<'a> Scope<'a> {
     }
 
     /// Fails unless every exact pattern names a repository its own kind serves.
+    ///
+    /// With a pinned repository it checks nothing: [`crate::selection::Selection::serve`]
+    /// checked the exact patterns for it, and `--repo` ignores those for others.
     pub(crate) fn check_exact(&self) -> Result<(), UpError> {
-        for kind in self.kinds {
+        if self.pinned.is_some() {
+            return Ok(());
+        }
+        for kind in &self.kinds {
             for name in exact_names(kind) {
                 let served = self.served.values().any(|served| {
                     served.repository.name.eq_ignore_ascii_case(name)
@@ -345,7 +367,11 @@ impl<'a> Scope<'a> {
     fn replace(&mut self, rows: &[ListedRepository]) -> bool {
         let mut changed = false;
         let mut served = BTreeMap::new();
-        for row in rows {
+        let pinned = self.pinned.as_ref().map(|pinned| pinned.id);
+        for row in rows
+            .iter()
+            .filter(|row| pinned.is_none_or(|id| row.id == id))
+        {
             let matching = self.kinds.iter().filter(|kind| {
                 kind.repositories
                     .iter()
@@ -412,19 +438,30 @@ impl<'a> Scope<'a> {
             .map(|kind| kind.label.as_str())
             .collect();
         if !labels.is_empty() {
-            self.reporter.print(format!(
-                "not serving {}, a public repository; to serve it with {}, add its id {} to \
-                 `public_repositories`",
-                row.full_name,
-                labels.join(", "),
-                row.id.0
-            ));
+            self.reporter.print(refused_text(row, &labels));
         }
     }
 
-    fn kind(&self, label: &Label) -> Option<&'a RunnerKind> {
-        self.kinds.iter().find(|kind| &kind.label == label)
+    /// Returns the runner kinds whose runners the scope serves repositories with.
+    pub(crate) fn kinds(&self) -> &[&'a RunnerKind] {
+        &self.kinds
     }
+
+    fn kind(&self, label: &Label) -> Option<&'a RunnerKind> {
+        self.kinds.iter().copied().find(|kind| &kind.label == label)
+    }
+}
+
+/// Says that the public repository `row` is not served with the runner kinds of `labels`,
+/// whose patterns match it, and which id would let them.
+pub(crate) fn refused_text(row: &ListedRepository, labels: &[&str]) -> String {
+    format!(
+        "not serving {}, a public repository; to serve it with {}, add its id {} to \
+         `public_repositories`",
+        row.full_name,
+        labels.join(", "),
+        row.id.0
+    )
 }
 
 /// The repositories `kind` names exactly.
@@ -447,6 +484,7 @@ mod tests {
     };
     use crate::records::RegistrationRecord;
     use crate::report::Reporter;
+    use crate::selection::{Selection, Serving};
     use crate::status::LabelQueue;
     use crate::up::UpError;
     use googletest::prelude::*;
@@ -466,7 +504,7 @@ mod tests {
                 cpus = 4
                 memory = "8GiB"
             "#,
-            HostResources {
+            &HostResources {
                 cpus: NonZeroU32::new(64).unwrap(),
                 memory: "128GiB".parse().unwrap(),
                 tart_home: None,
@@ -478,7 +516,7 @@ mod tests {
     static REPORTER: LazyLock<Reporter> = LazyLock::new(Reporter::new);
 
     fn scope(now: Instant) -> Scope<'static> {
-        Scope::new(&CONFIG.runners, &REPORTER, now)
+        Scope::new(CONFIG.runners.iter().collect(), None, &REPORTER, now)
     }
 
     fn row(id: u64, name: &str, visibility: &str, admin: bool) -> ListedRepository {
@@ -520,7 +558,7 @@ mod tests {
                 cpus = 8
                 memory = "16GiB"
             "#,
-            HostResources {
+            &HostResources {
                 cpus: NonZeroU32::new(64).unwrap(),
                 memory: "128GiB".parse().unwrap(),
                 tart_home: None,
@@ -832,7 +870,7 @@ mod tests {
                 cpus = 4
                 memory = "8GiB"
             "#,
-            HostResources {
+            &HostResources {
                 cpus: NonZeroU32::new(64).unwrap(),
                 memory: "128GiB".parse().unwrap(),
                 tart_home: None,
@@ -840,7 +878,7 @@ mod tests {
         )
         .unwrap();
         let now = Instant::now();
-        let mut scope = Scope::new(&config.runners, &REPORTER, now);
+        let mut scope = Scope::new(config.runners.iter().collect(), None, &REPORTER, now);
         let listing = |name| complete(vec![row(1, name, "private", true)]);
         assert!(scope.apply(&listing("first/r"), &[], now).unwrap());
         let served = scope.served.get_mut(&RepositoryId(1)).unwrap();
@@ -872,7 +910,7 @@ mod tests {
     #[gtest]
     fn a_public_repository_is_served_only_with_consent() {
         let now = Instant::now();
-        let mut scope = Scope::new(&TWO_KINDS.runners, &REPORTER, now);
+        let mut scope = Scope::new(TWO_KINDS.runners.iter().collect(), None, &REPORTER, now);
         let rows = vec![
             row(4, "romnn/private", "private", true),
             row(5, "romnn/allowed", "public", true),
@@ -890,7 +928,7 @@ mod tests {
     #[gtest]
     fn turning_public_under_a_kind_without_consent_stops_up() {
         let now = Instant::now();
-        let mut scope = Scope::new(&TWO_KINDS.runners, &REPORTER, now);
+        let mut scope = Scope::new(TWO_KINDS.runners.iter().collect(), None, &REPORTER, now);
         let rows = vec![row(5, "romnn/allowed", "private", true)];
         assert!(scope.apply(&complete(rows), &[], now).unwrap());
         expect_that!(
@@ -902,7 +940,12 @@ mod tests {
     /// A held public repository needs the consent of its runner's kind.
     #[gtest]
     fn a_held_public_repository_needs_consent() {
-        let scope = Scope::new(&TWO_KINDS.runners, &REPORTER, Instant::now());
+        let scope = Scope::new(
+            TWO_KINDS.runners.iter().collect(),
+            None,
+            &REPORTER,
+            Instant::now(),
+        );
         let public = [row(5, "romnn/allowed", "public", true)];
         let consented = Held {
             public_consent: true,
@@ -933,5 +976,140 @@ mod tests {
         expect_false!(Held::record(&TWO_KINDS, &record(Some(small), false)).public_consent);
         expect_false!(Held::record(&TWO_KINDS, &record(Some(big), true)).public_consent);
         expect_false!(Held::record(&TWO_KINDS, &record(None, true)).public_consent);
+    }
+
+    /// Selects the runner kinds of `config` for `--repo repository`, as if every provider ran
+    /// here.
+    fn for_repo(config: &Config, labels: &[String], repository: &str) -> Selection {
+        Selection::new(
+            config.clone(),
+            labels,
+            Some(repository.parse().unwrap()),
+            |_| true,
+        )
+        .unwrap()
+    }
+
+    /// Of two kinds on `romnn/*`, only the one that lists the public repository's id serves it
+    /// under `--repo`, which serves nothing else; named, the other kind is an error.
+    #[gtest]
+    fn repo_keeps_public_repository_consent() {
+        let now = Instant::now();
+        let listing = complete(vec![
+            row(4, "romnn/private", "private", true),
+            row(5, "romnn/allowed", "public", true),
+        ]);
+        let selection = for_repo(&TWO_KINDS, &[], "romnn/allowed");
+        let Serving { kinds, pinned } = selection.serve(&listing, &REPORTER).unwrap();
+        let mut scope = Scope::new(kinds, pinned, &REPORTER, now);
+        assert!(scope.apply(&listing, &[], now).unwrap());
+        expect_that!(
+            scope.served.keys().collect::<Vec<_>>(),
+            elements_are![eq(&&RepositoryId(5))]
+        );
+        expect_that!(
+            scope.served[&RepositoryId(5)].labels,
+            elements_are![eq(&TWO_KINDS.runners[0].label)]
+        );
+
+        let big = TWO_KINDS.runners[1].label.to_string();
+        let named = for_repo(&TWO_KINDS, &[big], "romnn/allowed");
+        expect_that!(
+            named.serve(&listing, &REPORTER),
+            err(matches_pattern!(UpError::PublicRepository { .. }))
+        );
+    }
+
+    /// Under `--repo`, an exact pattern for its repository needs consent, while an exact
+    /// pattern for another repository, here a public one, is ignored.
+    #[gtest]
+    fn repo_checks_only_its_own_exact_pattern() {
+        let now = Instant::now();
+        let listing = complete(vec![
+            row(1, "romnn/a", "private", true),
+            row(7, "other/exact", "public", true),
+        ]);
+        let other = for_repo(&CONFIG, &[], "romnn/a");
+        let Serving { kinds, pinned } = other.serve(&listing, &REPORTER).unwrap();
+        let mut scope = Scope::new(kinds, pinned, &REPORTER, now);
+        expect_that!(scope.apply(&listing, &[], now), ok(eq(&true)));
+        expect_that!(scope.check_exact(), ok(anything()));
+
+        expect_that!(
+            for_repo(&CONFIG, &[], "other/exact").serve(&listing, &REPORTER),
+            err(matches_pattern!(UpError::PublicRepository { .. }))
+        );
+    }
+
+    /// `--repo` pins its repository's id: renamed, it is still served while a pattern matches
+    /// it, and a new repository under its old name never is; a listing without it is an error.
+    #[gtest]
+    fn repo_pins_the_repository_id() {
+        let now = Instant::now();
+        let selection = for_repo(&CONFIG, &[], "romnn/a");
+        let Serving { kinds, pinned } = selection
+            .serve(
+                &complete(vec![row(1, "romnn/a", "private", true)]),
+                &REPORTER,
+            )
+            .unwrap();
+        let mut scope = Scope::new(kinds, pinned, &REPORTER, now);
+
+        let renamed = complete(vec![
+            row(1, "romnn/renamed", "private", true),
+            row(9, "romnn/a", "private", true),
+        ]);
+        assert!(scope.apply(&renamed, &[], now).unwrap());
+        expect_true!(scope.is_served(RepositoryId(1)));
+        expect_false!(scope.is_served(RepositoryId(9)));
+
+        expect_that!(
+            selection.serve(
+                &complete(vec![row(9, "romnn/b", "private", true)]),
+                &REPORTER
+            ),
+            err(matches_pattern!(UpError::IneligibleRepository { .. }))
+        );
+    }
+
+    /// With `--repo`, a public repository created under the pinned repository's old name does
+    /// not stop `up`, though a kind names that name exactly, but one a registration holds
+    /// without consent still does.
+    #[gtest]
+    fn a_new_repository_under_the_pinned_name_stops_up_only_when_held() {
+        let now = Instant::now();
+        let config = Config::parse(
+            r#"
+                [[runners]]
+                repositories = ["o/app", "o/*"]
+                provider = "incus"
+                image = "ubuntu22"
+                cpus = 4
+                memory = "8GiB"
+            "#,
+            &HostResources {
+                cpus: NonZeroU32::new(64).unwrap(),
+                memory: "128GiB".parse().unwrap(),
+                tart_home: None,
+            },
+        )
+        .unwrap();
+        let selection = for_repo(&config, &[], "o/app");
+        let Serving { kinds, pinned } = selection
+            .serve(&complete(vec![row(1, "o/app", "private", true)]), &REPORTER)
+            .unwrap();
+        let mut scope = Scope::new(kinds, pinned, &REPORTER, now);
+
+        // Renamed within `o`, so `o/*` still serves it, and `o/app` is new and public.
+        let reused = complete(vec![
+            row(1, "o/renamed", "private", true),
+            row(9, "o/app", "public", true),
+        ]);
+        expect_that!(scope.apply(&reused, &[], now), ok(eq(&true)));
+        expect_true!(scope.is_served(RepositoryId(1)));
+        expect_that!(
+            scope.check(&reused.rows, true, &[held(9, "o/app")]),
+            err(matches_pattern!(UpError::PublicRepository { .. }))
+        );
     }
 }

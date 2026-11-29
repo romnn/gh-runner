@@ -1262,7 +1262,7 @@ mod tests {
         let label = crate::config::Config::parse(
             "[[runners]]\nrepositories = [\"o/r\"]\nprovider = \"incus\"\nimage = \"i\"\n\
              cpus = 2\nmemory = \"2GiB\"\n",
-            crate::config::HostResources {
+            &crate::config::HostResources {
                 cpus: std::num::NonZeroU32::new(4).unwrap(),
                 memory: "8GiB".parse().unwrap(),
                 tart_home: None,

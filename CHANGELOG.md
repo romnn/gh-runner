@@ -12,3 +12,7 @@
   keys select a VM to show its timeline, and `gh-runner image ls` lists the base images built on
   the machine.
 - A `[[runners]]` entry can opt in to public repositories by id with `public_repositories`.
+- gh-runner reads `~/.config/gh-runner/gh-runner.toml` and every `gh-runner.toml` from `/` down
+  to the working directory, the nearer file winning; `gh-runner up [RUNNER...]` and
+  `gh-runner up --repo owner/name` start only some runners, and runners whose provider does not
+  run on the host are skipped.

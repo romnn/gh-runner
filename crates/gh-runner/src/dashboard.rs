@@ -400,6 +400,12 @@ fn gib(bytes: u64) -> String {
 /// Draws the queue: per label the queued jobs, the running VMs, and how old the count is.
 fn draw_queue(frame: &mut Frame, snapshot: &Snapshot, since: u64, area: Rect) {
     let mut block = panel(title("Queue"));
+    // The skipped runners take the top border right of the title, less its two corners, the
+    // note's padding and a space.
+    let room = usize::from(area.width).saturating_sub(" Queue ".len() + 5);
+    if let Some(text) = skipped_note(snapshot, room) {
+        block = block.title(note(&text));
+    }
     if snapshot.queue.is_empty() {
         let text = Paragraph::new(Span::styled("not read yet", dim())).block(block);
         frame.render_widget(text, area);
@@ -454,6 +460,31 @@ fn draw_queue(frame: &mut Frame, snapshot: &Snapshot, since: u64, area: Rect) {
         .column_spacing(COLUMN_SPACING)
         .block(block);
     frame.render_widget(table, area);
+}
+
+/// Returns `skipped:` with as many labels of the runners `up` skipped as fit in `room` columns,
+/// and how many more there are, which `gh-runner ps` lists, or `None` when none was skipped.
+fn skipped_note(snapshot: &Snapshot, room: usize) -> Option<String> {
+    let total = snapshot.skipped.len();
+    if total == 0 {
+        return None;
+    }
+    let mut text = "skipped:".to_owned();
+    for (shown, skipped) in snapshot.skipped.iter().enumerate() {
+        let more = total - shown - 1;
+        let tail = if more == 0 {
+            0
+        } else {
+            format!(" +{more} more").len()
+        };
+        let separator = if shown == 0 { " " } else { ", " };
+        if text.len() + separator.len() + skipped.label.len() + tail > room {
+            return Some(format!("{text} +{} more", total - shown));
+        }
+        text.push_str(separator);
+        text.push_str(&skipped.label);
+    }
+    Some(text)
 }
 
 /// Returns how old the count of `queue` is, such as `4s`, and whether a repository is missing
@@ -800,6 +831,8 @@ fn truncate(text: &str, width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{Shown, draw};
+    use gh_runner_core::config::ProviderKind;
+    use gh_runner_core::selection::Skipped;
     use gh_runner_core::status::{
         Phase, PhaseChangeSnapshot, QueueSnapshot, RateLimitSnapshot, Snapshot, Stage, VmSnapshot,
     };
@@ -885,6 +918,7 @@ mod tests {
                 resets_in_secs: 2460,
                 paused: false,
             }),
+            skipped: Vec::new(),
             messages: vec![
                 message(
                     Level::Detail,
@@ -1110,5 +1144,33 @@ mod tests {
             "waiting for gh-runner up to start"
         );
         assert_eq!(rows(&screen)[23], " q quit");
+    }
+
+    /// The queue's title names the runners `up` skipped that fit and counts the rest, and
+    /// `gh-runner ps` lists them all with the reason.
+    #[test]
+    fn skipped_runners_show_beside_the_queue() {
+        let mut snapshot = serving();
+        snapshot.skipped = ["macos-xcode-4c-8g", "macos-base-4c-8g", "macos-beta-4c-8g"]
+            .map(|label| Skipped {
+                label: label.to_owned(),
+                provider: ProviderKind::Tart,
+            })
+            .to_vec();
+        let screen = rows(&drawn(&shown(&snapshot), 80, 24)).join("\n");
+        assert!(
+            screen.contains(" skipped: macos-xcode-4c-8g +2 more "),
+            "{screen}"
+        );
+        let wide = rows(&drawn(&shown(&snapshot), 160, 24)).join("\n");
+        assert!(
+            wide.contains(" skipped: macos-xcode-4c-8g, macos-base-4c-8g, macos-beta-4c-8g "),
+            "{wide}"
+        );
+        assert!(
+            crate::ps::render(&snapshot)
+                .lines()
+                .any(|line| line.starts_with("skipped: macos-xcode-4c-8g (tart ")),
+        );
     }
 }

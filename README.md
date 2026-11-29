@@ -123,6 +123,7 @@ A build needs 32 CPUs and 64 GiB of memory, more than GitHub's standard runners 
 
    ```text
    $ gh-runner up
+   config: /home/me/app/gh-runner.toml
    serving owner/app, runs-on: ubuntu22-32c-64g
    waiting for queued jobs; press Ctrl-C to stop
    gh-runner-host-ubuntu22-32c-64g-n2l5owzhhwe1: launched at 10.144.119.184
@@ -166,7 +167,14 @@ A build needs 32 CPUs and 64 GiB of memory, more than GitHub's standard runners 
 
 ## Configuration
 
-gh-runner reads `./gh-runner.toml`, or the file `--config <path>` names:
+gh-runner reads each of these files that exists, lowest precedence first:
+
+1. `~/.config/gh-runner/gh-runner.toml`, for the machine's general runners
+2. every `gh-runner.toml` from `/` down to the working directory, such as
+   `/home/me/app/gh-runner.toml` for the runners of one repository
+
+A nearer file's setting wins key by key, and its runner replaces the one with the same label.
+`--config <path>` reads that file alone.
 
 ```toml
 # CPUs all VMs together may use; default: all of the host's.
@@ -190,7 +198,8 @@ home = "/Volumes/SSD/tart"
 # or "*" for every repository the gh login administers. New ones are picked up live.
 repositories = ["owner/*"]
 
-# "incus" on a Linux host, "tart" on a Mac.
+# "incus" on a Linux host, "tart" on a Mac; up skips a runner whose provider
+# does not run on the host.
 provider = "incus"
 
 # The base image each VM boots from, by its incus alias or tart VM name.
@@ -216,6 +225,16 @@ provider = "tart"
 image = "gh-runner-macos-sequoia"
 cpus = 4
 memory = "8GiB"
+```
+
+`gh-runner up [RUNNER...]` starts every runner, or only those it names by label:
+
+```bash
+# Only the runner with this label
+gh-runner up ubuntu22-32c-64g
+
+# Only the runners whose repositories match owner/app, serving only it
+gh-runner up --repo owner/app
 ```
 
 ## Public repositories

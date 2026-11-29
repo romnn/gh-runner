@@ -266,6 +266,7 @@ mod tests {
             memory_budget: Size::from_bytes(16 << 30),
             queue: Vec::new(),
             rate_limit: None,
+            skipped: Vec::new(),
         }
     }
 

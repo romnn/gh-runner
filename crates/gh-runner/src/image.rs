@@ -3,8 +3,7 @@
 
 use clap::ValueEnum;
 use color_eyre::eyre::{self, OptionExt as _, WrapErr as _};
-use gh_runner_core::Config;
-use gh_runner_core::config::{self, HostResources, ProviderKind};
+use gh_runner_core::config::{ConfigFiles, HostResources, ProviderKind, Sources};
 use serde::Deserialize;
 use std::fs::File;
 use std::path::Path;
@@ -116,17 +115,18 @@ impl Recipe {
     }
 }
 
-/// Builds the base image of `recipe` into the storage pool or tart home the config at
-/// `config_path` names.
+/// Builds the base image of `recipe` into the storage pool or tart home the config files of
+/// `sources` name, or the provider's default.
 ///
 /// The recipe works in `images/<recipe>` in the data directory, which holds what it downloads,
 /// and gh-runner holds a lock there until the recipe's script and every command it started
 /// have ended.
-pub(crate) fn build(recipe: Recipe, config_path: &Path) -> eyre::Result<()> {
+pub(crate) fn build(recipe: Recipe, sources: Sources) -> eyre::Result<()> {
     let name = recipe
         .to_possible_value()
         .ok_or_eyre("the recipe has no name")?;
-    let config = Config::load(config_path, HostResources::detect()?)?;
+    let location =
+        ConfigFiles::read(sources)?.location(recipe.provider(), &HostResources::detect()?);
     let data_directory = gh_runner_core::data_directory()?;
     let key = gh_runner_core::ssh_key(&data_directory)?;
     let work = data_directory.join("images").join(name.get_name());
@@ -147,7 +147,7 @@ pub(crate) fn build(recipe: Recipe, config_path: &Path) -> eyre::Result<()> {
         .arg(&script)
         .env("GH_RUNNER_KEY", &key)
         .env("GH_RUNNER_WORK", &work);
-    if let Some(location) = config.location(recipe.provider()) {
+    if let Some(location) = location {
         let variable = match recipe.provider() {
             ProviderKind::Incus => "GH_RUNNER_STORAGE_POOL",
             ProviderKind::Tart => "TART_HOME",
@@ -190,14 +190,11 @@ struct TartVm {
     size: Option<u64>,
 }
 
-/// The config file `gh-runner image ls` reads when it is given none, if it exists.
-const DEFAULT_CONFIG: &str = "gh-runner.toml";
-
 /// Prints the base images this host's recipes built, with their sizes and dates.
 ///
-/// On a Mac, tart's home comes from the config at `config_path`, or at [`DEFAULT_CONFIG`] if
-/// that exists, and otherwise is tart's own.
-pub(crate) fn list(config_path: Option<&Path>) -> eyre::Result<()> {
+/// On a Mac, tart's home comes from the config files of `sources`, and otherwise is tart's
+/// own.
+pub(crate) fn list(sources: Sources) -> eyre::Result<()> {
     let names: Vec<&str> = Recipe::value_variants()
         .iter()
         .filter(|recipe| recipe.provider() == HOST_PROVIDER)
@@ -209,14 +206,8 @@ pub(crate) fn list(config_path: Option<&Path>) -> eyre::Result<()> {
             incus_images(&json, &names)?
         }
         ProviderKind::Tart => {
-            let host = HostResources::detect()?;
-            let home = match config_path {
-                Some(path) => config::load_tart_home(path, host)?,
-                None if Path::new(DEFAULT_CONFIG).exists() => {
-                    config::load_tart_home(Path::new(DEFAULT_CONFIG), host)?
-                }
-                None => host.tart_home,
-            };
+            let home =
+                ConfigFiles::read(sources)?.location(ProviderKind::Tart, &HostResources::detect()?);
             let home = home.as_deref();
             let mut command = Command::new("tart");
             command.args(["list", "--source", "local", "--format", "json"]);

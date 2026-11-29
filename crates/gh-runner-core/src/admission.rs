@@ -72,7 +72,7 @@ impl Admission {
     pub(crate) fn admit(
         &mut self,
         demand: &RepositoryDemand,
-        kinds: &[RunnerKind],
+        kinds: &[&RunnerKind],
         host: &str,
     ) -> Vec<Admitted> {
         let mut routes: Vec<_> = demand.routes.iter().collect();
@@ -82,7 +82,7 @@ impl Admission {
 
         let mut admitted = Vec::new();
         for (label, _) in routes {
-            let Some(kind) = kinds.iter().find(|kind| &kind.label == label) else {
+            let Some(kind) = kinds.iter().copied().find(|kind| &kind.label == label) else {
                 continue;
             };
             let route = Route {
@@ -282,7 +282,7 @@ mod tests {
                 cpus = 12
                 memory = "24GiB"
             "#,
-            HostResources {
+            &HostResources {
                 cpus: NonZeroU32::new(64).unwrap(),
                 memory: "128GiB".parse().unwrap(),
                 tart_home: None,
@@ -326,7 +326,8 @@ mod tests {
     }
 
     fn admit(admission: &mut Admission, demand: &RepositoryDemand) -> Vec<Admitted> {
-        admission.admit(demand, &kinds(), "host")
+        let kinds = kinds();
+        admission.admit(demand, &kinds.iter().collect::<Vec<_>>(), "host")
     }
 
     fn labels(admitted: &[Admitted]) -> Vec<&str> {

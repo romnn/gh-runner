@@ -26,10 +26,18 @@ mod setup {
                 directory: tempfile::tempdir().unwrap(),
             };
             std::fs::create_dir(setup.bin()).unwrap();
+            // A runner of the provider that runs on this host, so `up` gets to the token lookup
+            let provider = if cfg!(target_os = "macos") {
+                "tart"
+            } else {
+                "incus"
+            };
             std::fs::write(
                 setup.path().join("gh-runner.toml"),
-                "[[runners]]\nrepositories = [\"o/*\"]\nprovider = \"incus\"\nimage = \"i\"\n\
-                 cpus = 2\nmemory = \"2GiB\"\n",
+                format!(
+                    "[[runners]]\nrepositories = [\"o/*\"]\nprovider = \"{provider}\"\n\
+                     image = \"i\"\ncpus = 2\nmemory = \"2GiB\"\n"
+                ),
             )
             .unwrap();
             setup

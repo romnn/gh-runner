@@ -55,8 +55,14 @@ pub(crate) fn render(snapshot: &Snapshot) -> String {
         let labels: Vec<String> = snapshot.queue.iter().map(QueueSnapshot::text).collect();
         labels.join(", ")
     };
+    let skipped = if snapshot.skipped.is_empty() {
+        String::new()
+    } else {
+        let skipped: Vec<String> = snapshot.skipped.iter().map(ToString::to_string).collect();
+        format!("skipped: {}\n", skipped.join(", "))
+    };
     let mut text = format!(
-        "gh-runner up on {}: {}, up {}\nreserved: {}\nqueued: {queue}\nGitHub: {}\n\n",
+        "gh-runner up on {}: {}, up {}\nreserved: {}\nqueued: {queue}\n{skipped}GitHub: {}\n\n",
         snapshot.host,
         snapshot.stage,
         age(snapshot.uptime_secs),
@@ -545,6 +551,7 @@ mod tests {
                 resets_in_secs: 3360,
                 paused: false,
             }),
+            skipped: Vec::new(),
             messages: vec![
                 message(
                     Level::Detail,
