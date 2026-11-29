@@ -11,6 +11,10 @@
 - Idle runners of `gh-runner up` no longer all retire while a job waits for one of them: each
   retires only while the others still cover the queued jobs, and a single idle runner stays
   while a job for its label is queued.
+- `gh-runner up` keeps a runner registration whose deletion GitHub answers with 404 until the
+  runner's VM is deleted, as GitHub answers so also for a repository the `gh` login can no
+  longer see, so the public-repository check still covers that repository while the runner
+  may run; GitHub removes such a forgotten registration within a day.
 
 ## v0.1.0
 
