@@ -69,28 +69,22 @@ pub enum ProviderKind {
 }
 
 impl ProviderKind {
-    /// Returns whether the provider's command line program, `incus` or `tart`, is on `PATH`,
-    /// which is how gh-runner tells that the provider can run on this host.
-    ///
-    /// The program is only looked up, not run.
+    /// Returns whether the provider runs on this host: incus on Linux, tart on macOS.
     #[must_use]
-    pub fn on_path(self) -> bool {
-        std::env::var_os("PATH").is_some_and(|path| self.found_in(&path))
+    pub fn runs_here(self) -> bool {
+        match self {
+            Self::Incus => cfg!(target_os = "linux"),
+            Self::Tart => cfg!(target_os = "macos"),
+        }
     }
 
-    /// Returns whether the provider's program is a file in one of the directories of `path`,
-    /// a value of `PATH`.
-    fn found_in(self, path: &std::ffi::OsStr) -> bool {
-        let program = match self {
-            Self::Incus => "incus",
-            Self::Tart => "tart",
-        };
-        let file = if cfg!(windows) {
-            format!("{program}.exe")
-        } else {
-            program.to_owned()
-        };
-        std::env::split_paths(path).any(|directory| directory.join(&file).is_file())
+    /// Returns the operating system of the hosts the provider runs on, for messages.
+    #[must_use]
+    pub fn host(self) -> &'static str {
+        match self {
+            Self::Incus => "Linux",
+            Self::Tart => "macOS",
+        }
     }
 }
 
@@ -1272,6 +1266,9 @@ mod tests {
     #[test]
     fn nearer_files_win_key_by_key_and_runner_by_label() {
         let directory = tempfile::tempdir().unwrap();
+        // An absolute home on the temporary directory's drive, which a Windows checkout's
+        // drive may differ from
+        let near_home = directory.path().join("tart");
         let far = write_config(
             &directory.path().join("user"),
             &format!(
@@ -1284,7 +1281,8 @@ mod tests {
         let near = write_config(
             &directory.path().join("app"),
             &format!(
-                "cpu_budget = 4\n[tart]\nhome = \"/near\"\n{}{}",
+                "cpu_budget = 4\n[tart]\nhome = '{}'\n{}{}",
+                near_home.display(),
                 runner("small", "o/app"),
                 runner("extra", "o/app")
             ),
@@ -1298,10 +1296,7 @@ mod tests {
         assert_eq!(config.cpu_budget.get(), 4);
         assert_eq!(config.memory_budget.whole_gib(), 16);
         assert_eq!(config.location(ProviderKind::Incus), Some("far"));
-        assert_eq!(
-            config.location(ProviderKind::Tart),
-            Some(native("/near").as_str())
-        );
+        assert_eq!(config.location(ProviderKind::Tart), near_home.to_str());
         // `small` is the near file's, and keeps its place before `big`.
         let labels: Vec<&str> = config
             .runners
@@ -1394,17 +1389,5 @@ mod tests {
             alone.config(&host()),
             err(matches_pattern!(ConfigError::NoRepositories { .. }))
         );
-    }
-
-    /// A provider counts as installed when its program is a file in a directory of `PATH`.
-    #[test]
-    fn a_provider_is_installed_when_its_program_is_on_path() {
-        let empty = tempfile::tempdir().unwrap();
-        let tools = tempfile::tempdir().unwrap();
-        let program = if cfg!(windows) { "incus.exe" } else { "incus" };
-        std::fs::write(tools.path().join(program), "").unwrap();
-        let path = std::env::join_paths([empty.path(), tools.path()]).unwrap();
-        assert!(ProviderKind::Incus.found_in(&path));
-        assert!(!ProviderKind::Tart.found_in(&path));
     }
 }

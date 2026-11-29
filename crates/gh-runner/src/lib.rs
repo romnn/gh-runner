@@ -132,7 +132,7 @@ fn up(
         reporter.print(format!("config: {}", path.display()));
     }
     let config = files.config(&HostResources::detect()?)?;
-    let selection = Selection::new(config, runners, repo, ProviderKind::on_path)?;
+    let selection = Selection::new(config, runners, repo, ProviderKind::runs_here)?;
     let config = selection.config();
     reporter.print(format!(
         "budgets: {} CPUs, {} memory",

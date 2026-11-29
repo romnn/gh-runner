@@ -978,7 +978,8 @@ mod tests {
         expect_false!(Held::record(&TWO_KINDS, &record(None, true)).public_consent);
     }
 
-    /// Selects the runner kinds of `config` for `--repo repository`, every provider installed.
+    /// Selects the runner kinds of `config` for `--repo repository`, as if every provider ran
+    /// here.
     fn for_repo(config: &Config, labels: &[String], repository: &str) -> Selection {
         Selection::new(
             config.clone(),

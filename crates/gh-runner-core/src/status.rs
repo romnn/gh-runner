@@ -31,7 +31,7 @@ pub(crate) struct Status {
     pub(crate) queue: Vec<LabelQueue>,
     /// The GitHub rate limit, once a response reported it and until it resets.
     pub(crate) rate_limit: Option<RateLimitStatus>,
-    /// The runner kinds left out because their provider is not installed on this host.
+    /// The runner kinds left out because their provider does not run on this host.
     pub(crate) skipped: Vec<Skipped>,
 }
 
@@ -261,7 +261,7 @@ pub struct Snapshot {
     pub queue: Vec<QueueSnapshot>,
     /// The GitHub rate limit, once a response reported it and until it resets.
     pub rate_limit: Option<RateLimitSnapshot>,
-    /// The runner kinds left out because their provider is not installed on this host.
+    /// The runner kinds left out because their provider does not run on this host.
     pub skipped: Vec<Skipped>,
     /// The latest messages, oldest first.
     pub messages: Vec<Message>,
@@ -552,7 +552,7 @@ mod tests {
         );
         assert_eq!(
             snapshot.skipped[0].to_string(),
-            "mac-4c-8g (tart is not on PATH)"
+            "mac-4c-8g (tart runs only on macOS hosts)"
         );
         assert_eq!(
             snapshot.vms[0].cells(),

@@ -5,7 +5,7 @@
 //! registration an earlier run left may hold a public repository.
 //! A [`Selection`] only narrows what this run admits new runners for: the kinds named on the
 //! command line, those whose patterns match the one repository `--repo` names, and those whose
-//! provider is installed on this host.
+//! provider runs on this host.
 
 use crate::config::{
     Config, Label, ProviderKind, RepositoryName, RepositoryPattern, RunnerKind, Size,
@@ -40,7 +40,7 @@ pub(crate) struct Serving<'a> {
     pub(crate) pinned: Option<Repository>,
 }
 
-/// A runner kind left out because its provider is not installed on this host.
+/// A runner kind left out because its provider does not run on this host.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Skipped {
     /// The kind's label.
@@ -53,8 +53,10 @@ impl fmt::Display for Skipped {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
-            "{} ({} is not on PATH)",
-            self.label, self.provider
+            "{} ({} runs only on {} hosts)",
+            self.label,
+            self.provider,
+            self.provider.host()
         )
     }
 }
@@ -70,9 +72,9 @@ pub enum SelectionError {
         /// The labels the config defines.
         known: Vec<Label>,
     },
-    /// A named runner's provider is not installed on this host.
-    #[error("runner {label} needs {provider}, which is not on PATH")]
-    ProviderNotFound {
+    /// A named runner's provider does not run on this host.
+    #[error("runner {label} uses {provider}, which runs only on {} hosts", provider.host())]
+    Unsupported {
         /// The runner's label.
         label: Label,
         /// Its provider.
@@ -92,8 +94,8 @@ pub enum SelectionError {
         /// The repository.
         repository: RepositoryName,
     },
-    /// No candidate runner's provider is installed on this host.
-    #[error("no runner's provider is on PATH: {}", join(skipped))]
+    /// No candidate runner's provider runs on this host.
+    #[error("no runner runs on this host: {}", join(skipped))]
     NothingRuns {
         /// The runners left out.
         skipped: Vec<Skipped>,
@@ -131,14 +133,14 @@ impl Selection {
     /// `labels` named, or every kind when none is, among those whose patterns match
     /// `repository` when `--repo` names one.
     ///
-    /// A candidate whose provider `installed` denies, such as [`ProviderKind::on_path`], is
-    /// skipped, unless it was named.
+    /// A candidate whose provider `runs_here` denies is skipped, unless it was named; the
+    /// command line passes [`ProviderKind::runs_here`].
     /// Without `--repo`, each selected kind must fit the budgets now; with it, the kinds that
     /// may serve the repository must, once the startup listing shows which those are.
     ///
     /// # Errors
     ///
-    /// Returns [`SelectionError::UnknownLabel`], [`SelectionError::ProviderNotFound`] or
+    /// Returns [`SelectionError::UnknownLabel`], [`SelectionError::Unsupported`] or
     /// [`SelectionError::DoesNotCover`] for a named runner that is unknown, cannot run here
     /// or does not serve `repository`, [`SelectionError::NoRunnerCovers`] and
     /// [`SelectionError::NothingRuns`] when nothing is selected, and
@@ -148,7 +150,7 @@ impl Selection {
         config: Config,
         labels: &[String],
         repository: Option<RepositoryName>,
-        installed: impl Fn(ProviderKind) -> bool,
+        runs_here: impl Fn(ProviderKind) -> bool,
     ) -> Result<Self, SelectionError> {
         if let Some(label) = labels.iter().find(|label| config.kind(label).is_none()) {
             return Err(SelectionError::UnknownLabel {
@@ -183,9 +185,9 @@ impl Selection {
                 continue;
             }
             covered = true;
-            if !installed(kind.provider) {
+            if !runs_here(kind.provider) {
                 if named {
-                    return Err(SelectionError::ProviderNotFound {
+                    return Err(SelectionError::Unsupported {
                         label: kind.label.clone(),
                         provider: kind.provider,
                     });
@@ -232,7 +234,7 @@ impl Selection {
             .filter(|kind| self.labels.contains(&kind.label))
     }
 
-    /// Returns the runner kinds left out because their provider is not installed on this host.
+    /// Returns the runner kinds left out because their provider does not run on this host.
     #[must_use]
     pub fn skipped(&self) -> &[Skipped] {
         &self.skipped
@@ -392,7 +394,7 @@ mod tests {
     ) -> Result<Selection, SelectionError> {
         let labels: Vec<String> = labels.iter().map(|label| (*label).to_owned()).collect();
         let repository = repository.map(|repository| repository.parse().unwrap());
-        // Only incus is installed on this pretended host, whatever the real one has.
+        // Only incus runs on this pretended host, whatever the real one is.
         Selection::new(config, &labels, repository, |provider| {
             provider == ProviderKind::Incus
         })
@@ -442,10 +444,10 @@ mod tests {
         );
     }
 
-    /// A runner whose provider is not installed is skipped, an error when named, and leaving
+    /// A runner whose provider does not run here is skipped, an error when named, and leaving
     /// nothing to run is an error.
     #[gtest]
-    fn runners_without_their_provider_are_skipped_unless_named() {
+    fn unsupported_runners_are_skipped_unless_named() {
         let both = config(&format!(
             "{}{}",
             runner("linux", r#"["o/*"]"#, "incus", ""),
@@ -462,7 +464,7 @@ mod tests {
         );
         expect_that!(
             select(both, &["mac-2c-4g"], None),
-            err(matches_pattern!(SelectionError::ProviderNotFound { .. }))
+            err(matches_pattern!(SelectionError::Unsupported { .. }))
         );
         expect_that!(
             select(config(&runner("mac", r#"["o/*"]"#, "tart", "")), &[], None),

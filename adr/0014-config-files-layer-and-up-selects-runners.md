@@ -44,10 +44,10 @@ new name.
 Its patterns and public-repository consent apply as without `--repo`: a kind that matches by
 wildcard and lacks consent for a public repository is skipped, while one that matches it by an
 exact pattern, or was named, fails; exact patterns for other repositories are ignored.
-A kind whose provider's program, `incus` or `tart`, is not on `PATH` is skipped, which `up`
-prints and the status shows, or fails when named; gh-runner only looks the program up.
-So a Mac without incus skips the incus runners of a shared config, and a host whose incus
-drives a remote server keeps them.
+A kind whose provider does not run on this host's operating system is skipped, which `up`
+prints and the status shows, or fails when named: incus runs on Linux hosts and tart on macOS
+hosts, as the README's providers table says.
+So one shared config can hold both, and each host starts the runners of its own provider.
 Each kind `up` starts must fit the budgets on its own; with `--repo`, that is checked once the
 startup listing shows which kinds may serve the repository, and `up` starts only those.
 Selecting nothing to run fails.
