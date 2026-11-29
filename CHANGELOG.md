@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.1.0
+
 - `gh-runner up` runs ephemeral runners for queued jobs in incus and tart VMs.
 - `gh-runner image build <recipe>` builds the base images `ubuntu22` and `win25` for incus and
   `macos-sequoia` for tart.
