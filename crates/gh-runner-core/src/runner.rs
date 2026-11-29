@@ -1,7 +1,7 @@
 //! One runner's life: launch its VM, register it, run its job, and delete everything again.
 
 use crate::admission::{Admitted, RunnerId};
-use crate::config::{Config, Label, ProviderKind, RepositoryName, RunnerKind};
+use crate::config::{Label, ProviderKind, RepositoryName, RunnerKind};
 use crate::error_chain;
 use crate::github::{
     Deletion, GitHub, GitHubError, JitConfig, ListedRepository, Listing, Repository, RepositoryId,
@@ -11,6 +11,7 @@ use crate::package::{PackageError, Packages};
 use crate::provider::{BoxFuture, LaunchError, Provider, Vm, VmSpec};
 use crate::records::{Records, RecordsError, RegistrationRecord, VmRecord};
 use crate::report::Reporter;
+use crate::selection::Selection;
 use crate::ssh::{Ssh, SshError};
 use crate::status::{Phase, age};
 use std::future::Future;
@@ -55,7 +56,8 @@ impl Providers {
 
 /// What every runner task shares.
 pub(crate) struct Context {
-    pub(crate) config: Config,
+    /// The whole config and the runner kinds this run starts runners for.
+    pub(crate) selection: Selection,
     pub(crate) providers: Providers,
     pub(crate) github: GitHub,
     pub(crate) records: Records,
@@ -228,7 +230,11 @@ pub(crate) async fn run(
     let record = VmRecord {
         name: name.clone(),
         provider: kind.provider,
-        location: context.config.location(kind.provider).map(str::to_owned),
+        location: context
+            .selection
+            .config()
+            .location(kind.provider)
+            .map(str::to_owned),
     };
     if let Err(err) = context.records.add_vm(record.clone()) {
         // Without a record the VM was never created, which the loop sees when this ends.
@@ -885,6 +891,7 @@ pub(crate) mod tests {
     };
     use crate::records::{Records, RegistrationRecord, VmRecord};
     use crate::report::{Message, Reporter};
+    use crate::selection::Selection;
     use crate::ssh::Ssh;
     use googletest::prelude::*;
     use parking_lot::Mutex;
@@ -901,7 +908,7 @@ pub(crate) mod tests {
                 "[[runners]]\nrepositories = [\"o/r\"]\nprovider = \"incus\"\nimage = \"i\"\n\
                  name = \"{name}\"\ncpus = {cpus}\nmemory = \"{memory}\"\n"
             ),
-            HostResources {
+            &HostResources {
                 cpus: NonZeroU32::new(64).unwrap(),
                 memory: "128GiB".parse().unwrap(),
                 tart_home: None,
@@ -1005,7 +1012,7 @@ pub(crate) mod tests {
     /// Builds a context whose incus provider is `provider`, with its files in `directory`.
     pub(crate) fn context(provider: FakeProvider, github: GitHub, directory: &Path) -> Context {
         Context {
-            config: config("small", 2, "2GiB"),
+            selection: Selection::new(config("small", 2, "2GiB"), &[], None).unwrap(),
             providers: Providers {
                 incus: Box::new(provider),
                 tart: Box::new(FakeProvider::default()),
@@ -1043,7 +1050,7 @@ pub(crate) mod tests {
             id: RunnerId::default(),
             name: "gh-runner-a".to_owned(),
             repository: repository(),
-            kind: context.config.runners[0].clone(),
+            kind: context.selection.kinds()[0].clone(),
         };
         let (events, _events) = mpsc::unbounded_channel();
         let (_shutdown, shutdown) = watch::channel(false);
@@ -1133,7 +1140,7 @@ pub(crate) mod tests {
         });
         let (_shutdown, mut shutdown) = watch::channel(shutting_down);
         let runner_id = {
-            let kind = context.config.runners[0].clone();
+            let kind = context.selection.kinds()[0].clone();
             let repository = repository();
             let runner = Runner {
                 context: &context,

@@ -1,13 +1,17 @@
-//! The `gh-runner.toml` configuration: parsing, defaults, validation and label derivation.
+//! The `gh-runner.toml` configuration: discovery, layering, parsing, defaults, validation and
+//! label derivation.
+//!
+//! The settings come from one file `--config` names, or from every `gh-runner.toml` discovery
+//! finds, which [`ConfigFiles`] merges, the nearer file winning.
 
 use serde::Deserialize;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::fmt;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-/// A validated `gh-runner.toml`.
+/// The validated settings of every config file read, merged.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
     /// The CPUs all VMs together may use.
@@ -19,7 +23,8 @@ pub struct Config {
     /// tart's home directory for tart VMs, as an absolute path, or `None` when it is unknown
     /// and tart picks its own default.
     pub tart_home: Option<String>,
-    /// The runner kinds, each with a label no other kind has.
+    /// The runner kinds, each with a label no other kind has, in the order their labels first
+    /// appear in the files.
     pub runners: Vec<RunnerKind>,
 }
 
@@ -61,6 +66,18 @@ pub enum ProviderKind {
     Incus,
     /// tart, for macOS guests on a Mac.
     Tart,
+}
+
+impl ProviderKind {
+    /// Returns whether the provider runs on this host: tart only on macOS, incus everywhere, as
+    /// its command line can also drive a remote server.
+    #[must_use]
+    pub fn runs_here(self) -> bool {
+        match self {
+            Self::Incus => true,
+            Self::Tart => cfg!(target_os = "macos"),
+        }
+    }
 }
 
 impl fmt::Display for ProviderKind {
@@ -342,7 +359,7 @@ pub enum HostError {
 /// A config file that cannot be read or does not describe a valid setup.
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
-    /// The file could not be read.
+    /// A config file could not be read.
     #[error("failed to read config file {path}")]
     Read {
         /// The config file.
@@ -351,15 +368,32 @@ pub enum ConfigError {
         #[source]
         source: std::io::Error,
     },
-    /// The configured tart home cannot be made an absolute UTF-8 path.
-    #[error("cannot resolve the tart home {home:?} to an absolute path")]
+    /// Discovery found no config file, and `--config` names none.
+    #[error(
+        "found no config file; create one at one of these paths, or name one with --config:\n{}",
+        list_paths(searched)
+    )]
+    NoConfigFile {
+        /// Where discovery looked, lowest precedence first.
+        searched: Vec<PathBuf>,
+    },
+    /// A configured tart home cannot be made an absolute UTF-8 path.
+    #[error("cannot resolve the tart home {home:?} of {path} to an absolute path")]
     TartHome {
+        /// The config file that sets it.
+        path: PathBuf,
         /// The home as configured.
         home: String,
     },
-    /// The file is not valid TOML, has unknown keys, or has values of the wrong type.
-    #[error("invalid config")]
-    Parse(#[from] toml::de::Error),
+    /// A config file is not valid TOML, has unknown keys, or has values of the wrong type.
+    #[error("invalid config file {path}")]
+    Parse {
+        /// The config file.
+        path: PathBuf,
+        /// The TOML error.
+        #[source]
+        source: toml::de::Error,
+    },
     /// A repository is not written `owner/name`.
     #[error("invalid repository {repository:?}: expected owner/name")]
     InvalidRepository {
@@ -373,56 +407,53 @@ pub enum ConfigError {
         pattern: String,
     },
     /// A runner names no repositories.
-    #[error("runner {label} has an empty `repositories` list")]
+    #[error("runner {label} in {path} has an empty `repositories` list")]
     NoRepositories {
         /// The runner's label.
         label: Label,
+        /// The config file that defines it.
+        path: PathBuf,
     },
-    /// No runner kind is configured.
+    /// No config file defines a runner kind.
     #[error("the config has no [[runners]]")]
     NoRunners,
     /// A derived label is not a valid hostname part.
     #[error(
-        "runner label {label:?} must be at most {max} characters of a-z, 0-9 and -; \
+        "runner label {label:?} in {path} must be at most {max} characters of a-z, 0-9 and -; \
          set `name` on the runner",
         max = Label::MAX_LEN
     )]
     InvalidLabel {
         /// The derived label.
         label: String,
+        /// The config file that defines the runner.
+        path: PathBuf,
     },
-    /// Two runner kinds derive the same label.
-    #[error("two runners have the label {label}; give one of them a different `name`")]
+    /// Two runner kinds of one config file derive the same label.
+    #[error("two runners in {path} have the label {label}; give one of them a different `name`")]
     DuplicateLabel {
         /// The shared label.
         label: Label,
-    },
-    /// A runner kind needs more CPUs than the CPU budget.
-    #[error("runner {label} needs {cpus} CPUs, more than the CPU budget of {budget}")]
-    ExceedsCpuBudget {
-        /// The runner's label.
-        label: Label,
-        /// The runner's CPUs.
-        cpus: NonZeroU32,
-        /// The CPU budget.
-        budget: NonZeroU32,
-    },
-    /// A runner kind needs more memory than the memory budget.
-    #[error("runner {label} needs {memory} of memory, more than the memory budget of {budget}")]
-    ExceedsMemoryBudget {
-        /// The runner's label.
-        label: Label,
-        /// The runner's memory.
-        memory: Size,
-        /// The memory budget.
-        budget: Size,
+        /// The config file that defines both.
+        path: PathBuf,
     },
     /// A tart runner sets `disk`, which only incus supports.
-    #[error("runner {label} sets `disk`, which only incus runners support")]
+    #[error("runner {label} in {path} sets `disk`, which only incus runners support")]
     DiskOnTart {
         /// The runner's label.
         label: Label,
+        /// The config file that defines it.
+        path: PathBuf,
     },
+}
+
+/// Formats `paths` one per line, indented.
+fn list_paths(paths: &[PathBuf]) -> String {
+    let lines: Vec<String> = paths
+        .iter()
+        .map(|path| format!("  {}", path.display()))
+        .collect();
+    lines.join("\n")
 }
 
 #[derive(Deserialize)]
@@ -464,90 +495,271 @@ struct RawRunner {
     public_repositories: BTreeSet<u64>,
 }
 
-impl Config {
-    /// Reads and validates the config file at `path`.
+/// The config files to read, lowest precedence first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Sources {
+    /// The one file `--config` names, which must be readable.
+    File(PathBuf),
+    /// The files discovery looks for; one that does not exist is skipped.
+    Discovered(Vec<PathBuf>),
+}
+
+impl Sources {
+    /// Returns the files discovery looks for from `working_directory`:
+    /// `~/.config/gh-runner/gh-runner.toml`, then the `gh-runner.toml` of every directory from
+    /// the root down to `working_directory`.
+    #[must_use]
+    pub fn discover(working_directory: &Path) -> Self {
+        Self::Discovered(candidates(dirs::home_dir().as_deref(), working_directory))
+    }
+}
+
+/// Returns the user's config file in `home`, then the `gh-runner.toml` of every directory from
+/// the root down to `working_directory`.
+fn candidates(home: Option<&Path>, working_directory: &Path) -> Vec<PathBuf> {
+    let user = home.map(|home| home.join(".config").join("gh-runner").join(CONFIG_FILE));
+    let mut directories: Vec<PathBuf> = working_directory
+        .ancestors()
+        .map(|directory| directory.join(CONFIG_FILE))
+        .collect();
+    directories.reverse();
+    user.into_iter().chain(directories).collect()
+}
+
+/// The name of a config file.
+const CONFIG_FILE: &str = "gh-runner.toml";
+
+/// The settings of the config files read, merged.
+///
+/// A nearer file's machine setting replaces a farther one's, key by key, and a nearer file's
+/// runner replaces the farther one with the same label.
+#[derive(Debug)]
+pub struct ConfigFiles {
+    /// The files read, lowest precedence first.
+    read: Vec<PathBuf>,
+    /// The files looked for, lowest precedence first.
+    searched: Vec<PathBuf>,
+    merged: Layer,
+}
+
+/// The settings of one config file, or of several merged.
+#[derive(Debug, Default)]
+struct Layer {
+    cpu_budget: Option<NonZeroU32>,
+    memory_budget: Option<Size>,
+    incus_storage_pool: Option<String>,
+    /// An absolute path, a relative one resolved against the directory of its file.
+    tart_home: Option<String>,
+    /// Each with a label no other has.
+    runners: Vec<RunnerKind>,
+}
+
+impl ConfigFiles {
+    /// Reads and merges the config files of `sources`.
+    ///
+    /// A discovered file that does not exist is skipped; finding none is not an error here,
+    /// as the image commands fall back to the providers' defaults.
     ///
     /// # Errors
     ///
-    /// Returns [`ConfigError::Read`] when the file cannot be read, [`ConfigError::TartHome`]
-    /// when a relative tart home cannot be resolved, and the errors of [`Config::parse`]
-    /// otherwise.
-    pub fn load(path: &Path, host: HostResources) -> Result<Self, ConfigError> {
-        let mut config = Self::parse(&read(path)?, host)?;
-        config.tart_home = config
-            .tart_home
-            .map(|home| absolute_tart_home(path, home))
-            .transpose()?;
-        Ok(config)
+    /// Returns [`ConfigError::Read`] when a file cannot be read for another reason, or the file
+    /// `--config` names cannot be read at all, and the errors of a file's settings otherwise,
+    /// such as [`ConfigError::Parse`] and [`ConfigError::DuplicateLabel`].
+    pub fn read(sources: Sources) -> Result<Self, ConfigError> {
+        let (searched, required) = match sources {
+            Sources::File(path) => (vec![path], true),
+            Sources::Discovered(paths) => (paths, false),
+        };
+        let mut read = Vec::new();
+        let mut merged = Layer::default();
+        for path in &searched {
+            let text = match std::fs::read_to_string(path) {
+                Ok(text) => text,
+                Err(err) if !required && err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(source) => {
+                    return Err(ConfigError::Read {
+                        path: path.clone(),
+                        source,
+                    });
+                }
+            };
+            merged.overlay(Layer::parse(path, &text)?);
+            read.push(path.clone());
+        }
+        Ok(Self {
+            read,
+            searched,
+            merged,
+        })
     }
 
-    /// Parses and validates a config, taking unset budgets from `host`.
+    /// Returns the files read, lowest precedence first.
+    #[must_use]
+    pub fn paths(&self) -> &[PathBuf] {
+        &self.read
+    }
+
+    /// Returns where `provider` keeps its VMs: the incus storage pool or tart's home, taking
+    /// tart's home from `host` when no file names one, or `None` for the provider's default.
+    #[must_use]
+    pub fn location(&self, provider: ProviderKind, host: &HostResources) -> Option<String> {
+        match provider {
+            ProviderKind::Incus => self.merged.incus_storage_pool.clone(),
+            ProviderKind::Tart => self
+                .merged
+                .tart_home
+                .clone()
+                .or_else(|| host.tart_home.clone()),
+        }
+    }
+
+    /// Returns the merged config, taking unset budgets and tart's home from `host`.
     ///
     /// # Errors
     ///
-    /// Returns [`ConfigError::Parse`] for invalid TOML, unknown keys and malformed values, and
-    /// another [`ConfigError`] variant when the config parses but does not describe a valid setup.
-    pub fn parse(text: &str, host: HostResources) -> Result<Self, ConfigError> {
-        let raw: RawConfig = toml::from_str(text)?;
-
-        if raw.runners.is_empty() {
-            return Err(ConfigError::NoRunners);
-        }
-        let cpu_budget = raw.cpu_budget.unwrap_or(host.cpus);
-        let memory_budget = raw.memory_budget.unwrap_or(host.memory);
-        let mut seen_labels = HashSet::new();
-        let mut runners = Vec::with_capacity(raw.runners.len());
-        for runner in raw.runners {
-            let label = derive_label(
-                runner.name.as_deref(),
-                &runner.image,
-                runner.cpus,
-                runner.memory,
-            )?;
-            // Derived labels are lowercase, so this also catches labels that GitHub, which
-            // compares labels case-insensitively, would treat as equal.
-            if !seen_labels.insert(label.clone()) {
-                return Err(ConfigError::DuplicateLabel { label });
-            }
-            if runner.repositories.is_empty() {
-                return Err(ConfigError::NoRepositories { label });
-            }
-            if runner.cpus > cpu_budget {
-                return Err(ConfigError::ExceedsCpuBudget {
-                    label,
-                    cpus: runner.cpus,
-                    budget: cpu_budget,
-                });
-            }
-            if runner.memory > memory_budget {
-                return Err(ConfigError::ExceedsMemoryBudget {
-                    label,
-                    memory: runner.memory,
-                    budget: memory_budget,
-                });
-            }
-            if runner.provider == ProviderKind::Tart && runner.disk.is_some() {
-                return Err(ConfigError::DiskOnTart { label });
-            }
-            runners.push(RunnerKind {
-                repositories: runner.repositories,
-                provider: runner.provider,
-                image: runner.image,
-                label,
-                cpus: runner.cpus,
-                memory: runner.memory,
-                disk: runner.disk,
-                public_repositories: runner.public_repositories,
+    /// Returns [`ConfigError::NoConfigFile`] when no file was read, and
+    /// [`ConfigError::NoRunners`] when no file defines a runner.
+    pub fn config(self, host: &HostResources) -> Result<Config, ConfigError> {
+        if self.read.is_empty() {
+            return Err(ConfigError::NoConfigFile {
+                searched: self.searched,
             });
         }
-
-        Ok(Self {
+        let incus_storage_pool = self.location(ProviderKind::Incus, host);
+        let tart_home = self.location(ProviderKind::Tart, host);
+        let Layer {
             cpu_budget,
             memory_budget,
-            incus_storage_pool: raw.incus.storage_pool,
-            tart_home: raw.tart.home.or(host.tart_home),
+            runners,
+            ..
+        } = self.merged;
+        if runners.is_empty() {
+            return Err(ConfigError::NoRunners);
+        }
+        Ok(Config {
+            cpu_budget: cpu_budget.unwrap_or(host.cpus),
+            memory_budget: memory_budget.unwrap_or(host.memory),
+            incus_storage_pool,
+            tart_home,
             runners,
         })
+    }
+}
+
+impl Layer {
+    /// Parses `text`, the config file at `path`.
+    fn parse(path: &Path, text: &str) -> Result<Self, ConfigError> {
+        let raw: RawConfig = toml::from_str(text).map_err(|source| ConfigError::Parse {
+            path: path.to_owned(),
+            source,
+        })?;
+        let tart_home = raw
+            .tart
+            .home
+            .map(|home| absolute_tart_home(path, home))
+            .transpose()?;
+        let mut runners: Vec<RunnerKind> = Vec::with_capacity(raw.runners.len());
+        for runner in raw.runners {
+            let kind = runner_kind(path, runner)?;
+            // Derived labels are lowercase, so this also catches labels that GitHub, which
+            // compares labels case-insensitively, would treat as equal.
+            if runners.iter().any(|other| other.label == kind.label) {
+                return Err(ConfigError::DuplicateLabel {
+                    label: kind.label,
+                    path: path.to_owned(),
+                });
+            }
+            runners.push(kind);
+        }
+        Ok(Self {
+            cpu_budget: raw.cpu_budget,
+            memory_budget: raw.memory_budget,
+            incus_storage_pool: raw.incus.storage_pool,
+            tart_home,
+            runners,
+        })
+    }
+
+    /// Lays `nearer`, the settings of a file of higher precedence, over these.
+    fn overlay(&mut self, nearer: Self) {
+        let Self {
+            cpu_budget,
+            memory_budget,
+            incus_storage_pool,
+            tart_home,
+            runners,
+        } = nearer;
+        self.cpu_budget = cpu_budget.or(self.cpu_budget);
+        self.memory_budget = memory_budget.or(self.memory_budget);
+        self.incus_storage_pool = incus_storage_pool.or(self.incus_storage_pool.take());
+        self.tart_home = tart_home.or(self.tart_home.take());
+        for kind in runners {
+            match self
+                .runners
+                .iter_mut()
+                .find(|farther| farther.label == kind.label)
+            {
+                Some(farther) => *farther = kind,
+                None => self.runners.push(kind),
+            }
+        }
+    }
+}
+
+/// Derives the label of `runner`, a `[[runners]]` entry of the config file at `path`, and
+/// checks the settings that do not depend on other files.
+fn runner_kind(path: &Path, runner: RawRunner) -> Result<RunnerKind, ConfigError> {
+    let RawRunner {
+        repositories,
+        provider,
+        image,
+        name,
+        cpus,
+        memory,
+        disk,
+        public_repositories,
+    } = runner;
+    let label = derive_label(name.as_deref(), &image, cpus, memory).map_err(|label| {
+        ConfigError::InvalidLabel {
+            label,
+            path: path.to_owned(),
+        }
+    })?;
+    if repositories.is_empty() {
+        return Err(ConfigError::NoRepositories {
+            label,
+            path: path.to_owned(),
+        });
+    }
+    if provider == ProviderKind::Tart && disk.is_some() {
+        return Err(ConfigError::DiskOnTart {
+            label,
+            path: path.to_owned(),
+        });
+    }
+    Ok(RunnerKind {
+        repositories,
+        provider,
+        image,
+        label,
+        cpus,
+        memory,
+        disk,
+        public_repositories,
+    })
+}
+
+impl Config {
+    /// Parses and validates `text` as the only config file, taking unset budgets from `host`.
+    #[cfg(test)]
+    pub(crate) fn parse(text: &str, host: &HostResources) -> Result<Self, ConfigError> {
+        let path = PathBuf::from(CONFIG_FILE);
+        ConfigFiles {
+            merged: Layer::parse(&path, text)?,
+            read: vec![path.clone()],
+            searched: vec![path],
+        }
+        .config(host)
     }
 
     /// Returns the runner kind with the label `label`, if the config has one.
@@ -569,37 +781,8 @@ impl Config {
     }
 }
 
-/// Reads only tart's home from the config file at `path`, which needs no runners for it, or
-/// takes it from `host` when the file names none.
-///
-/// # Errors
-///
-/// Returns [`ConfigError::Read`] when the file cannot be read, [`ConfigError::Parse`] for
-/// invalid TOML or a malformed `[tart]` table, and [`ConfigError::TartHome`] when a relative
-/// tart home cannot be resolved.
-pub fn load_tart_home(path: &Path, host: HostResources) -> Result<Option<String>, ConfigError> {
-    /// The `[tart]` table, among keys this ignores.
-    #[derive(Deserialize)]
-    struct RawTartOnly {
-        #[serde(default)]
-        tart: RawTart,
-    }
-    let raw: RawTartOnly = toml::from_str(&read(path)?)?;
-    match raw.tart.home {
-        Some(home) => absolute_tart_home(path, home).map(Some),
-        None => Ok(host.tart_home),
-    }
-}
-
-fn read(path: &Path) -> Result<String, ConfigError> {
-    std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
-        path: path.to_owned(),
-        source,
-    })
-}
-
-/// Returns `home` as an absolute path, a relative one being relative to the config file at
-/// `path`.
+/// Returns `home` as an absolute path, a relative one being relative to the directory of the
+/// config file at `path`.
 fn absolute_tart_home(path: &Path, home: String) -> Result<String, ConfigError> {
     if Path::new(&home).is_absolute() {
         return Ok(home);
@@ -608,17 +791,20 @@ fn absolute_tart_home(path: &Path, home: String) -> Result<String, ConfigError> 
     std::path::absolute(directory.join(&home))
         .ok()
         .and_then(|home| home.into_os_string().into_string().ok())
-        .ok_or(ConfigError::TartHome { home })
+        .ok_or_else(|| ConfigError::TartHome {
+            path: path.to_owned(),
+            home,
+        })
 }
 
 /// Derives `<name>-<cpus>c-<memory in whole GiB>g`, where the name defaults to the last path
-/// part of the image without its tag.
+/// part of the image without its tag, or returns the label when it is not a hostname part.
 fn derive_label(
     name: Option<&str>,
     image: &str,
     cpus: NonZeroU32,
     memory: Size,
-) -> Result<Label, ConfigError> {
+) -> Result<Label, String> {
     let name = name.unwrap_or_else(|| {
         let last_part = image.rsplit('/').next().unwrap_or(image);
         last_part.split(':').next().unwrap_or(last_part)
@@ -629,22 +815,19 @@ fn derive_label(
         && label.chars().all(|character| {
             character.is_ascii_lowercase() || character.is_ascii_digit() || character == '-'
         });
-    if valid {
-        Ok(Label(label))
-    } else {
-        Err(ConfigError::InvalidLabel { label })
-    }
+    if valid { Ok(Label(label)) } else { Err(label) }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        Config, ConfigError, HostResources, Label, ProviderKind, RepositoryName, RepositoryPattern,
-        Size, load_tart_home,
+        Config, ConfigError, ConfigFiles, HostResources, Label, ProviderKind, RepositoryName,
+        RepositoryPattern, Size, Sources, candidates,
     };
     use googletest::prelude::*;
     use indoc::indoc;
     use std::num::NonZeroU32;
+    use std::path::{Path, PathBuf};
 
     fn host() -> HostResources {
         HostResources {
@@ -655,7 +838,7 @@ mod tests {
     }
 
     fn parse(text: &str) -> std::result::Result<Config, ConfigError> {
-        Config::parse(text, host())
+        Config::parse(text, &host())
     }
 
     #[test]
@@ -787,7 +970,7 @@ mod tests {
         let top_level = parse(indoc! {"
             max_runners = 3
         "});
-        assert_that!(top_level, err(matches_pattern!(ConfigError::Parse(_))));
+        assert_that!(top_level, err(matches_pattern!(ConfigError::Parse { .. })));
 
         let in_runner = parse(indoc! {r#"
             [[runners]]
@@ -798,13 +981,13 @@ mod tests {
             memory = "2GiB"
             labels = ["x"]
         "#});
-        assert_that!(in_runner, err(matches_pattern!(ConfigError::Parse(_))));
+        assert_that!(in_runner, err(matches_pattern!(ConfigError::Parse { .. })));
 
         let in_section = parse(indoc! {r#"
             [incus]
             project = "x"
         "#});
-        assert_that!(in_section, err(matches_pattern!(ConfigError::Parse(_))));
+        assert_that!(in_section, err(matches_pattern!(ConfigError::Parse { .. })));
     }
 
     #[test]
@@ -818,7 +1001,7 @@ mod tests {
             let text = format!("[[runners]]\nrepositories = [\"o/r\"]\n{runner}\n");
             assert_that!(
                 parse(&text),
-                err(matches_pattern!(ConfigError::Parse(_))),
+                err(matches_pattern!(ConfigError::Parse { .. })),
                 "{text}"
             );
         }
@@ -830,7 +1013,7 @@ mod tests {
         let runner = "provider = \"incus\"\nimage = \"u\"\ncpus = 2\nmemory = \"2GiB\"";
         assert_that!(
             parse(&format!("[[runners]]\n{runner}\n")),
-            err(matches_pattern!(ConfigError::Parse(_)))
+            err(matches_pattern!(ConfigError::Parse { .. }))
         );
         assert_that!(
             parse(&format!("[[runners]]\nrepositories = []\n{runner}\n")),
@@ -841,7 +1024,7 @@ mod tests {
             parse(&format!(
                 "repositories = [\"o/r\"]\n[[runners]]\nrepositories = [\"o/r\"]\n{runner}\n"
             )),
-            err(matches_pattern!(ConfigError::Parse(_)))
+            err(matches_pattern!(ConfigError::Parse { .. }))
         );
     }
 
@@ -899,7 +1082,8 @@ mod tests {
         assert_that!(
             result,
             err(matches_pattern!(ConfigError::DuplicateLabel {
-                label: eq(&Label("ubuntu22-2c-2g".to_owned()))
+                label: eq(&Label("ubuntu22-2c-2g".to_owned())),
+                ..
             }))
         );
     }
@@ -916,38 +1100,6 @@ mod tests {
                 err(matches_pattern!(ConfigError::InvalidLabel { .. }))
             );
         }
-    }
-
-    /// Every runner must fit both budgets on its own.
-    #[test]
-    fn runners_must_fit_the_budgets() {
-        let too_many_cpus = parse(indoc! {r#"
-            cpu_budget = 8
-            [[runners]]
-            repositories = ["o/r"]
-            provider = "incus"
-            image = "u"
-            cpus = 16
-            memory = "2GiB"
-        "#});
-        assert_that!(
-            too_many_cpus,
-            err(matches_pattern!(ConfigError::ExceedsCpuBudget { .. }))
-        );
-
-        let too_much_memory = parse(indoc! {r#"
-            memory_budget = "8GiB"
-            [[runners]]
-            repositories = ["o/r"]
-            provider = "incus"
-            image = "u"
-            cpus = 2
-            memory = "16GiB"
-        "#});
-        assert_that!(
-            too_much_memory,
-            err(matches_pattern!(ConfigError::ExceedsMemoryBudget { .. }))
-        );
     }
 
     #[test]
@@ -967,49 +1119,179 @@ mod tests {
         );
     }
 
-    /// An unset tart home is the host's, and a relative one is relative to the config file,
-    /// so cleanup records always name an absolute home.
-    #[test]
-    fn tart_home_is_absolute() {
-        let runner = "[[runners]]\nrepositories = [\"o/r\"]\nprovider = \"tart\"\nimage = \"macos\"\ncpus = 4\n\
-             memory = \"8GiB\"\n";
-        let host = HostResources {
-            tart_home: Some("/Users/u/.tart".to_owned()),
-            ..host()
-        };
-        let unset = Config::parse(runner, host.clone()).unwrap();
-        assert_eq!(unset.location(ProviderKind::Tart), Some("/Users/u/.tart"));
-
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("gh-runner.toml");
-        std::fs::write(&path, format!("[tart]\nhome = \"vms\"\n{runner}")).unwrap();
-        let relative = Config::load(&path, host).unwrap();
-        let expected = std::path::absolute(directory.path().join("vms")).unwrap();
-        assert_eq!(relative.location(ProviderKind::Tart), expected.to_str());
+    /// Writes `text` as the `gh-runner.toml` of `directory`, creating the directory.
+    fn write_config(directory: &Path, text: &str) -> PathBuf {
+        std::fs::create_dir_all(directory).unwrap();
+        let path = directory.join("gh-runner.toml");
+        std::fs::write(&path, text).unwrap();
+        path
     }
 
-    /// `gh-runner image ls` reads tart's home from a config of only a `[tart]` table, or from
-    /// the host when the config names none.
+    /// A runner of `name` with 2 CPUs and 4 GiB of memory, so its label is `<name>-2c-4g`.
+    fn runner(name: &str, repository: &str) -> String {
+        format!(
+            "[[runners]]\nrepositories = [\"{repository}\"]\nprovider = \"incus\"\nimage = \"i\"\n\
+             name = \"{name}\"\ncpus = 2\nmemory = \"4GiB\"\n"
+        )
+    }
+
+    /// Discovery looks at the user's file first, then from the root down to the working
+    /// directory, so the nearest file comes last and wins.
     #[test]
-    fn the_tart_home_alone_needs_no_runners() {
+    fn discovery_goes_from_the_user_config_to_the_working_directory() {
+        let file = |directory: &str| Path::new(directory).join("gh-runner.toml");
+        assert_eq!(
+            candidates(Some(Path::new("/home/u")), Path::new("/home/u/app")),
+            [
+                Path::new("/home/u/.config/gh-runner/gh-runner.toml").to_owned(),
+                file("/"),
+                file("/home"),
+                file("/home/u"),
+                file("/home/u/app"),
+            ]
+        );
+        // Without a home, only the directories are looked at.
+        assert_eq!(
+            candidates(None, Path::new("/srv")),
+            [file("/"), file("/srv")]
+        );
+    }
+
+    /// Discovery skips a file that does not exist, but any other read error fails with the
+    /// file's path, and a file `--config` names must exist.
+    #[test]
+    fn discovery_skips_only_missing_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("missing").join("gh-runner.toml");
+        let found = write_config(&directory.path().join("app"), &runner("small", "o/*"));
+        let files =
+            ConfigFiles::read(Sources::Discovered(vec![missing.clone(), found.clone()])).unwrap();
+        assert_eq!(files.paths(), [found]);
+
+        // A directory in a file's place is not missing.
+        let unreadable = directory.path().join("dir").join("gh-runner.toml");
+        std::fs::create_dir_all(&unreadable).unwrap();
+        assert_that!(
+            ConfigFiles::read(Sources::Discovered(vec![unreadable.clone()])),
+            err(matches_pattern!(ConfigError::Read {
+                path: eq(&unreadable),
+                ..
+            }))
+        );
+        assert_that!(
+            ConfigFiles::read(Sources::File(missing.clone())),
+            err(matches_pattern!(ConfigError::Read {
+                path: eq(&missing),
+                ..
+            }))
+        );
+
+        // Finding nothing is an error only for `up`, which needs runners.
+        let nothing = ConfigFiles::read(Sources::Discovered(vec![missing.clone()])).unwrap();
+        assert_that!(nothing.paths(), is_empty());
+        assert_that!(
+            nothing.config(&host()),
+            err(matches_pattern!(ConfigError::NoConfigFile {
+                searched: elements_are![eq(&missing)]
+            }))
+        );
+    }
+
+    /// A TOML error names its file.
+    #[test]
+    fn a_toml_error_names_its_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = write_config(directory.path(), "cpu_budget = \"many\"\n");
+        let err = ConfigFiles::read(Sources::File(path.clone())).unwrap_err();
+        assert_that!(
+            err,
+            matches_pattern!(ConfigError::Parse {
+                path: eq(&path),
+                ..
+            })
+        );
+        assert_that!(err.to_string(), contains_substring(path.to_str().unwrap()));
+    }
+
+    /// A nearer file's machine settings replace a farther one's key by key, and its runner
+    /// replaces the farther one with the same label, in that runner's place.
+    #[test]
+    fn nearer_files_win_key_by_key_and_runner_by_label() {
+        let directory = tempfile::tempdir().unwrap();
+        let far = write_config(
+            &directory.path().join("user"),
+            &format!(
+                "cpu_budget = 8\nmemory_budget = \"16GiB\"\n[incus]\nstorage_pool = \"far\"\n\
+                 {}{}",
+                runner("small", "o/*"),
+                runner("big", "o/*")
+            ),
+        );
+        let near = write_config(
+            &directory.path().join("app"),
+            &format!(
+                "cpu_budget = 4\n[tart]\nhome = \"/near\"\n{}{}",
+                runner("small", "o/app"),
+                runner("extra", "o/app")
+            ),
+        );
+        let config = ConfigFiles::read(Sources::Discovered(vec![far, near]))
+            .unwrap()
+            .config(&host())
+            .unwrap();
+
+        // The near file sets the CPU budget and tart's home; the far one the rest.
+        assert_eq!(config.cpu_budget.get(), 4);
+        assert_eq!(config.memory_budget.whole_gib(), 16);
+        assert_eq!(config.location(ProviderKind::Incus), Some("far"));
+        assert_eq!(config.location(ProviderKind::Tart), Some("/near"));
+        // `small` is the near file's, and keeps its place before `big`.
+        let labels: Vec<&str> = config
+            .runners
+            .iter()
+            .map(|kind| kind.label.as_str())
+            .collect();
+        assert_eq!(labels, ["small-2c-4g", "big-2c-4g", "extra-2c-4g"]);
+        assert_that!(
+            config.runners[0].repositories,
+            elements_are![eq(&RepositoryPattern::Exact("o/app".parse().unwrap()))]
+        );
+    }
+
+    /// A relative tart home is relative to the file that sets it, a nearer file without one
+    /// keeps it, and with none set it is the host's; the image commands read it from files
+    /// without runners.
+    #[test]
+    fn a_relative_tart_home_is_relative_to_its_file() {
         let host = HostResources {
             tart_home: Some("/Users/u/.tart".to_owned()),
             ..host()
         };
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("gh-runner.toml");
+        let far = write_config(&directory.path().join("far"), "[tart]\nhome = \"vms\"\n");
+        let near = write_config(&directory.path().join("near"), "cpu_budget = 8\n");
+        let absolute = |path: PathBuf| std::path::absolute(path).unwrap().into_os_string();
 
-        std::fs::write(&path, "[tart]\nhome = \"vms\"\n").unwrap();
-        let expected = std::path::absolute(directory.path().join("vms")).unwrap();
+        let files =
+            ConfigFiles::read(Sources::Discovered(vec![far.clone(), near.clone()])).unwrap();
         assert_eq!(
-            load_tart_home(&path, host.clone()).unwrap().as_deref(),
-            expected.to_str()
+            files.location(ProviderKind::Tart, &host).map(Into::into),
+            Some(absolute(directory.path().join("far").join("vms")))
         );
 
-        std::fs::write(&path, "cpu_budget = 8\n").unwrap();
+        std::fs::write(&near, "[tart]\nhome = \"other\"\n").unwrap();
+        let files = ConfigFiles::read(Sources::Discovered(vec![far.clone(), near])).unwrap();
         assert_eq!(
-            load_tart_home(&path, host).unwrap().as_deref(),
+            files.location(ProviderKind::Tart, &host).map(Into::into),
+            Some(absolute(directory.path().join("near").join("other")))
+        );
+
+        std::fs::write(&far, "cpu_budget = 8\n").unwrap();
+        let files = ConfigFiles::read(Sources::File(far)).unwrap();
+        assert_eq!(
+            files.location(ProviderKind::Tart, &host).as_deref(),
             Some("/Users/u/.tart")
         );
+        assert_eq!(files.location(ProviderKind::Incus, &host), None);
     }
 }

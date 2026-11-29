@@ -9,6 +9,7 @@
 
 use crate::config::{Label, RepositoryName, Size};
 use crate::report::Message;
+use crate::selection::Skipped;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use tokio::time::Instant;
@@ -30,6 +31,8 @@ pub(crate) struct Status {
     pub(crate) queue: Vec<LabelQueue>,
     /// The GitHub rate limit, once a response reported it and until it resets.
     pub(crate) rate_limit: Option<RateLimitStatus>,
+    /// The runner kinds left out because their provider does not run on this host.
+    pub(crate) skipped: Vec<Skipped>,
 }
 
 /// One VM of the status.
@@ -154,6 +157,7 @@ impl Status {
                         .as_secs(),
                     paused: rate_limit.paused,
                 }),
+            skipped: self.skipped.clone(),
             messages,
         }
     }
@@ -257,6 +261,8 @@ pub struct Snapshot {
     pub queue: Vec<QueueSnapshot>,
     /// The GitHub rate limit, once a response reported it and until it resets.
     pub rate_limit: Option<RateLimitSnapshot>,
+    /// The runner kinds left out because their provider does not run on this host.
+    pub skipped: Vec<Skipped>,
     /// The latest messages, oldest first.
     pub messages: Vec<Message>,
 }
@@ -442,8 +448,9 @@ mod tests {
     use super::{
         LabelQueue, Phase, PhaseChange, RateLimitStatus, Snapshot, Stage, Status, VmStatus, table,
     };
-    use crate::config::{Config, HostResources, Label};
+    use crate::config::{Config, HostResources, Label, ProviderKind};
     use crate::report::{Level, Message};
+    use crate::selection::Skipped;
     use std::num::NonZeroU32;
     use std::time::Duration;
     use tokio::time::Instant;
@@ -455,7 +462,7 @@ mod tests {
                 "[[runners]]\nrepositories = [\"*\"]\nprovider = \"incus\"\nimage = \"i\"\n\
                  name = \"{name}\"\ncpus = 4\nmemory = \"8GiB\"\n"
             ),
-            HostResources {
+            &HostResources {
                 cpus: NonZeroU32::new(64).unwrap(),
                 memory: "128GiB".parse().unwrap(),
                 tart_home: None,
@@ -520,6 +527,10 @@ mod tests {
                 resets_at: now + Duration::from_mins(182),
                 paused: true,
             }),
+            skipped: vec![Skipped {
+                label: label("mac").to_string(),
+                provider: ProviderKind::Tart,
+            }],
         }
     }
 
@@ -538,6 +549,10 @@ mod tests {
         assert_eq!(
             snapshot.rate_limit_text(),
             "400 of 5000 requests left, resets in 3h2m; reading no jobs until it resets"
+        );
+        assert_eq!(
+            snapshot.skipped[0].to_string(),
+            "mac-4c-8g (tart does not run on this host)"
         );
         assert_eq!(
             snapshot.vms[0].cells(),

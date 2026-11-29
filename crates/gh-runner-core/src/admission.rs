@@ -282,7 +282,7 @@ mod tests {
                 cpus = 12
                 memory = "24GiB"
             "#,
-            HostResources {
+            &HostResources {
                 cpus: NonZeroU32::new(64).unwrap(),
                 memory: "128GiB".parse().unwrap(),
                 tart_home: None,
