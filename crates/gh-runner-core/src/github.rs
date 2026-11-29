@@ -7,6 +7,7 @@
 
 use crate::config::{Label, RepositoryName};
 use crate::demand::Job;
+use crate::status::RateLimitStatus;
 use http_body_util::BodyExt as _;
 use octocrab::Octocrab;
 use parking_lot::Mutex;
@@ -104,9 +105,11 @@ pub enum GitHubError {
 ///
 /// Returns [`GitHubError::NoToken`] when neither gives a token.
 pub async fn token(env_token: Option<String>) -> Result<String, GitHubError> {
+    // A caller that stops waiting, as on an interrupt, kills `gh` with the dropped future.
     let output = tokio::process::Command::new("gh")
         .args(["auth", "token"])
         .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
         .output()
         .await;
     if let Ok(output) = output
@@ -639,6 +642,18 @@ impl GitHub {
     pub(crate) fn demand_resumes_at(&self) -> Option<Instant> {
         let pause = demand_pause(*self.rate_limit.lock(), unix_seconds(SystemTime::now()))?;
         Some(Instant::now() + pause)
+    }
+
+    /// Returns the rate limit the latest response reported, for the status, until it resets.
+    pub(crate) fn rate_limit_status(&self) -> Option<RateLimitStatus> {
+        let rate_limit = (*self.rate_limit.lock())?;
+        let now = unix_seconds(SystemTime::now());
+        let left = rate_limit.reset.checked_sub(now).filter(|left| *left > 0)?;
+        Some(RateLimitStatus {
+            remaining: rate_limit.remaining,
+            resets_at: Instant::now() + Duration::from_secs(left),
+            paused: demand_pause(Some(rate_limit), now).is_some(),
+        })
     }
 
     /// Sends a GET request for `url`, with `If-None-Match: etag` when an `ETag` is given.

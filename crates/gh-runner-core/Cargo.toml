@@ -24,14 +24,21 @@ serde_json.workspace = true
 sha2.workspace = true
 sysinfo.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+# `gh-runner up` serves `gh-runner ps` on a Unix socket.
+tokio = { workspace = true, features = ["net"] }
 toml.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+# The runtime directory is named after the effective user id.
+rustix.workspace = true
+
 [dev-dependencies]
-# The GitHub test server listens on a local port.
-tokio = { workspace = true, features = ["net"] }
 googletest.workspace = true
 tempfile.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+# The signal test fills a pipe for its child's standard error.
+rustix = { workspace = true, features = ["fs"] }
 
 [lints]
 workspace = true

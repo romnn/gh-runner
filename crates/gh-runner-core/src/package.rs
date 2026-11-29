@@ -3,6 +3,7 @@
 use crate::config::RepositoryName;
 use crate::github::{GitHub, GitHubError};
 use crate::provider::{Arch, GuestOs};
+use crate::report::Reporter;
 use std::path::PathBuf;
 
 /// A runner package could not be provided.
@@ -42,10 +43,11 @@ impl Packages {
     }
 
     /// Returns the current runner package for `os` and `arch`, downloading and verifying it
-    /// on first use.
+    /// on first use, and reports a failed cleanup of a partial download to `reporter`.
     pub(crate) async fn get(
         &self,
         github: &GitHub,
+        reporter: &Reporter,
         repository: &RepositoryName,
         os: GuestOs,
         arch: Arch,
@@ -87,7 +89,10 @@ impl Packages {
         let partial = path.with_extension("partial");
         if let Err(err) = github.download(&download, &partial).await {
             if let Err(remove_err) = tokio::fs::remove_file(&partial).await {
-                eprintln!("failed to remove {}: {remove_err}", partial.display());
+                reporter.eprint(format!(
+                    "failed to remove {}: {remove_err}",
+                    partial.display()
+                ));
             }
             return Err(err.into());
         }

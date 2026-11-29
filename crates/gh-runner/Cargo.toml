@@ -16,11 +16,26 @@ color-eyre.workspace = true
 gh-runner-core.workspace = true
 gh-runner-incus.workspace = true
 gh-runner-tart.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+time.workspace = true
 tokio.workspace = true
 
 # musl's own allocator serializes every allocation and keeps freed memory mapped.
 [target.'cfg(target_env = "musl")'.dependencies]
 mimalloc = "0"
+
+[target.'cfg(unix)'.dependencies]
+# `gh-runner ps --watch` draws its dashboard with ratatui, waits for keys with rustix, which
+# also checks that it owns the terminal, and takes signals with signal-hook.
+ratatui.workspace = true
+rustix = { workspace = true, features = ["event", "termios"] }
+signal-hook.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+# The viewer's tests run it on a pseudo-terminal of its own.
+rustix = { workspace = true, features = ["pty", "stdio"] }
+tempfile.workspace = true
 
 [lints]
 workspace = true

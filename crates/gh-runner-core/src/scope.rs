@@ -8,9 +8,12 @@
 //! every 5 seconds while a runner of it waits to register.
 
 use crate::config::{Label, RepositoryName, RepositoryPattern, RunnerKind};
+use crate::demand::RepositoryDemand;
 use crate::github::{ListedRepository, Listing, PageCache, Repository, RepositoryId};
+use crate::report::Reporter;
+use crate::status::LabelQueue;
 use crate::up::UpError;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -33,10 +36,32 @@ pub(crate) struct Served {
     pub(crate) labels: Vec<Label>,
     /// Whether its latest demand read failed, which is reported once.
     pub(crate) failing: bool,
+    /// Its latest complete demand read, for the status.
+    pub(crate) counted: Option<Counted>,
     /// The `ETag`s of its demand reads, which a read takes along while it runs.
     cache: PageCache,
     /// When its latest demand read started.
     read_at: Option<Instant>,
+}
+
+/// The queued jobs per label of a complete demand read, and when the read started.
+#[derive(Debug)]
+pub(crate) struct Counted {
+    pub(crate) read_at: Instant,
+    pub(crate) queued: HashMap<Label, usize>,
+}
+
+impl Counted {
+    pub(crate) fn new(read_at: Instant, demand: &RepositoryDemand) -> Self {
+        Self {
+            read_at,
+            queued: demand
+                .routes
+                .iter()
+                .map(|(label, route)| (label.clone(), route.queued))
+                .collect(),
+        }
+    }
 }
 
 /// What the admission loop does next for demand.
@@ -56,15 +81,18 @@ pub(crate) enum Next {
 #[derive(Debug)]
 pub(crate) struct Scope<'a> {
     kinds: &'a [RunnerKind],
+    /// Where changes of the served set are reported.
+    reporter: &'a Reporter,
     served: BTreeMap<RepositoryId, Served>,
     listed_at: Instant,
 }
 
 impl<'a> Scope<'a> {
     /// Returns a scope for the runner `kinds` that serves nothing yet.
-    pub(crate) fn new(kinds: &'a [RunnerKind], now: Instant) -> Self {
+    pub(crate) fn new(kinds: &'a [RunnerKind], reporter: &'a Reporter, now: Instant) -> Self {
         Self {
             kinds,
+            reporter,
             served: BTreeMap::new(),
             listed_at: now,
         }
@@ -215,6 +243,37 @@ impl<'a> Scope<'a> {
         }
     }
 
+    /// Returns the queued jobs per runner label, summed over the served repositories of each
+    /// from their latest complete reads.
+    pub(crate) fn queue(&self) -> Vec<LabelQueue> {
+        self.kinds
+            .iter()
+            .map(|kind| {
+                let mut queue = LabelQueue {
+                    label: kind.label.clone(),
+                    queued: 0,
+                    partial: false,
+                    read_at: None,
+                };
+                for served in self.served.values() {
+                    if !served.labels.contains(&kind.label) {
+                        continue;
+                    }
+                    queue.partial |= served.failing || served.counted.is_none();
+                    if let Some(Counted { read_at, queued }) = &served.counted {
+                        queue.queued += queued.get(&kind.label).copied().unwrap_or(0);
+                        queue.read_at = Some(
+                            queue
+                                .read_at
+                                .map_or(*read_at, |oldest| oldest.min(*read_at)),
+                        );
+                    }
+                }
+                queue
+            })
+            .collect()
+    }
+
     /// Takes back the `ETag`s of a finished demand read and returns the repository, unless it
     /// left the served set meanwhile.
     pub(crate) fn finish_read(
@@ -249,23 +308,32 @@ impl<'a> Scope<'a> {
             }
             let entry = if let Some(stays) = self.served.remove(&row.id) {
                 changed |= stays.repository.name != row.full_name;
+                // A count of other labels says nothing about the new ones, as after a transfer
+                // to an owner that other runner kinds serve.
+                let counted = if stays.labels == labels {
+                    stays.counted
+                } else {
+                    None
+                };
                 Served {
                     repository: row.repository(),
                     labels,
+                    counted,
                     ..stays
                 }
             } else {
                 changed = true;
                 let labels_text: Vec<&str> = labels.iter().map(Label::as_str).collect();
-                println!(
+                self.reporter.print(format!(
                     "serving {}, runs-on: {}",
                     row.full_name,
                     labels_text.join(", ")
-                );
+                ));
                 Served {
                     repository: row.repository(),
                     labels,
                     failing: false,
+                    counted: None,
                     cache: PageCache::default(),
                     read_at: None,
                 }
@@ -274,7 +342,8 @@ impl<'a> Scope<'a> {
         }
         for gone in std::mem::replace(&mut self.served, served).into_values() {
             changed = true;
-            println!("no longer serving {}", gone.repository.name);
+            self.reporter
+                .print(format!("no longer serving {}", gone.repository.name));
         }
         changed
     }
@@ -292,15 +361,19 @@ impl<'a> Scope<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CONFIRM_INTERVAL, Next, READ_INTERVAL, STALE_LISTING, Scope};
+    use super::{CONFIRM_INTERVAL, Counted, Next, READ_INTERVAL, STALE_LISTING, Scope};
     use crate::config::{Config, HostResources};
+    use crate::demand::{Job, RepositoryDemand};
     use crate::github::{
         GitHubError, ListedRepository, Listing, Permissions, Repository, RepositoryId,
     };
+    use crate::report::Reporter;
+    use crate::status::LabelQueue;
     use crate::up::UpError;
     use googletest::prelude::*;
     use std::num::NonZeroU32;
     use std::sync::LazyLock;
+    use std::time::Duration;
     use tokio::time::Instant;
 
     /// One runner kind serving `romnn/*` and the exact repository `other/exact`.
@@ -323,8 +396,10 @@ mod tests {
         .unwrap()
     });
 
+    static REPORTER: LazyLock<Reporter> = LazyLock::new(Reporter::new);
+
     fn scope(now: Instant) -> Scope<'static> {
-        Scope::new(&CONFIG.runners, now)
+        Scope::new(&CONFIG.runners, &REPORTER, now)
     }
 
     fn row(id: u64, name: &str, visibility: &str, admin: bool) -> ListedRepository {
@@ -550,6 +625,134 @@ mod tests {
         assert_eq!(
             describe(scope.next_read(later, nobody, None), later),
             "read 1"
+        );
+    }
+
+    /// Counts `queued` jobs of the only runner kind as the latest complete read of the served
+    /// repository `id`, which started at `read_at`.
+    fn count(scope: &mut Scope, id: u64, queued: u64, read_at: Instant) {
+        let label = CONFIG.runners[0].label.clone();
+        let served = scope.served.get_mut(&RepositoryId(id)).unwrap();
+        let jobs: Vec<Job> = (0..queued)
+            .map(|job| Job {
+                id: job,
+                status: "queued".to_owned(),
+                labels: vec![label.to_string()],
+                created_at: "2026-11-28T03:00:00Z".to_owned(),
+            })
+            .collect();
+        let demand = RepositoryDemand::new(served.repository.clone(), &jobs, &[label]);
+        served.counted = Some(Counted::new(read_at, &demand));
+    }
+
+    /// A label's total sums the latest complete read of every served repository, is as old as
+    /// the oldest of them, and is partial while one is unread or its latest read failed.
+    #[test]
+    fn the_queue_sums_complete_reads_and_marks_partial_totals() {
+        let now = Instant::now();
+        let mut scope = scope(now);
+        listed(&mut scope, now);
+        let total = |scope: &Scope| scope.queue().into_iter().next().unwrap();
+        let label = CONFIG.runners[0].label.clone();
+
+        // Nothing read yet
+        assert_eq!(
+            total(&scope),
+            LabelQueue {
+                label: label.clone(),
+                queued: 0,
+                partial: true,
+                read_at: None,
+            }
+        );
+
+        // One of two repositories read
+        count(&mut scope, 1, 2, now);
+        assert_that!(
+            total(&scope),
+            matches_pattern!(LabelQueue {
+                queued: eq(&2),
+                partial: eq(&true),
+                read_at: eq(&Some(now)),
+                ..
+            })
+        );
+
+        // Both read: complete, and as old as the older read
+        count(&mut scope, 2, 1, now + Duration::from_secs(5));
+        assert_eq!(
+            total(&scope),
+            LabelQueue {
+                label,
+                queued: 3,
+                partial: false,
+                read_at: Some(now),
+            }
+        );
+
+        // A failing repository keeps its earlier count, which makes the total partial.
+        scope.served.get_mut(&RepositoryId(2)).unwrap().failing = true;
+        assert_that!(
+            total(&scope),
+            matches_pattern!(LabelQueue {
+                queued: eq(&3),
+                partial: eq(&true),
+                ..
+            })
+        );
+    }
+
+    /// A repository whose labels change, as after a transfer to an owner other runner kinds
+    /// serve, keeps no count until it is read again, so its new label's total is partial.
+    #[test]
+    fn a_label_change_drops_the_count() {
+        let config = Config::parse(
+            r#"
+                [[runners]]
+                repositories = ["first/*"]
+                provider = "incus"
+                image = "a"
+                cpus = 4
+                memory = "8GiB"
+                [[runners]]
+                repositories = ["second/*"]
+                provider = "incus"
+                image = "b"
+                cpus = 4
+                memory = "8GiB"
+            "#,
+            HostResources {
+                cpus: NonZeroU32::new(64).unwrap(),
+                memory: "128GiB".parse().unwrap(),
+                tart_home: None,
+            },
+        )
+        .unwrap();
+        let now = Instant::now();
+        let mut scope = Scope::new(&config.runners, &REPORTER, now);
+        let listing = |name| complete(vec![row(1, name, "private", true)]);
+        assert!(scope.apply(&listing("first/r"), &[], now).unwrap());
+        let served = scope.served.get_mut(&RepositoryId(1)).unwrap();
+        let demand = RepositoryDemand::new(served.repository.clone(), &[], &served.labels);
+        served.counted = Some(Counted::new(now, &demand));
+        assert!(!scope.queue()[0].partial);
+
+        // Transferred to `second`, the repository has the other label and no count yet.
+        assert!(scope.apply(&listing("second/r"), &[], now).unwrap());
+        assert_that!(
+            scope.queue(),
+            elements_are![
+                matches_pattern!(LabelQueue {
+                    partial: eq(&false),
+                    read_at: none(),
+                    ..
+                }),
+                matches_pattern!(LabelQueue {
+                    partial: eq(&true),
+                    read_at: none(),
+                    ..
+                })
+            ]
         );
     }
 }

@@ -2,17 +2,22 @@
 //! their queued jobs until stopped.
 
 use crate::admission::{Admission, RunnerId};
-use crate::config::{Config, RepositoryName};
+use crate::config::{Config, RepositoryName, Size};
 use crate::demand::{Job, RepositoryDemand};
 use crate::error_chain;
 use crate::github::{GitHub, GitHubError, Listing, PageCache, Repository, RepositoryId};
 use crate::package::Packages;
 use crate::provider::BoxFuture;
+#[cfg(unix)]
+use crate::ps;
 use crate::records::{self, Records, RecordsError};
+use crate::report::Reporter;
 use crate::runner::{self, Context, Event, Providers, Question, QuestionKind};
-use crate::scope::{Next, STALE_LISTING, Scope};
+use crate::scope::{Counted, Next, STALE_LISTING, Scope};
 use crate::ssh::{Ssh, SshError};
+use crate::status::{Phase, Stage, Status, VmStatus};
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -58,6 +63,15 @@ pub enum UpError {
     /// The signal handlers could not be installed.
     #[error("failed to listen for interrupts")]
     Signals(#[source] std::io::Error),
+    /// The socket of `gh-runner ps` could not be bound, so nothing is admitted.
+    #[error("failed to listen for `gh-runner ps` on {path}")]
+    Endpoint {
+        /// The socket.
+        path: std::path::PathBuf,
+        /// The error.
+        #[source]
+        source: std::io::Error,
+    },
     /// The directory for runner logs could not be created.
     #[error("failed to create {path}")]
     Logs {
@@ -95,11 +109,17 @@ const REGISTRATION_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Runs `gh-runner up` until SIGINT or SIGTERM, then deletes every VM and registration.
 ///
-/// It takes the lock that keeps a second `up` away, deletes whatever an earlier run left
-/// behind, and lists the repositories the `gh` login can see before admitting runners: every
-/// exactly named repository must be private and administered by the login.
+/// It listens for interrupts first, then takes the GitHub token from `gh auth token`, or else
+/// `env_token`, the value of `GH_TOKEN`.
+/// It takes the locks that keep a second `up` on its data directory or of this user away,
+/// deletes whatever an earlier run left behind, and lists the repositories the `gh` login can
+/// see before admitting runners: every exactly named repository must be private and
+/// administered by the login.
+/// From the start until it returns, it prints its messages through `reporter`, publishes its
+/// status there, and on Unix serves both to `gh-runner ps`.
 /// The safety rule of [`Scope::check`] stops it as an interrupt does, for example when a
 /// repository it serves turns public.
+/// A stop during the token lookup or the startup listing admits nothing.
 /// An interrupt while it stops exits the process at once and leaves the cleanup to the next
 /// start.
 ///
@@ -107,73 +127,116 @@ const REGISTRATION_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 ///
 /// Returns [`UpError::UndeletedVms`] when VMs an earlier run left behind cannot be deleted,
 /// [`UpError::PublicRepository`], [`UpError::IneligibleRepository`] or
-/// [`UpError::StaleListing`] when the safety rule stops it, [`UpError::Leftovers`] when some
-/// VMs or registrations could not be deleted at the end, and the other variants when startup
-/// fails.
-pub async fn up(config: Config, providers: Providers, token: String) -> Result<(), UpError> {
+/// [`UpError::StaleListing`] when the safety rule stops it, [`UpError::Endpoint`] when the
+/// socket of `gh-runner ps` cannot be bound, after that cleanup, [`UpError::Leftovers`] when
+/// some VMs or registrations could not be deleted at the end, and the other variants when
+/// startup fails.
+pub async fn up(
+    config: Config,
+    providers: Providers,
+    env_token: Option<String>,
+    reporter: Arc<Reporter>,
+) -> Result<(), UpError> {
+    // Listening comes before the token lookup, so an interrupt drops the lookup, which kills
+    // `gh`.
     let shutdown = watch::Sender::new(false);
     watch_signals(shutdown.clone())?;
-
-    // Startup
+    reporter.publish(Status {
+        stage: Stage::Starting,
+        cpu_budget: u64::from(config.cpu_budget.get()),
+        memory_budget: config.memory_budget,
+        ..Status::default()
+    });
+    let token = runner::until_shutdown(&mut shutdown.subscribe(), crate::github::token(env_token))
+        .await
+        .transpose()?;
+    let Some(token) = token else {
+        return Ok(());
+    };
     let data_directory = records::data_directory()?;
-    let _lock = records::lock(&data_directory)?;
+    #[cfg(unix)]
+    let runtime_directory = records::runtime_directory()?;
+    run(
+        config,
+        providers,
+        token,
+        reporter,
+        &shutdown,
+        &data_directory,
+        #[cfg(unix)]
+        &runtime_directory,
+    )
+    .await
+}
+
+/// Runs `up` once it has its token, until `shutdown` is set, with its files in
+/// `data_directory` and, on Unix, its lock and socket in `runtime_directory`.
+async fn run(
+    config: Config,
+    providers: Providers,
+    token: String,
+    reporter: Arc<Reporter>,
+    shutdown: &watch::Sender<bool>,
+    data_directory: &Path,
+    #[cfg(unix)] runtime_directory: &Path,
+) -> Result<(), UpError> {
+    // Startup
+    // Each lock sits beside what it guards: the data directory's the cleanup records, the
+    // runtime directory's the socket of `gh-runner ps`, which it replaces when stale.
+    let _records_lock = records::lock(data_directory)?;
+    #[cfg(unix)]
+    let _runtime_lock = records::lock_runtime(runtime_directory)?;
+    #[cfg(unix)]
+    let endpoint = ps::serve(runtime_directory, &reporter).map_err(|source| UpError::Endpoint {
+        path: ps::socket(runtime_directory),
+        source,
+    });
     let logs = data_directory.join("logs");
     std::fs::create_dir_all(&logs).map_err(|source| UpError::Logs {
         path: logs.clone(),
         source,
     })?;
+    // The key's lock can wait for an `image build` that writes the key, which must not hold up
+    // the runtime that also takes the interrupts.
+    let ssh = tokio::task::spawn_blocking({
+        let data_directory = data_directory.to_owned();
+        move || Ssh::prepare(&data_directory)
+    })
+    .await
+    .unwrap_or_else(|err| std::panic::resume_unwind(err.into_panic()))?;
     let context = Arc::new(Context {
         providers,
         github: GitHub::new(token)?,
-        records: Records::load(&data_directory)?,
-        ssh: Ssh::prepare(&data_directory)?,
-        packages: Packages::new(&data_directory),
+        records: Records::load(data_directory)?,
+        ssh,
+        packages: Packages::new(data_directory),
         host: sysinfo::System::host_name().unwrap_or_default(),
         logs,
         config,
+        reporter,
     });
-    println!(
+    context.reporter.print(format!(
         "guest images authorize the SSH key {}",
         context.ssh.public_key_path().display()
-    );
+    ));
 
-    // Leftovers of an earlier run, deleted whatever the repositories' visibility. A VM that
-    // survives would hold CPUs and memory the budgets do not know about, so nothing starts.
-    let mut undeleted = Vec::new();
-    for vm in context.records.vms() {
-        if !runner::delete_vm(&context, &vm).await {
-            let location = vm
-                .location
-                .as_deref()
-                .map(|location| format!(" in {location}"))
-                .unwrap_or_default();
-            undeleted.push(format!("  {} VM {}{location}", vm.provider, vm.name));
-        }
-    }
-    for registration in context.records.registrations() {
-        runner::resolve_registration(
-            &context.github,
-            &context.records,
-            &registration,
-            runner::unix_now(),
-        )
-        .await;
-    }
-    if !undeleted.is_empty() {
-        return Err(UpError::UndeletedVms {
-            vms: undeleted.join("\n"),
-        });
-    }
+    // A socket that cannot be bound keeps `up` from admitting anything, but not from the
+    // cleanup a crash left, which would otherwise never run while the socket's path stays
+    // unusable.
+    delete_leftovers(&context).await?;
+    #[cfg(unix)]
+    let _endpoint = endpoint?;
+    publish(&context, Stage::Starting, Vec::new());
 
     for kind in &context.config.runners {
-        println!(
+        context.reporter.print(format!(
             "runs-on: {}  ({} image {}, {} CPUs, {} memory)",
             kind.label, kind.provider, kind.image, kind.cpus, kind.memory
-        );
+        ));
     }
     // The repositories to serve, listed after the cleanup, so the records it left count as
     // runners for the safety rule.
-    let mut scope = Scope::new(&context.config.runners, Instant::now());
+    let mut scope = Scope::new(&context.config.runners, &context.reporter, Instant::now());
     let held: Vec<Repository> = context
         .records
         .registrations()
@@ -181,35 +244,51 @@ pub async fn up(config: Config, providers: Providers, token: String) -> Result<(
         .map(|registration| registration.repository)
         .collect();
     // Startup holds no runners yet, so the whole listing is checked at its end.
-    let listing = context.github.list_repositories(|_| {}).await;
-    scope.apply(&listing, &held, Instant::now())?;
-    if let Some(err) = listing.error {
-        return Err(err.into());
-    }
-    scope.check_exact()?;
-
-    let stopped = if *shutdown.borrow() {
-        Ok(())
-    } else {
-        println!("waiting for queued jobs; press Ctrl-C to stop");
-        let stopped = admit_until_shutdown(&context, &shutdown, scope).await;
+    let listing = runner::until_shutdown(
+        &mut shutdown.subscribe(),
+        context.github.list_repositories(|_| {}),
+    )
+    .await;
+    let stopped = if let Some(listing) = listing
+        && !*shutdown.borrow()
+    {
+        scope.apply(&listing, &held, Instant::now())?;
+        if let Some(err) = listing.error {
+            return Err(err.into());
+        }
+        scope.check_exact()?;
+        context
+            .reporter
+            .print("waiting for queued jobs; press Ctrl-C to stop");
+        let stopped = admit_until_shutdown(&context, shutdown, scope).await;
         resolve_registrations(&context).await;
         stopped
+    } else {
+        Ok(())
     };
 
+    report_leftovers(&context, stopped)
+}
+
+/// Reports each VM and registration left, and returns `stopped`, the reason `up` stopped,
+/// unless something is left.
+///
+/// A reason other than an interrupt was reported when `up` stopped, so it comes before the
+/// reports of what is left.
+fn report_leftovers(context: &Context, stopped: Result<(), UpError>) -> Result<(), UpError> {
     let vms = context.records.vms();
     let registrations = context.records.registrations();
     for vm in &vms {
-        eprintln!(
+        context.reporter.eprint(format!(
             "not cleaned up: {} VM {}; the next start retries",
             vm.provider, vm.name
-        );
+        ));
     }
     for registration in &registrations {
-        eprintln!(
+        context.reporter.eprint(format!(
             "not cleaned up: runner registration {} in {}; the next start retries",
             registration.name, registration.repository.name
-        );
+        ));
     }
     let count = vms.len() + registrations.len();
     if count == 0 {
@@ -219,24 +298,109 @@ pub async fn up(config: Config, providers: Providers, token: String) -> Result<(
     }
 }
 
+/// Deletes the VMs and registrations an earlier run left behind, whatever the repositories'
+/// visibility.
+///
+/// # Errors
+///
+/// Returns [`UpError::UndeletedVms`] when a VM survives: it would hold CPUs and memory the
+/// budgets do not know about, so nothing may start.
+async fn delete_leftovers(context: &Context) -> Result<(), UpError> {
+    let show_progress = || {
+        publish(
+            context,
+            Stage::CleaningUpLeftovers,
+            recorded_vms(context, Phase::Removing),
+        );
+    };
+    let mut undeleted = Vec::new();
+    let vms = context.records.vms();
+    let registrations = context.records.registrations();
+    if !vms.is_empty() || !registrations.is_empty() {
+        show_progress();
+    }
+    for vm in vms {
+        let deleted = runner::delete_vm(context, &vm).await;
+        show_progress();
+        if !deleted {
+            let location = vm
+                .location
+                .as_deref()
+                .map(|location| format!(" in {location}"))
+                .unwrap_or_default();
+            undeleted.push(format!("  {} VM {}{location}", vm.provider, vm.name));
+        }
+    }
+    for registration in registrations {
+        runner::resolve_registration(context, &registration, runner::unix_now()).await;
+        show_progress();
+    }
+    if undeleted.is_empty() {
+        Ok(())
+    } else {
+        Err(UpError::UndeletedVms {
+            vms: undeleted.join("\n"),
+        })
+    }
+}
+
+/// Publishes the status of `stage`, a stage without admission, with `vms` as its VMs.
+fn publish(context: &Context, stage: Stage, vms: Vec<VmStatus>) {
+    context.reporter.publish(Status {
+        stage,
+        vms,
+        reserved_cpus: 0,
+        cpu_budget: u64::from(context.config.cpu_budget.get()),
+        reserved_memory: Size::default(),
+        memory_budget: context.config.memory_budget,
+        queue: Vec::new(),
+        rate_limit: context.github.rate_limit_status(),
+    });
+}
+
+/// Returns the VMs the records name, outside admission, in `phase` for the status.
+fn recorded_vms(context: &Context, phase: Phase) -> Vec<VmStatus> {
+    context
+        .records
+        .vms()
+        .into_iter()
+        .map(|vm| VmStatus {
+            name: vm.name,
+            repository: None,
+            label: None,
+            phase,
+            admitted_at: None,
+        })
+        .collect()
+}
+
 /// Tries to delete every remaining runner registration until all are resolved or
 /// [`REGISTRATION_CLEANUP_BUDGET`] is spent.
 ///
 /// The budget bounds every request, including one that waits for a rate limit to pass.
 /// A record whose request is cut short stays for the next start.
 async fn resolve_registrations(context: &Context) {
+    // Admission has ended, so a VM still recorded failed to delete.
+    let show_progress = || {
+        let left = context.records.registration_count();
+        publish(
+            context,
+            Stage::CleaningUpRegistrations { left },
+            recorded_vms(context, Phase::NotDeleted),
+        );
+    };
     let sweeps = async {
         loop {
-            for registration in context.records.registrations() {
-                runner::resolve_registration(
-                    &context.github,
-                    &context.records,
-                    &registration,
-                    runner::unix_now(),
-                )
-                .await;
+            let registrations = context.records.registrations();
+            if registrations.is_empty() {
+                return;
             }
-            if context.records.registrations().is_empty() {
+            show_progress();
+            for registration in registrations {
+                runner::resolve_registration(context, &registration, runner::unix_now()).await;
+                show_progress();
+            }
+            if context.records.registration_count() == 0 {
                 return;
             }
             tokio::time::sleep(REGISTRATION_RETRY_INTERVAL).await;
@@ -300,7 +464,7 @@ async fn discover(
                     let public: Vec<_> =
                         rows.iter().filter(|row| row.is_public()).cloned().collect();
                     if !public.is_empty() {
-                        runner::notify(&events, Event::Checked(public));
+                        runner::notify(&context.reporter, &events, Event::Checked(public));
                     }
                 })
                 .await
@@ -310,15 +474,15 @@ async fn discover(
             return;
         };
         match &listing.error {
-            Some(err) if !failing => eprintln!(
+            Some(err) if !failing => context.reporter.eprint(format!(
                 "listing the repositories failed, trying again every {} seconds: {}",
                 LISTING_INTERVAL.as_secs(),
                 error_chain(err)
-            ),
+            )),
             _ => {}
         }
         failing = listing.error.is_some();
-        runner::notify(&events, Event::Listed(listing));
+        runner::notify(&context.reporter, &events, Event::Listed(listing));
     }
 }
 
@@ -344,12 +508,14 @@ async fn admit_until_shutdown(
     let mut state = Admitter::new(context, shutdown, events_sender, scope);
 
     while !(state.stopping && state.tasks.is_empty()) {
+        // Every change to what the status shows ends an iteration.
+        state.publish();
         let wake = if state.stopping {
             None
         } else {
             state.start_read()
         };
-        let holding = !state.tracked.is_empty() || !context.records.registrations().is_empty();
+        let holding = !state.tracked.is_empty() || context.records.registration_count() > 0;
         tokio::select! {
             // A shutdown wins over anything that is ready at the same time.
             biased;
@@ -359,7 +525,7 @@ async fn admit_until_shutdown(
                 let (task, reported_gone) = match joined {
                     Ok((task, reported_gone)) => (task, reported_gone),
                     Err(err) => {
-                        eprintln!("a runner task failed: {err}");
+                        context.reporter.eprint(format!("a runner task failed: {err}"));
                         (err.id(), false)
                     }
                 };
@@ -427,6 +593,26 @@ impl<'a> Admitter<'a> {
         }
     }
 
+    /// Publishes the status of admission: its reservations, the served repositories' demand
+    /// and the rate limit.
+    fn publish(&self) {
+        let context = self.context;
+        context.reporter.publish(Status {
+            stage: if self.stopping {
+                Stage::Stopping
+            } else {
+                Stage::Serving
+            },
+            vms: self.admission.vms(),
+            reserved_cpus: self.admission.reserved_cpus(),
+            cpu_budget: u64::from(context.config.cpu_budget.get()),
+            reserved_memory: self.admission.reserved_memory(),
+            memory_budget: context.config.memory_budget,
+            queue: self.scope.queue(),
+            rate_limit: context.github.rate_limit_status(),
+        });
+    }
+
     /// Starts the demand read [`Scope::next_read`] decides on while none is in flight, and
     /// returns when to decide again, if a read is to come.
     fn start_read(&mut self) -> Option<Instant> {
@@ -438,11 +624,13 @@ impl<'a> Admitter<'a> {
         if resumes.is_some() != self.paused {
             self.paused = resumes.is_some();
             if self.paused {
-                println!(
-                    "the GitHub rate limit is down to its reserve; reading no jobs until it resets"
+                context.reporter.print(
+                    "the GitHub rate limit is down to its reserve; reading no jobs until it resets",
                 );
             } else {
-                println!("the GitHub rate limit has reset; reading jobs again");
+                context
+                    .reporter
+                    .print("the GitHub rate limit has reset; reading jobs again");
             }
         }
         let now = Instant::now();
@@ -481,8 +669,8 @@ impl<'a> Admitter<'a> {
 
     fn begin_stopping(&mut self) {
         self.stopping = true;
-        println!(
-            "stopping: deleting every VM and runner registration; press Ctrl-C again to exit at once"
+        self.context.reporter.print(
+            "stopping: deleting every VM and runner registration; press Ctrl-C again to exit at once",
         );
         // Dropping the read cancels its requests, which only read.
         self.reading = None;
@@ -498,7 +686,13 @@ impl<'a> Admitter<'a> {
             Event::Ask(question) if self.stopping || !self.scope.is_served(question.repository) => {
                 answer(question.reply, false);
             }
-            Event::Ask(question) => self.questions.push(question),
+            Event::Ask(question) => {
+                // A runner that asks to register is ready and waits for its confirmation.
+                if matches!(question.kind, QuestionKind::Confirm) {
+                    self.admission.set_phase(question.id, Phase::Confirming);
+                }
+                self.questions.push(question);
+            }
             Event::Phase { id, phase } => self.admission.set_phase(id, phase),
             Event::VmGone { id } => self.admission.release(id),
             Event::Checked(rows) => {
@@ -572,19 +766,18 @@ impl<'a> Admitter<'a> {
             Some(served) => match jobs {
                 Ok(jobs) => {
                     served.failing = false;
-                    Some(RepositoryDemand::new(
-                        served.repository.clone(),
-                        &jobs,
-                        &served.labels,
-                    ))
+                    let demand =
+                        RepositoryDemand::new(served.repository.clone(), &jobs, &served.labels);
+                    served.counted = Some(Counted::new(started, &demand));
+                    Some(demand)
                 }
                 Err(err) => {
                     if !std::mem::replace(&mut served.failing, true) {
-                        eprintln!(
+                        self.context.reporter.eprint(format!(
                             "reading the jobs of {} failed, starting nothing for it until it reads cleanly: {}",
                             served.repository.name,
                             error_chain(&err)
-                        );
+                        ));
                     }
                     None
                 }
@@ -608,25 +801,23 @@ impl<'a> Admitter<'a> {
 
     /// Starts a runner task for every runner the admission admits for `demand`.
     fn spawn_admitted(&mut self, demand: &RepositoryDemand) {
-        for admitted in self.admission.admit(demand, &self.context.config.runners) {
-            let id = admitted.id;
-            let repository = admitted.repository.clone();
-            let name = runner::new_name(&self.context.host, &admitted.kind.label);
+        let context = self.context;
+        for admitted in self
+            .admission
+            .admit(demand, &context.config.runners, &context.host)
+        {
+            let tracked = Tracked {
+                id: admitted.id,
+                name: admitted.name.clone(),
+                repository: admitted.repository.clone(),
+            };
             let task = self.tasks.spawn({
-                let context = Arc::clone(self.context);
-                let name = name.clone();
+                let context = Arc::clone(context);
                 let events = self.events.clone();
                 let shutdown = self.shutdown.subscribe();
-                async move { runner::run(&context, admitted, name, events, shutdown).await }
+                async move { runner::run(&context, admitted, events, shutdown).await }
             });
-            self.tracked.insert(
-                task.id(),
-                Tracked {
-                    id,
-                    name,
-                    repository,
-                },
-            );
+            self.tracked.insert(task.id(), tracked);
         }
     }
 
@@ -667,7 +858,7 @@ impl<'a> Admitter<'a> {
     /// Reports why `up` stops and sets `shutdown`; `up` returns the first such error once it
     /// has cleaned up.
     fn stop(&mut self, err: UpError) {
-        eprintln!("{err}");
+        self.context.reporter.eprint(err.to_string());
         if self.stopped.is_ok() {
             self.stopped = Err(err);
         }
@@ -682,15 +873,15 @@ fn answer(reply: oneshot::Sender<bool>, value: bool) {
 
 /// Sets `shutdown` on every SIGINT or SIGTERM, and exits the process on one that comes while
 /// `shutdown` is already set, whatever set it.
+///
+/// The exit writes nothing first, as an output that takes nothing must not keep the process
+/// from exiting; the message of the first stop says what a second interrupt does.
 fn watch_signals(shutdown: watch::Sender<bool>) -> Result<(), UpError> {
     let mut signals = Signals::new().map_err(UpError::Signals)?;
     tokio::spawn(async move {
         loop {
             signals.next().await;
             if shutdown.send_replace(true) {
-                eprintln!(
-                    "interrupted while stopping: exiting without cleaning up; the next start deletes what is left"
-                );
                 std::process::exit(130);
             }
         }
@@ -742,15 +933,22 @@ impl Signals {
 
 #[cfg(test)]
 mod tests {
-    use super::{Admitter, JobsRead, Reading};
+    use super::{Admitter, JobsRead, Reading, UpError, report_leftovers, resolve_registrations};
     use crate::admission::RunnerId;
-    use crate::config::{Config, HostResources};
-    use crate::github::{ListedRepository, Listing, Permissions, Repository, RepositoryId};
+    use crate::config::{Config, HostResources, Label, ProviderKind};
+    use crate::demand::Job;
+    use crate::github::{
+        ListedRepository, Listing, PageCache, Permissions, Repository, RepositoryId,
+    };
+    use crate::records::{RegistrationRecord, VmRecord};
     use crate::runner::tests::{FakeProvider, context, unused_github};
-    use crate::runner::{Question, QuestionKind};
+    use crate::runner::{Event, Question, QuestionKind};
     use crate::scope::Scope;
+    use crate::status::{LabelQueue, Phase, Stage, VmStatus};
+    use googletest::prelude::*;
     use std::num::NonZeroU32;
     use std::sync::Arc;
+    use std::time::Duration;
     use tokio::sync::{mpsc, oneshot, watch};
     use tokio::time::Instant;
 
@@ -793,7 +991,7 @@ mod tests {
         let shutdown = watch::Sender::new(false);
         let (events, _events) = mpsc::unbounded_channel();
         let now = Instant::now();
-        let mut scope = Scope::new(&config.runners, now);
+        let mut scope = Scope::new(&config.runners, &context.reporter, now);
         assert!(
             scope
                 .apply(&listing(&[(1, "o/r"), (2, "o/other")]), &[], now)
@@ -825,5 +1023,340 @@ mod tests {
         // `o/r` was renamed, so its read is under an old name.
         state.listed(&listing(&[(1, "o/renamed"), (3, "o/third")]));
         assert!(state.reading.is_none());
+    }
+
+    /// A queued job for `label`.
+    fn queued_job(label: &Label) -> Job {
+        Job {
+            id: 1,
+            status: "queued".to_owned(),
+            labels: vec![label.to_string()],
+            created_at: "2026-11-28T03:00:00Z".to_owned(),
+        }
+    }
+
+    /// The status follows the admission: a read's demand shows as the queue, its runner's row
+    /// moves through the phases its events report, and leaves with the reservation when the
+    /// VM is gone, before the runner task ends.
+    #[tokio::test]
+    async fn the_status_follows_reservations_and_runner_events() {
+        let directory = tempfile::tempdir().unwrap();
+        let context = Arc::new(context(
+            FakeProvider::default(),
+            unused_github(),
+            directory.path(),
+        ));
+        let label = context.config.runners[0].label.clone();
+        let shutdown = watch::Sender::new(false);
+        let (events, _events) = mpsc::unbounded_channel();
+        let now = Instant::now();
+        let mut scope = Scope::new(&context.config.runners, &context.reporter, now);
+        assert!(scope.apply(&listing(&[(1, "o/r")]), &[], now).unwrap());
+        let mut state = Admitter::new(&context, &shutdown, events, scope);
+
+        // A complete read with one queued job admits a runner, which launches.
+        let started = now - Duration::from_secs(3);
+        state.demand_read(JobsRead {
+            repository: RepositoryId(1),
+            started,
+            jobs: Ok(vec![queued_job(&label)]),
+            cache: PageCache::default(),
+        });
+        state.publish();
+        let published = context.reporter.status();
+        assert_eq!(published.stage, Stage::Serving);
+        assert_eq!(
+            published.queue,
+            [LabelQueue {
+                label: label.clone(),
+                queued: 1,
+                partial: false,
+                read_at: Some(started),
+            }]
+        );
+        assert_that!(
+            published.vms,
+            elements_are![matches_pattern!(VmStatus {
+                repository: some(displays_as(eq("o/r"))),
+                label: some(eq(&label)),
+                phase: eq(&Phase::Launching),
+                admitted_at: some(anything()),
+                ..
+            })]
+        );
+        assert_eq!(published.reserved_cpus, 2);
+
+        // The runner's events and the confirmation move its row through the phases.
+        let id = RunnerId::default();
+        let phase = |state: &mut Admitter| {
+            state.publish();
+            context.reporter.status().vms[0].phase
+        };
+        // Asking to register shows the runner as registering.
+        let (reply, _answer) = oneshot::channel();
+        state.handle_event(Event::Ask(Question {
+            id,
+            repository: RepositoryId(1),
+            kind: QuestionKind::Confirm,
+            asked: Instant::now(),
+            reply,
+        }));
+        assert_eq!(phase(&mut state), Phase::Confirming);
+        assert_eq!(phase(&mut state).to_string(), "registering");
+        let demand = crate::demand::RepositoryDemand::new(
+            Repository {
+                id: RepositoryId(1),
+                name: "o/r".parse().unwrap(),
+            },
+            &[queued_job(&label)],
+            std::slice::from_ref(&label),
+        );
+        assert!(state.admission.confirm(id, &demand));
+        assert_eq!(phase(&mut state), Phase::Registering);
+        for next in [Phase::Waiting, Phase::Running, Phase::Removing] {
+            state.handle_event(Event::Phase { id, phase: next });
+            assert_eq!(phase(&mut state), next);
+        }
+
+        // The VM is gone: its row and its reservation leave, while its task still runs.
+        state.handle_event(Event::VmGone { id });
+        state.publish();
+        let published = context.reporter.status();
+        assert_that!(published.vms, is_empty());
+        assert_eq!(published.reserved_cpus, 0);
+        assert_eq!(state.tasks.len(), 1);
+
+        // A failed read keeps the earlier count and marks the total partial.
+        state.demand_read(JobsRead {
+            repository: RepositoryId(1),
+            started: now,
+            jobs: Err(crate::github::GitHubError::NoToken),
+            cache: PageCache::default(),
+        });
+        state.publish();
+        assert_that!(
+            context.reporter.status().queue,
+            elements_are![matches_pattern!(LabelQueue {
+                queued: eq(&1),
+                partial: eq(&true),
+                read_at: eq(&Some(started)),
+                ..
+            })]
+        );
+    }
+
+    /// The final sweep of registrations shows the VMs whose deletion failed, which are still
+    /// recorded although admission has ended.
+    #[tokio::test]
+    async fn the_registration_sweep_shows_vms_that_were_not_deleted() {
+        let directory = tempfile::tempdir().unwrap();
+        let context = context(FakeProvider::default(), unused_github(), directory.path());
+        context
+            .records
+            .add_vm(VmRecord {
+                name: "gh-runner-stuck".to_owned(),
+                provider: ProviderKind::Incus,
+                location: None,
+            })
+            .unwrap();
+        // A registration request older than a day is forgotten without asking GitHub.
+        context
+            .records
+            .add_registration(RegistrationRecord {
+                repository: Repository {
+                    id: RepositoryId(1),
+                    name: "o/r".parse().unwrap(),
+                },
+                name: "gh-runner-old".to_owned(),
+                runner_id: None,
+                requested_at: 0,
+            })
+            .unwrap();
+
+        resolve_registrations(&context).await;
+
+        // The last status shows no registration left, and the VM that is.
+        let published = context.reporter.status();
+        assert_eq!(published.stage, Stage::CleaningUpRegistrations { left: 0 });
+        assert_that!(
+            published.vms,
+            elements_are![matches_pattern!(VmStatus {
+                name: eq("gh-runner-stuck"),
+                phase: eq(&Phase::NotDeleted),
+                ..
+            })]
+        );
+        assert_that!(context.records.registrations(), is_empty());
+    }
+
+    /// A stop for the safety rule and a VM whose deletion failed: the reason is reported
+    /// first, then the VM that is left, and `up` fails.
+    #[tokio::test]
+    async fn the_stop_reason_comes_before_what_is_left() {
+        let directory = tempfile::tempdir().unwrap();
+        let provider = FakeProvider {
+            fail_destroy: true,
+            ..FakeProvider::default()
+        };
+        let context = Arc::new(context(provider, unused_github(), directory.path()));
+        let vm = VmRecord {
+            name: "gh-runner-stuck".to_owned(),
+            provider: ProviderKind::Incus,
+            location: None,
+        };
+        context.records.add_vm(vm.clone()).unwrap();
+        let shutdown = watch::Sender::new(false);
+        let (events, _events) = mpsc::unbounded_channel();
+        let scope = Scope::new(&context.config.runners, &context.reporter, Instant::now());
+        let mut state = Admitter::new(&context, &shutdown, events, scope);
+
+        state.stop(UpError::StaleListing);
+        assert!(!crate::runner::delete_vm(&context, &vm).await);
+        let result = report_leftovers(&context, std::mem::replace(&mut state.stopped, Ok(())));
+
+        let messages = context.reporter.snapshot(Instant::now()).messages;
+        let reason = messages.iter().position(|message| {
+            message
+                .text
+                .starts_with("listing the repositories of the `gh` login failed")
+        });
+        let left = messages.iter().position(|message| {
+            message.text == "not cleaned up: incus VM gh-runner-stuck; the next start retries"
+        });
+        assert!(reason.is_some() && reason < left, "{messages:#?}");
+        // Both are problems, which go to standard error.
+        for index in [reason, left].into_iter().flatten() {
+            assert!(messages[index].error, "{messages:#?}");
+        }
+        assert_that!(
+            result,
+            err(matches_pattern!(UpError::Leftovers { count: eq(&1) }))
+        );
+    }
+
+    /// A socket that cannot be bound stops `up` only after it deleted the VM a crashed run
+    /// left, and before it lists the repositories to admit runners for.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unbindable_socket_still_cleans_up_what_a_crash_left() {
+        let data = tempfile::tempdir().unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        // A directory in the socket's place, which `up` cannot replace
+        std::fs::create_dir(crate::ps::socket(runtime.path())).unwrap();
+        crate::records::Records::load(data.path())
+            .unwrap()
+            .add_vm(VmRecord {
+                name: "gh-runner-left".to_owned(),
+                provider: ProviderKind::Incus,
+                location: None,
+            })
+            .unwrap();
+        let provider = FakeProvider::default();
+        let destroyed = Arc::clone(&provider.destroyed);
+        let providers = crate::runner::Providers {
+            incus: Box::new(provider),
+            tart: Box::new(FakeProvider::default()),
+        };
+        let reporter = Arc::new(crate::Reporter::new());
+
+        let result = super::run(
+            crate::runner::tests::config("small", 2, "2GiB"),
+            providers,
+            "unused".to_owned(),
+            Arc::clone(&reporter),
+            &watch::Sender::new(false),
+            data.path(),
+            runtime.path(),
+        )
+        .await;
+
+        assert_that!(result, err(matches_pattern!(UpError::Endpoint { .. })));
+        assert_that!(*destroyed.lock(), elements_are![eq("gh-runner-left")]);
+        let records = crate::records::Records::load(data.path()).unwrap();
+        assert_that!(records.vms(), is_empty());
+        let messages = reporter.snapshot(Instant::now()).messages;
+        assert!(
+            !messages
+                .iter()
+                .any(|message| message.text.starts_with("waiting for queued jobs")),
+            "{messages:#?}"
+        );
+    }
+
+    /// Runs only the signal watcher, for [`a_second_sigterm_exits_at_once_with_stderr_full`],
+    /// with a stop under way that never ends on its own.
+    #[test]
+    #[ignore = "the signal test runs it in a child process"]
+    fn signal_child() {
+        let Ok(ready) = std::env::var("GH_RUNNER_SIGNAL_READY") else {
+            return;
+        };
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                super::watch_signals(watch::Sender::new(false)).unwrap();
+                std::fs::write(ready, "").unwrap();
+                std::future::pending::<()>().await;
+            });
+    }
+
+    /// A second SIGTERM exits the process at once with status 130, even with its standard
+    /// error full, as the watcher writes nothing first.
+    #[cfg(unix)]
+    #[test]
+    fn a_second_sigterm_exits_at_once_with_stderr_full() {
+        use rustix::process::{Pid, Signal, kill_process};
+
+        let directory = tempfile::tempdir().unwrap();
+        let ready = directory.path().join("ready");
+        // Large writes first, then single bytes, so not even a short line fits
+        let (reader, writer) = std::io::pipe().unwrap();
+        let flags = rustix::fs::fcntl_getfl(&writer).unwrap();
+        rustix::fs::fcntl_setfl(&writer, flags | rustix::fs::OFlags::NONBLOCK).unwrap();
+        while rustix::io::write(&writer, &[0; 4096]).is_ok() {}
+        while rustix::io::write(&writer, &[0]).is_ok() {}
+        rustix::fs::fcntl_setfl(&writer, flags).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "up::tests::signal_child",
+                "--exact",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("GH_RUNNER_SIGNAL_READY", &ready)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(writer)
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !ready.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the watcher did not start"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let pid = Pid::from_child(&child);
+        kill_process(pid, Signal::TERM).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        kill_process(pid, Signal::TERM).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break Some(status);
+            }
+            if std::time::Instant::now() >= deadline {
+                child.kill().ok();
+                child.wait().ok();
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        drop(reader);
+        assert_eq!(status.and_then(|status| status.code()), Some(130));
     }
 }

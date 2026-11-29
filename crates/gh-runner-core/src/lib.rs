@@ -7,6 +7,8 @@
 //! [`up`] runs `gh-runner up`: it polls GitHub for queued jobs, admits a runner for each job
 //! that fits the budgets, launches its VM through a [`Provider`], registers it as a
 //! just-in-time runner over SSH, and deletes the VM and the registration when the job ends.
+//! It sends its [`status::Status`] and its messages to a [`Reporter`], and on Unix serves them
+//! to `gh-runner ps`.
 
 mod admission;
 pub mod config;
@@ -15,15 +17,20 @@ pub mod github;
 mod guest;
 mod package;
 pub mod provider;
+#[cfg(unix)]
+pub mod ps;
 mod records;
+mod report;
 mod runner;
 mod scope;
 mod ssh;
+pub mod status;
 mod up;
 
 pub use config::Config;
 pub use provider::Provider;
 pub use records::{RecordsError, data_directory};
+pub use report::{Message, Reporter};
 pub use runner::Providers;
 pub use ssh::{SshError, ssh_key};
 pub use up::{UpError, up};

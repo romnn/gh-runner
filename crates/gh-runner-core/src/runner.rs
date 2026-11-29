@@ -1,6 +1,6 @@
 //! One runner's life: launch its VM, register it, run its job, and delete everything again.
 
-use crate::admission::{Admitted, Phase, RunnerId};
+use crate::admission::{Admitted, RunnerId};
 use crate::config::{Config, Label, ProviderKind, RepositoryName};
 use crate::error_chain;
 use crate::github::{
@@ -10,10 +10,13 @@ use crate::guest::{self, GuestError};
 use crate::package::{PackageError, Packages};
 use crate::provider::{BoxFuture, LaunchError, Provider, Vm, VmSpec};
 use crate::records::{Records, RecordsError, RegistrationRecord, VmRecord};
+use crate::report::Reporter;
 use crate::ssh::{Ssh, SshError};
+use crate::status::Phase;
 use std::future::Future;
 use std::path::PathBuf;
 use std::process::ExitStatus;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
@@ -62,6 +65,8 @@ pub(crate) struct Context {
     pub(crate) host: String,
     /// Where a runner's output goes while it runs.
     pub(crate) logs: PathBuf,
+    /// Where the session's status and messages go.
+    pub(crate) reporter: Arc<Reporter>,
 }
 
 /// A runner task's or the listing task's message to the admission loop.
@@ -135,8 +140,8 @@ enum JobState {
     Unknown,
 }
 
-/// Runs one admitted runner named `name` from launch to cleanup, and returns whether it
-/// reported its VM gone with [`Event::VmGone`], which frees its reservation.
+/// Runs one admitted runner from launch to cleanup, and returns whether it reported its VM
+/// gone with [`Event::VmGone`], which frees its reservation.
 ///
 /// A shutdown never interrupts a launch, a registration request or the VM's deletion, whose
 /// results could appear after the cleanup looked for them; it ends every other step at once.
@@ -144,15 +149,16 @@ enum JobState {
 pub(crate) async fn run(
     context: &Context,
     admitted: Admitted,
-    name: String,
     events: mpsc::UnboundedSender<Event>,
     mut shutdown: watch::Receiver<bool>,
 ) -> bool {
     let Admitted {
         id,
+        name,
         repository,
         kind,
     } = admitted;
+    let reporter = &context.reporter;
     let record = VmRecord {
         name: name.clone(),
         provider: kind.provider,
@@ -160,7 +166,7 @@ pub(crate) async fn run(
     };
     if let Err(err) = context.records.add_vm(record.clone()) {
         // Without a record the VM was never created, which the loop sees when this ends.
-        eprintln!("{name}: not launched: {}", error_chain(&err));
+        reporter.eprint(format!("{name}: not launched: {}", error_chain(&err)));
         return false;
     }
 
@@ -175,7 +181,7 @@ pub(crate) async fn run(
     };
     match provider.launch(&spec).await {
         Ok(vm) => {
-            println!("{name}: launched at {}", vm.address);
+            reporter.print(format!("{name}: launched at {}", vm.address));
             let runner = Runner {
                 context,
                 id,
@@ -186,21 +192,25 @@ pub(crate) async fn run(
                 events: &events,
             };
             if let Err(err) = runner.serve(&mut shutdown).await {
-                eprintln!("{name}: {}", error_chain(&err));
+                reporter.eprint(format!("{name}: {}", error_chain(&err)));
             }
         }
         Err(LaunchError::NoCapacity) => {
-            println!(
+            reporter.print(format!(
                 "{name}: {} has no capacity now; retrying on a later poll",
                 kind.provider
-            );
+            ));
         }
         Err(LaunchError::Other(err)) => {
-            eprintln!("{name}: launch failed: {}", error_chain(err.as_ref()));
+            reporter.eprint(format!(
+                "{name}: launch failed: {}",
+                error_chain(err.as_ref())
+            ));
         }
     }
 
     notify(
+        reporter,
         &events,
         Event::Phase {
             id,
@@ -209,12 +219,12 @@ pub(crate) async fn run(
     );
     let vm_gone = delete_vm(context, &record).await;
     if vm_gone {
-        notify(&events, Event::VmGone { id });
+        notify(reporter, &events, Event::VmGone { id });
     }
     if let Some(registration) = context.records.registration(&name) {
         until_shutdown(
             &mut shutdown,
-            resolve_registration(&context.github, &context.records, &registration, unix_now()),
+            resolve_registration(context, &registration, unix_now()),
         )
         .await;
     }
@@ -257,17 +267,19 @@ impl Runner<'_> {
         let package_name = package_name?;
 
         if !self.ask(QuestionKind::Confirm).await {
-            println!("{name}: no queued job left for it");
+            context
+                .reporter
+                .print(format!("{name}: no queued job left for it"));
             return Ok(());
         }
 
         let Some(jit_config) = self.register(shutdown).await? else {
             return Ok(());
         };
-        println!(
+        context.reporter.print(format!(
             "{name}: registered in {} as runner {}",
             repository.name, jit_config.runner_id
-        );
+        ));
         if *shutdown.borrow() {
             return Ok(());
         }
@@ -280,6 +292,10 @@ impl Runner<'_> {
             source,
         })?;
         let mut session = context.ssh.start_script(vm, &script, log).await?;
+        self.notify(Event::Phase {
+            id: self.id,
+            phase: Phase::Waiting,
+        });
         let runner_id = jit_config.runner_id;
         let waiting_since = Instant::now();
         let mut job_started = false;
@@ -308,8 +324,8 @@ impl Runner<'_> {
                     match state {
                         JobState::Started => {
                             job_started = true;
-                            notify(self.events, Event::Phase { id: self.id, phase: Phase::Running });
-                            println!("{name}: job started");
+                            self.notify(Event::Phase { id: self.id, phase: Phase::Running });
+                            context.reporter.print(format!("{name}: job started"));
                         }
                         JobState::NotStarted if waiting_since.elapsed() >= IDLE_LIMIT => {
                             retirement = Some(Box::pin(async move {
@@ -363,7 +379,7 @@ impl Runner<'_> {
             let unchanged = listed.id == repository.id
                 && listed.full_name.eq_ignore_ascii_case(&repository.name)
                 && listed.is_eligible();
-            notify(self.events, Event::Checked(vec![listed]));
+            self.notify(Event::Checked(vec![listed]));
             if !unchanged {
                 return Err(ServeError::Ineligible {
                     repository: repository.name.clone(),
@@ -429,7 +445,13 @@ impl Runner<'_> {
         } = self;
         let package = context
             .packages
-            .get(&context.github, &repository.name, vm.os, vm.arch)
+            .get(
+                &context.github,
+                &context.reporter,
+                &repository.name,
+                vm.os,
+                vm.arch,
+            )
             .await?;
         let package_name = package
             .file_name()
@@ -444,6 +466,7 @@ impl Runner<'_> {
     /// refuses because a job just started; returns whether it retired.
     async fn retire(&self, runner_id: u64) -> bool {
         let name = self.name;
+        let reporter = &self.context.reporter;
         match self
             .context
             .github
@@ -452,20 +475,20 @@ impl Runner<'_> {
         {
             Ok(Deletion::Deleted) => {
                 if let Err(err) = self.context.records.remove_registration(name) {
-                    eprintln!("{name}: {}", error_chain(&err));
+                    reporter.eprint(format!("{name}: {}", error_chain(&err)));
                 }
-                println!(
+                reporter.print(format!(
                     "{name}: retired, because it waited {} minutes without a job",
                     IDLE_LIMIT.as_secs() / 60
-                );
+                ));
                 true
             }
             Ok(Deletion::Busy) => {
-                println!("{name}: not retired, GitHub reports it busy");
+                reporter.print(format!("{name}: not retired, GitHub reports it busy"));
                 false
             }
             Err(err) => {
-                eprintln!("{name}: not retired: {}", error_chain(&err));
+                reporter.eprint(format!("{name}: not retired: {}", error_chain(&err)));
                 false
             }
         }
@@ -477,11 +500,11 @@ impl Runner<'_> {
             Ok(output) if output.trim() == guest::JOB_STARTED => JobState::Started,
             Ok(_) => JobState::NotStarted,
             Err(err) => {
-                eprintln!(
+                self.context.reporter.eprint(format!(
                     "{}: failed to check for a started job: {}",
                     self.name,
                     error_chain(&err)
-                );
+                ));
                 JobState::Unknown
             }
         }
@@ -492,37 +515,39 @@ impl Runner<'_> {
     fn report_exit(&self, status: ExitStatus, job_started: bool, log_path: &std::path::Path) {
         let name = &self.name;
         let log = log_path.display();
+        let reporter = &self.context.reporter;
         if !job_started {
             // The wrapper also exits with 0 after some startup failures, such as an expired
             // configuration, so only the job-started marker shows that it ran a job.
-            eprintln!(
+            reporter.eprint(format!(
                 "{name}: the runner exited with {status} before starting a job; its output is in {log}"
-            );
+            ));
         } else if status.success() {
-            println!("{name}: job finished");
+            reporter.print(format!("{name}: job finished"));
             if let Err(err) = std::fs::remove_file(log_path) {
-                eprintln!("{name}: failed to remove {log}: {err}");
+                reporter.eprint(format!("{name}: failed to remove {log}: {err}"));
             }
         } else {
-            println!(
+            reporter.print(format!(
                 "{name}: job finished, and the runner exited with {status}; its output is in {log}"
-            );
+            ));
         }
+    }
+
+    fn notify(&self, event: Event) {
+        notify(&self.context.reporter, self.events, event);
     }
 
     /// Asks the admission loop a question; no answer means no.
     async fn ask(&self, kind: QuestionKind) -> bool {
         let (reply, answer) = oneshot::channel();
-        notify(
-            self.events,
-            Event::Ask(Question {
-                id: self.id,
-                repository: self.repository.id,
-                kind,
-                asked: Instant::now(),
-                reply,
-            }),
-        );
+        self.notify(Event::Ask(Question {
+            id: self.id,
+            repository: self.repository.id,
+            kind,
+            asked: Instant::now(),
+            reply,
+        }));
         answer.await.unwrap_or(false)
     }
 }
@@ -555,27 +580,28 @@ pub(crate) async fn poll_some<T>(slot: &mut Option<BoxFuture<'_, T>>) -> T {
 
 /// Sends `event` to the admission loop, which outlives every task that sends, so a failed send
 /// only happens while the process exits.
-pub(crate) fn notify(events: &mpsc::UnboundedSender<Event>, event: Event) {
+pub(crate) fn notify(reporter: &Reporter, events: &mpsc::UnboundedSender<Event>, event: Event) {
     if events.send(event).is_err() {
-        eprintln!("the admission loop has stopped");
+        reporter.eprint("the admission loop has stopped");
     }
 }
 
 /// Deletes a VM, drops its record once it is gone, and returns whether it is gone.
 pub(crate) async fn delete_vm(context: &Context, vm: &VmRecord) -> bool {
     let name = &vm.name;
+    let reporter = &context.reporter;
     let provider = context.providers.get(vm.provider);
     if let Err(err) = provider.destroy(name, vm.location.as_deref()).await {
-        eprintln!(
+        reporter.eprint(format!(
             "{name}: deleting the VM failed: {}",
             error_chain(err.as_ref())
-        );
+        ));
         return false;
     }
     if let Err(err) = context.records.remove_vm(name) {
-        eprintln!("{name}: {}", error_chain(&err));
+        reporter.eprint(format!("{name}: {}", error_chain(&err)));
     }
-    println!("{name}: VM deleted");
+    reporter.print(format!("{name}: VM deleted"));
     true
 }
 
@@ -594,11 +620,13 @@ const REGISTRATION_EXPIRY_SECS: u64 = 24 * 60 * 60;
 /// Such a record is dropped once it is older than a day, `now` being seconds since the Unix
 /// epoch.
 pub(crate) async fn resolve_registration(
-    github: &GitHub,
-    records: &Records,
+    context: &Context,
     registration: &RegistrationRecord,
     now: u64,
 ) {
+    let Context {
+        github, reporter, ..
+    } = context;
     let RegistrationRecord {
         repository,
         name,
@@ -608,51 +636,55 @@ pub(crate) async fn resolve_registration(
     let runner_id = match runner_id {
         Some(runner_id) => *runner_id,
         None if now.saturating_sub(*requested_at) > REGISTRATION_EXPIRY_SECS => {
-            println!(
+            reporter.print(format!(
                 "{name}: forgetting its registration request in {} after a day; GitHub removes such runners itself",
                 repository.name
-            );
-            drop_registration(records, name);
+            ));
+            drop_registration(context, name);
             return;
         }
         None => match github.find_runner(repository.id, name).await {
             Ok(Some(runner_id)) => runner_id,
             Ok(None) => {
-                eprintln!(
+                reporter.eprint(format!(
                     "{name}: its runner is not listed in {} yet; trying again later",
                     repository.name
-                );
+                ));
                 return;
             }
             Err(err) => {
-                eprintln!(
+                reporter.eprint(format!(
                     "{name}: looking up its runner failed: {}",
                     error_chain(&err)
-                );
+                ));
                 return;
             }
         },
     };
     match github.delete_runner(repository.id, runner_id).await {
         Ok(Deletion::Deleted) => {
-            println!("{name}: runner registration deleted");
-            drop_registration(records, name);
+            reporter.print(format!("{name}: runner registration deleted"));
+            drop_registration(context, name);
         }
         Ok(Deletion::Busy) => {
-            eprintln!("{name}: GitHub reports the runner busy; trying again later");
+            reporter.eprint(format!(
+                "{name}: GitHub reports the runner busy; trying again later"
+            ));
         }
         Err(err) => {
-            eprintln!(
+            reporter.eprint(format!(
                 "{name}: deleting the runner registration failed: {}",
                 error_chain(&err)
-            );
+            ));
         }
     }
 }
 
-fn drop_registration(records: &Records, name: &str) {
-    if let Err(err) = records.remove_registration(name) {
-        eprintln!("{name}: {}", error_chain(&err));
+fn drop_registration(context: &Context, name: &str) {
+    if let Err(err) = context.records.remove_registration(name) {
+        context
+            .reporter
+            .eprint(format!("{name}: {}", error_chain(&err)));
     }
 }
 
@@ -718,6 +750,7 @@ pub(crate) mod tests {
         Arch, BoxFuture, GuestOs, LaunchError, Provider, ProviderError, Vm, VmSpec,
     };
     use crate::records::{Records, RegistrationRecord, VmRecord};
+    use crate::report::Reporter;
     use crate::ssh::Ssh;
     use googletest::prelude::*;
     use parking_lot::Mutex;
@@ -727,7 +760,7 @@ pub(crate) mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::{mpsc, watch};
 
-    fn config(name: &str, cpus: u32, memory: &str) -> Config {
+    pub(crate) fn config(name: &str, cpus: u32, memory: &str) -> Config {
         Config::parse(
             &format!(
                 "[[runners]]\nrepositories = [\"o/r\"]\nprovider = \"incus\"\nimage = \"i\"\n\
@@ -774,8 +807,8 @@ pub(crate) mod tests {
     /// when told to.
     #[derive(Default)]
     pub(crate) struct FakeProvider {
-        destroyed: Arc<Mutex<Vec<String>>>,
-        fail_destroy: bool,
+        pub(crate) destroyed: Arc<Mutex<Vec<String>>>,
+        pub(crate) fail_destroy: bool,
     }
 
     impl Provider for FakeProvider {
@@ -816,6 +849,7 @@ pub(crate) mod tests {
             packages: Packages::new(directory),
             host: "host".to_owned(),
             logs: directory.to_owned(),
+            reporter: Arc::new(Reporter::new()),
         }
     }
 
@@ -837,19 +871,13 @@ pub(crate) mod tests {
     async fn run_runner(context: &Context) -> bool {
         let admitted = Admitted {
             id: RunnerId::default(),
+            name: "gh-runner-a".to_owned(),
             repository: repository(),
             kind: context.config.runners[0].clone(),
         };
         let (events, _events) = mpsc::unbounded_channel();
         let (_shutdown, shutdown) = watch::channel(false);
-        run(
-            context,
-            admitted,
-            "gh-runner-a".to_owned(),
-            events,
-            shutdown,
-        )
-        .await
+        run(context, admitted, events, shutdown).await
     }
 
     /// A launch without capacity deletes whatever the provider may have left, drops the
@@ -860,7 +888,7 @@ pub(crate) mod tests {
         let destroyed = Arc::new(Mutex::new(Vec::new()));
         let provider = FakeProvider {
             destroyed: Arc::clone(&destroyed),
-            fail_destroy: false,
+            ..FakeProvider::default()
         };
         let context = context(provider, unused_github(), directory.path());
 
@@ -1014,10 +1042,13 @@ pub(crate) mod tests {
         let directory = tempfile::tempdir().unwrap();
         let api = test_server::start(respond).await;
         let github = GitHub::with_api(&api, "token".to_owned()).unwrap();
-        let records = Records::load(directory.path()).unwrap();
-        records.add_registration(registration.clone()).unwrap();
-        resolve_registration(&github, &records, &registration, unix_now()).await;
-        records.registrations()
+        let context = context(FakeProvider::default(), github, directory.path());
+        context
+            .records
+            .add_registration(registration.clone())
+            .unwrap();
+        resolve_registration(&context, &registration, unix_now()).await;
+        context.records.registrations()
     }
 
     fn registration(runner_id: Option<u64>, age_secs: u64) -> RegistrationRecord {

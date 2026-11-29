@@ -5,6 +5,7 @@
 //! Apple's virtualization framework runs at most two macOS VMs per host, so the provider runs
 //! at most two at a time.
 
+use gh_runner_core::Reporter;
 use gh_runner_core::provider::{
     Arch, BoxFuture, GuestOs, LaunchError, Provider, ProviderError, Vm, VmSpec,
 };
@@ -32,6 +33,8 @@ pub struct Tart {
     permits: Arc<Semaphore>,
     /// The VMs this provider runs, by name.
     vms: Mutex<HashMap<String, RunningVm>>,
+    /// Where tart's messages about running VMs go.
+    reporter: Arc<Reporter>,
 }
 
 #[derive(Debug)]
@@ -78,11 +81,15 @@ pub enum TartError {
     },
 }
 
-impl Default for Tart {
-    fn default() -> Self {
+impl Tart {
+    /// Returns a provider that runs no VM yet and reports what tart prints about its VMs to
+    /// `reporter`.
+    #[must_use]
+    pub fn new(reporter: Arc<Reporter>) -> Self {
         Self {
             permits: Arc::new(Semaphore::new(MAX_VMS)),
             vms: Mutex::new(HashMap::new()),
+            reporter,
         }
     }
 }
@@ -114,12 +121,13 @@ impl Provider for Tart {
                 .and_then(|running| running.run.take());
             if let Some(mut run) = run {
                 if let Err(err) = run.kill().await {
-                    eprintln!("{name}: failed to stop `tart run`: {err}");
+                    self.reporter
+                        .eprint(format!("{name}: failed to stop `tart run`: {err}"));
                 }
             } else if let Err(err) = tart(location, &["stop", name]).await {
                 // A VM left by an earlier run may still run in a `tart run` that outlived it.
                 if !is_missing(&err) && !is_stopped(&err) {
-                    eprintln!("{name}: {err}");
+                    self.reporter.eprint(format!("{name}: {err}"));
                 }
             }
             match tart(location, &["delete", name]).await {
@@ -168,6 +176,7 @@ impl Tart {
             run.stderr.take(),
             name.to_owned(),
             Arc::clone(&launched),
+            Arc::clone(&self.reporter),
         ));
 
         let wait_seconds = ADDRESS_TIMEOUT.as_secs().to_string();
@@ -213,11 +222,12 @@ impl Tart {
 }
 
 /// Reads `tart run`'s standard error until it closes: lines from before the VM launched
-/// are returned, to explain a failed launch, and later ones are printed.
+/// are returned, to explain a failed launch, and later ones go to `reporter`.
 async fn forward_stderr(
     stderr: Option<ChildStderr>,
     name: String,
     launched: Arc<AtomicBool>,
+    reporter: Arc<Reporter>,
 ) -> String {
     let mut startup = String::new();
     let Some(stderr) = stderr else {
@@ -227,7 +237,7 @@ async fn forward_stderr(
     loop {
         match lines.next_line().await {
             Ok(Some(line)) if launched.load(Ordering::Relaxed) => {
-                eprintln!("{name}: tart run: {line}");
+                reporter.eprint(format!("{name}: tart run: {line}"));
             }
             Ok(Some(line)) => {
                 startup.push_str(&line);
@@ -235,7 +245,9 @@ async fn forward_stderr(
             }
             Ok(None) => return startup,
             Err(err) => {
-                eprintln!("{name}: failed to read the output of `tart run`: {err}");
+                reporter.eprint(format!(
+                    "{name}: failed to read the output of `tart run`: {err}"
+                ));
                 return startup;
             }
         }
