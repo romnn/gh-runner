@@ -378,9 +378,8 @@ impl Runner<'_> {
                 () = stopping(shutdown) => return Ok(()),
                 status = session.wait() => {
                     let status = status.map_err(|source| SshError::Spawn { program: "ssh", source })?;
-                    // A short job can end between two probes, so look once more.
                     if started.is_none()
-                        && let JobState::Started(job) = self.job_state().await
+                        && let JobState::Started(job) = self.job_state_at_exit(probe.take()).await
                     {
                         started = Some(StartedJob { job, seen_at: None });
                     }
@@ -591,6 +590,21 @@ impl Runner<'_> {
     ///
     /// The id comes from a second script, so a job that keeps the marker from being read
     /// still counts as started.
+    /// Whether the job started, once the wrapper exited: `in_flight`, a probe that may already
+    /// have seen the marker, finishes rather than being dropped, and a probe that saw none is
+    /// followed by one more, as a short job can end between two probes.
+    async fn job_state_at_exit<'a>(
+        &'a self,
+        in_flight: Option<BoxFuture<'a, JobState>>,
+    ) -> JobState {
+        if let Some(in_flight) = in_flight
+            && let JobState::Started(job) = in_flight.await
+        {
+            return JobState::Started(job);
+        }
+        self.job_state().await
+    }
+
     async fn job_state(&self) -> JobState {
         let script = guest::job_started_script(self.vm.os);
         match self.context.ssh.run_script(&self.vm, &script).await {
