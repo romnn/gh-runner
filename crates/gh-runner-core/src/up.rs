@@ -1658,8 +1658,16 @@ mod tests {
     #[tokio::test]
     async fn a_404_while_the_vm_is_recorded_keeps_the_repository_held() {
         let directory = tempfile::tempdir().unwrap();
-        let respond: test_server::Respond =
-            Arc::new(|_| Some(Reply::json(404, r#"{"message": "Not Found"}"#)));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let respond: test_server::Respond = Arc::new({
+            let requests = Arc::clone(&requests);
+            move |request| {
+                requests
+                    .lock()
+                    .push(format!("{} {}", request.method, request.path));
+                Some(Reply::json(404, r#"{"message": "Not Found"}"#))
+            }
+        });
         let api = test_server::start(respond).await;
         let github = GitHub::with_api(&api, "token".to_owned()).unwrap();
         let context = Arc::new(context(FakeProvider::default(), github, directory.path()));
@@ -1678,7 +1686,11 @@ mod tests {
 
         resolve_registration(&context, &record, unix_now()).await;
 
-        // The record stays, on disk too.
+        // The deletion is still asked for, and its 404 keeps the record, on disk too.
+        assert_that!(
+            *requests.lock(),
+            elements_are![eq("DELETE /repositories/1/actions/runners/7")]
+        );
         assert_that!(
             Records::load(directory.path()).unwrap().registrations(),
             elements_are![eq(&record)]

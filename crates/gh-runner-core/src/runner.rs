@@ -1478,16 +1478,20 @@ pub(crate) mod tests {
         assert_that!(context.records.registrations(), is_empty());
     }
 
-    /// Resolves the record `registration` against a test server answering with `respond`,
-    /// and returns the records left.
+    /// Resolves the record `registration`, with the VM records `vms`, against a test server
+    /// answering with `respond`, and returns the registration records left.
     async fn resolve(
         respond: test_server::Respond,
         registration: RegistrationRecord,
+        vms: &[VmRecord],
     ) -> Vec<RegistrationRecord> {
         let directory = tempfile::tempdir().unwrap();
         let api = test_server::start(respond).await;
         let github = GitHub::with_api(&api, "token".to_owned()).unwrap();
         let context = context(FakeProvider::default(), github, directory.path());
+        for vm in vms {
+            context.records.add_vm(vm.clone()).unwrap();
+        }
         context
             .records
             .add_registration(registration.clone())
@@ -1513,11 +1517,12 @@ pub(crate) mod tests {
     async fn a_name_miss_keeps_the_registration() {
         let respond: test_server::Respond =
             Arc::new(|_| Some(Reply::json(200, r#"{"total_count": 0, "runners": []}"#)));
-        let left = resolve(respond, registration(None, 60)).await;
+        let left = resolve(respond, registration(None, 60), &[]).await;
         assert_that!(left, len(eq(1)));
     }
 
-    /// A registration GitHub deletes is dropped.
+    /// A registration GitHub deletes is dropped, also while its VM is still recorded, as
+    /// GitHub confirmed that the runner is gone.
     #[tokio::test]
     async fn a_deleted_registration_is_dropped() {
         let respond: test_server::Respond = Arc::new(|request| {
@@ -1525,7 +1530,11 @@ pub(crate) mod tests {
             assert_eq!(request.path, "/repositories/1/actions/runners/7");
             Some(Reply::json(204, ""))
         });
-        let left = resolve(respond, registration(Some(7), 60)).await;
+        let vm = VmRecord {
+            launching_since: None,
+            ..launching(0)
+        };
+        let left = resolve(respond, registration(Some(7), 60), &[vm]).await;
         assert_that!(left, is_empty());
     }
 
@@ -1538,7 +1547,7 @@ pub(crate) mod tests {
             assert_eq!(request.path, "/repositories/1/actions/runners/7");
             Some(Reply::json(404, r#"{"message": "Not Found"}"#))
         });
-        let left = resolve(respond, registration(Some(7), 60)).await;
+        let left = resolve(respond, registration(Some(7), 60), &[]).await;
         assert_that!(left, is_empty());
     }
 
@@ -1546,7 +1555,12 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn an_unknown_runner_is_forgotten_after_a_day() {
         let respond: test_server::Respond = Arc::new(|_| Some(Reply::json(500, "{}")));
-        let left = resolve(respond, registration(None, REGISTRATION_EXPIRY_SECS + 60)).await;
+        let left = resolve(
+            respond,
+            registration(None, REGISTRATION_EXPIRY_SECS + 60),
+            &[],
+        )
+        .await;
         assert_that!(left, is_empty());
     }
 
