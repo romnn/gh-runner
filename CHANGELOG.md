@@ -2,10 +2,10 @@
 
 ## Unreleased
 
-- `gh-runner up` keeps the record of a VM whose creation was cut short or failed until it
-  deletes the VM, or for 24 hours if the VM never appears, so such a VM is no longer left
-  behind; a stop now deletes the VMs of the runners it cancelled, and the cleanup at startup
-  ends at Ctrl-C or after two minutes, admitting nothing.
+- `gh-runner up` keeps the record of a VM whose creation was cut short until it deletes the
+  VM, or for 24 hours if the VM never appears, so such a VM is no longer left behind; a stop
+  now deletes the VMs of the runners it cancelled, and the cleanup at startup ends at Ctrl-C or
+  after two minutes, admitting nothing.
 
 ## v0.1.0
 

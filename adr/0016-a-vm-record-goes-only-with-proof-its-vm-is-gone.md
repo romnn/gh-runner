@@ -14,11 +14,11 @@ from ending, and the VMs of runners a stop cancelled kept running until the next
 ## Decision
 
 A VM record is removed only when its VM was deleted, or when the VM is absent and its creation
-can no longer be under way: the launch succeeded or found no capacity in the run that wrote the
+can no longer be under way: the launch returned, with either result, in the run that wrote the
 record, or was requested more than 24 hours ago.
-The record holds the time its launch was requested until such a launch returns; a launch that
-fails otherwise keeps it, as the provider may still create the VM, such as an incus operation
-the `incus` command lost track of.
+The record holds the time its launch was requested until the launch returns.
+Keeping it after a failed launch would add one record per poll while launches keep failing, as
+for a missing image, more than the bounded startup cleanup can check.
 The provider's deletion says whether the VM existed.
 The record of an absent VM whose launch may still create it stays, does not count as an
 undeleted VM, and is looked at again by the next stop and the next start.
@@ -40,7 +40,9 @@ The registrations of cancelled runners still stay for the next start.
 A cancelled launch leaves no VM that no record names, so no provider listing is needed.
 A late VM is stopped, as the command that starts it never ran, and holds only disk until a
 later stop or start deletes it.
-A failed launch keeps its record for up to a day, and every stop and start looks for its VM.
+An `incus` command that fails while the incus daemon still creates the VM, as on a lost
+connection, drops the record, and that VM stays, stopped and never a runner, until deleted by
+hand.
 A launch that creates its VM more than 24 hours after it was requested, after a cleanup found
 none and forgot it, still leaves that VM.
 A record of gh-runner 0.1 has no launch time and counts as one whose launch returned: a

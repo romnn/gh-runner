@@ -1812,15 +1812,14 @@ mod tests {
         assert_that!(context.records.vms(), is_empty());
     }
 
-    /// A runner whose launch failed and whose VM's deletion failed holds its reservation
-    /// until a retry finds no VM there, which frees it, although the record stays as the
-    /// failed launch may still create the VM.
+    /// A runner whose VM's deletion failed holds its reservation until a retry finds no VM
+    /// there, which frees it, also when the record stays because it still says the launch
+    /// had not returned, as after a failed write of the records.
     #[tokio::test]
     async fn a_retried_deletion_that_finds_no_vm_frees_the_reservation() {
         let directory = tempfile::tempdir().unwrap();
         let fail_destroy = Arc::new(AtomicBool::new(true));
         let provider = FakeProvider {
-            fail_launch: true,
             fail_destroy: Arc::clone(&fail_destroy),
             ..FakeProvider::default()
         };
@@ -1848,6 +1847,10 @@ mod tests {
         let joined = state.tasks.join_next_with_id().await.unwrap();
         state.task_ended(joined);
         assert_eq!(state.admission.reserved_cpus(), 2);
+        // The record on disk still says the launch had not returned.
+        let name = state.undeleted[0].name.clone();
+        context.records.remove_vm(&name).unwrap();
+        context.records.add_vm(launching_vm(&name)).unwrap();
 
         // The retry finds no VM, which frees the reservation, and keeps the record.
         fail_destroy.store(false, Ordering::Relaxed);

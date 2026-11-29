@@ -37,8 +37,8 @@ const IDLE_LIMIT: Duration = Duration::from_mins(10);
 /// The longest VM name: incus instance names are hostnames.
 const MAX_NAME_LEN: usize = 63;
 
-/// How long after a launch was requested it may still create its VM when it failed or nobody
-/// saw it return, as when `up` was killed or its drain deadline cancelled the launch.
+/// How long after a launch was requested it may still create its VM when nobody saw it
+/// return, as when `up` was killed or its drain deadline cancelled the launch.
 ///
 /// It is long, as wall time also passes while the machine sleeps and the provider creates
 /// nothing.
@@ -262,15 +262,13 @@ pub(crate) async fn run(
         location: record.location.clone(),
     };
     let launched = provider.launch(&spec).await;
-    // A launch that succeeded or found no capacity creates no VM from now on, so a deletion
-    // that finds none may drop the record.
-    // Any other failure may leave a creation under way, such as an incus operation the
-    // command lost track of.
-    if matches!(launched, Ok(_) | Err(LaunchError::NoCapacity)) {
-        record.launching_since = None;
-        if let Err(err) = context.records.vm_launched(&name) {
-            reporter.vm_eprint(&name, error_chain(&err));
-        }
+    // Whatever its result, the launch creates no VM from now on, so a deletion that finds
+    // none may drop the record.
+    // Keeping the record of every failed launch would pile up one per poll while a launch
+    // keeps failing, as for a missing image.
+    record.launching_since = None;
+    if let Err(err) = context.records.vm_launched(&name) {
+        reporter.vm_eprint(&name, error_chain(&err));
     }
     match launched {
         Ok(vm) => {
@@ -1272,11 +1270,10 @@ pub(crate) mod tests {
         );
     }
 
-    /// A launch that fails may leave a creation under way, so its record keeps the launch time
-    /// and stays once the VM is not found, while the runner reports no VM there, which frees
-    /// its reservation.
+    /// A launch that returns an error creates no VM from then on, so the VM not found drops
+    /// its record, and the runner reports no VM there, which frees its reservation.
     #[tokio::test]
-    async fn a_failed_launch_keeps_its_record_but_not_its_reservation() {
+    async fn a_failed_launch_drops_its_record_and_its_reservation() {
         let directory = tempfile::tempdir().unwrap();
         let provider = FakeProvider {
             fail_launch: true,
@@ -1285,14 +1282,7 @@ pub(crate) mod tests {
         let context = context(provider, unused_github(), directory.path());
 
         assert!(run_runner(&context).await);
-        assert_that!(
-            Records::load(directory.path()).unwrap().vms(),
-            elements_are![matches_pattern!(VmRecord {
-                name: eq("gh-runner-a"),
-                launching_since: some(anything()),
-                ..
-            })]
-        );
+        assert_that!(Records::load(directory.path()).unwrap().vms(), is_empty());
     }
 
     /// Registers the runner `gh-runner-a` against a test server that answers with `respond`.
