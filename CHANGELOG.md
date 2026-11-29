@@ -6,6 +6,8 @@
   VM, or for 24 hours if the VM never appears, so such a VM is no longer left behind; a stop
   now deletes the VMs of the runners it cancelled, and the cleanup at startup ends at Ctrl-C or
   after two minutes, admitting nothing.
+- When `gh-runner up` stops on its own, as when a served repository turns public, the first
+  Ctrl-C no longer exits it in the middle of its cleanup; the second one exits at once.
 
 ## v0.1.0
 

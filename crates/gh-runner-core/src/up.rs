@@ -846,9 +846,16 @@ impl<'a> Admitter<'a> {
 
     fn begin_stopping(&mut self) {
         self.drain_deadline = Some(Instant::now() + DRAIN_BUDGET);
-        self.context.reporter.print(
-            "stopping: deleting every VM and runner registration; press Ctrl-C again to exit at once",
-        );
+        // After a stop for the safety rule, the operator's first Ctrl-C only asks for the stop
+        // already under way, so exiting takes two.
+        let exit = if self.stopped.is_err() {
+            "press Ctrl-C twice to exit at once"
+        } else {
+            "press Ctrl-C again to exit at once"
+        };
+        self.context.reporter.print(format!(
+            "stopping: deleting every VM and runner registration; {exit}"
+        ));
         // Dropping the read cancels its requests, which only read.
         self.reading = None;
         for question in self.questions.drain(..) {
@@ -1102,20 +1109,19 @@ fn answer(reply: oneshot::Sender<bool>, value: bool) {
     reply.send(value).ok();
 }
 
-/// Sets `shutdown` on every SIGINT or SIGTERM, and exits the process on one that comes while
-/// `shutdown` is already set, whatever set it.
+/// Sets `shutdown` on the first SIGINT or SIGTERM, and exits the process on the second.
 ///
+/// Interrupts count by their order alone, not by the flag, which a stop for the safety rule
+/// sets too, so the operator's first interrupt after such a stop does not exit.
 /// The exit writes nothing first, as an output that takes nothing must not keep the process
 /// from exiting; the message of the first stop says what a second interrupt does.
 fn watch_signals(shutdown: watch::Sender<bool>) -> Result<(), UpError> {
     let mut signals = Signals::new().map_err(UpError::Signals)?;
     tokio::spawn(async move {
-        loop {
-            signals.next().await;
-            if shutdown.send_replace(true) {
-                std::process::exit(130);
-            }
-        }
+        signals.next().await;
+        shutdown.send_replace(true);
+        signals.next().await;
+        std::process::exit(130);
     });
     Ok(())
 }
@@ -2009,81 +2015,123 @@ mod tests {
         );
     }
 
-    /// Runs only the signal watcher, for [`a_second_sigterm_exits_at_once_with_stderr_full`],
-    /// with a stop under way that never ends on its own.
-    #[test]
-    #[ignore = "the signal test runs it in a child process"]
-    fn signal_child() {
-        let Ok(ready) = std::env::var("GH_RUNNER_SIGNAL_READY") else {
-            return;
-        };
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async {
-                super::watch_signals(watch::Sender::new(false)).unwrap();
-                std::fs::write(ready, "").unwrap();
-                std::future::pending::<()>().await;
-            });
-    }
-
-    /// A second SIGTERM exits the process at once with status 130, even with its standard
-    /// error full, as the watcher writes nothing first.
+    /// The signal watcher, run in a child process so that its exit can be seen.
     #[cfg(unix)]
-    #[test]
-    fn a_second_sigterm_exits_at_once_with_stderr_full() {
+    mod signals {
         use rustix::process::{Pid, Signal, kill_process};
+        use std::path::Path;
+        use std::process::{Child, Command, Stdio};
+        use std::time::{Duration, Instant};
+        use tokio::sync::watch;
 
-        let directory = tempfile::tempdir().unwrap();
-        let ready = directory.path().join("ready");
-        // Large writes first, then single bytes, so not even a short line fits
-        let (reader, writer) = std::io::pipe().unwrap();
-        let flags = rustix::fs::fcntl_getfl(&writer).unwrap();
-        rustix::fs::fcntl_setfl(&writer, flags | rustix::fs::OFlags::NONBLOCK).unwrap();
-        while rustix::io::write(&writer, &[0; 4096]).is_ok() {}
-        while rustix::io::write(&writer, &[0]).is_ok() {}
-        rustix::fs::fcntl_setfl(&writer, flags).unwrap();
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "up::tests::signal_child",
-                "--exact",
-                "--ignored",
-                "--nocapture",
-            ])
-            .env("GH_RUNNER_SIGNAL_READY", &ready)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(writer)
-            .spawn()
-            .unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while !ready.exists() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the watcher did not start"
-            );
-            std::thread::sleep(Duration::from_millis(20));
+        /// Runs only the signal watcher, for the tests below, with a stop under way that never
+        /// ends on its own.
+        ///
+        /// With `GH_RUNNER_SIGNAL_STOPPED` set, the shutdown flag is set before any signal, as a
+        /// stop for the safety rule sets it.
+        #[test]
+        #[ignore = "the signal tests run it in a child process"]
+        fn signal_child() {
+            let Ok(ready) = std::env::var("GH_RUNNER_SIGNAL_READY") else {
+                return;
+            };
+            let stopped = std::env::var_os("GH_RUNNER_SIGNAL_STOPPED").is_some();
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    crate::up::watch_signals(watch::Sender::new(stopped)).unwrap();
+                    std::fs::write(ready, "").unwrap();
+                    std::future::pending::<()>().await;
+                });
         }
 
-        let pid = Pid::from_child(&child);
-        kill_process(pid, Signal::TERM).unwrap();
-        std::thread::sleep(Duration::from_millis(200));
-        kill_process(pid, Signal::TERM).unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        let status = loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                break Some(status);
+        /// Starts [`signal_child`] with its standard error at `stderr`, and returns once its
+        /// watcher listens.
+        fn start_signal_child(directory: &Path, stopped: bool, stderr: impl Into<Stdio>) -> Child {
+            let ready = directory.join("ready");
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "up::tests::signals::signal_child",
+                    "--exact",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env("GH_RUNNER_SIGNAL_READY", &ready)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(stderr);
+            if stopped {
+                command.env("GH_RUNNER_SIGNAL_STOPPED", "1");
             }
-            if std::time::Instant::now() >= deadline {
-                child.kill().ok();
-                child.wait().ok();
-                break None;
+            let child = command.spawn().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !ready.exists() {
+                assert!(Instant::now() < deadline, "the watcher did not start");
+                std::thread::sleep(Duration::from_millis(20));
             }
-            std::thread::sleep(Duration::from_millis(20));
-        };
-        drop(reader);
-        assert_eq!(status.and_then(|status| status.code()), Some(130));
+            child
+        }
+
+        /// Returns the exit code of `child` once it exits, or kills it and returns `None` when
+        /// it is still running after 3 seconds.
+        fn exit_code(mut child: Child) -> Option<i32> {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    return status.code();
+                }
+                if Instant::now() >= deadline {
+                    child.kill().ok();
+                    child.wait().ok();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        /// A second SIGTERM exits the process at once with status 130, even with its standard
+        /// error full, as the watcher writes nothing first.
+        #[test]
+        fn a_second_sigterm_exits_at_once_with_stderr_full() {
+            let directory = tempfile::tempdir().unwrap();
+            // Large writes first, then single bytes, so not even a short line fits
+            let (reader, writer) = std::io::pipe().unwrap();
+            let flags = rustix::fs::fcntl_getfl(&writer).unwrap();
+            rustix::fs::fcntl_setfl(&writer, flags | rustix::fs::OFlags::NONBLOCK).unwrap();
+            while rustix::io::write(&writer, &[0; 4096]).is_ok() {}
+            while rustix::io::write(&writer, &[0]).is_ok() {}
+            rustix::fs::fcntl_setfl(&writer, flags).unwrap();
+            let child = start_signal_child(directory.path(), false, writer);
+
+            let pid = Pid::from_child(&child);
+            kill_process(pid, Signal::TERM).unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+            kill_process(pid, Signal::TERM).unwrap();
+            let code = exit_code(child);
+            drop(reader);
+            assert_eq!(code, Some(130));
+        }
+
+        /// After a stop for the safety rule, the first SIGTERM is still the operator's first:
+        /// the process keeps running to clean up, and only a second SIGTERM exits it.
+        #[test]
+        fn the_first_sigterm_after_a_safety_stop_does_not_exit() {
+            let directory = tempfile::tempdir().unwrap();
+            let mut child = start_signal_child(directory.path(), true, Stdio::null());
+
+            let pid = Pid::from_child(&child);
+            kill_process(pid, Signal::TERM).unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "the first SIGTERM exited the process"
+            );
+            kill_process(pid, Signal::TERM).unwrap();
+            assert_eq!(exit_code(child), Some(130));
+        }
     }
 
     /// A runner's check that shows a repository turned public under a kind without consent
