@@ -15,6 +15,8 @@
   runner's VM is deleted, as GitHub answers so also for a repository the `gh` login can no
   longer see, so the public-repository check still covers that repository while the runner
   may run; GitHub removes such a forgotten registration within a day.
+- Once a stop of `gh-runner up` began, a runner it admitted earlier no longer launches its VM
+  unless the launch had already started.
 
 ## v0.1.0
 
