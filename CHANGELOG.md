@@ -16,3 +16,6 @@
   to the working directory, the nearer file winning; `gh-runner up [RUNNER...]` and
   `gh-runner up --repo owner/name` start only some runners, and runners whose provider does not
   run on the host are skipped.
+- Once `gh-runner up` serves runners, the first Ctrl-C stops it within about three minutes, also
+  when a provider command hangs: runner tasks still running after two minutes are cancelled, and
+  their VMs and registrations are left to the next start.

@@ -18,8 +18,11 @@ pub trait Provider: Send + Sync {
     /// Creates the VM `vm` describes from its image, starts it, and returns once it runs and
     /// has an address.
     ///
-    /// The core never cancels a launch, so an implementation may leave a half-created VM
-    /// behind on failure: the core always calls [`Provider::destroy`] after a failed launch.
+    /// An implementation may leave a half-created VM behind on failure: the core calls
+    /// [`Provider::destroy`] after a failed launch.
+    /// The core cancels a launch only when `gh-runner up` stops and the launch outlasts the
+    /// stop's drain budget; the VM's record then stays, and the next start calls
+    /// [`Provider::destroy`].
     ///
     /// # Errors
     ///

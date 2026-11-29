@@ -214,6 +214,7 @@ struct StartedJob {
 /// A shutdown never interrupts a launch, a registration request or the VM's deletion, whose
 /// results could appear after the cleanup looked for them; it ends every other step at once.
 /// The registration left at the end is then resolved by the shutdown's own cleanup.
+/// A task that `up` cancels at its drain deadline leaves its records for the next start.
 pub(crate) async fn run(
     context: &Context,
     admitted: Admitted,
@@ -981,11 +982,14 @@ pub(crate) mod tests {
     }
 
     /// A provider that never has capacity, records what it destroys, and fails to destroy
-    /// when told to.
+    /// or never returns from it when told to.
     #[derive(Default)]
     pub(crate) struct FakeProvider {
         pub(crate) destroyed: Arc<Mutex<Vec<String>>>,
         pub(crate) fail_destroy: bool,
+        /// When set, `destroy` notifies it and never returns.
+        /// The call holds a clone of it, which it drops only when it is cancelled.
+        pub(crate) hang_destroy: Option<Arc<tokio::sync::Notify>>,
     }
 
     impl Provider for FakeProvider {
@@ -1000,6 +1004,11 @@ pub(crate) mod tests {
         ) -> BoxFuture<'a, Result<(), ProviderError>> {
             Box::pin(async move {
                 self.destroyed.lock().push(name.to_owned());
+                if let Some(entered) = &self.hang_destroy {
+                    let entered = Arc::clone(entered);
+                    entered.notify_one();
+                    std::future::pending::<()>().await;
+                }
                 if self.fail_destroy {
                     Err("the VM is stuck".into())
                 } else {
