@@ -207,17 +207,18 @@ struct StartedJob {
     seen_at: Option<Instant>,
 }
 
-/// Runs one admitted runner from launch to cleanup, and returns whether its VM is gone, which
-/// it reported with [`Event::VmGone`] to free its reservation.
+/// Runs one admitted runner from launch to cleanup in `location`, and returns whether its VM is
+/// gone, which it reported with [`Event::VmGone`] to free its reservation.
 ///
-/// The VM's location is recorded before the launch, so a later listing finds the VM whatever
-/// becomes of this task.
+/// `location` is recorded already, so a later listing finds the VM whatever becomes of this
+/// task.
 /// A shutdown never interrupts a launch, a registration request or the VM's deletion, whose
 /// results could appear after the cleanup looked for them; it ends every other step at once.
 /// The registration left at the end is then resolved by the shutdown's own cleanup.
 pub(crate) async fn run(
     context: &Context,
     admitted: Admitted,
+    location: LocationRecord,
     events: mpsc::UnboundedSender<Event>,
     mut shutdown: watch::Receiver<bool>,
 ) -> bool {
@@ -229,31 +230,6 @@ pub(crate) async fn run(
     } = admitted;
     let reporter = &context.reporter;
     let provider = context.providers.get(kind.provider);
-    let configured = context.selection.config().location(kind.provider);
-    let location = match provider.locate(configured).await {
-        Ok(location) => LocationRecord {
-            provider: kind.provider,
-            location,
-        },
-        Err(err) => {
-            reporter.vm_eprint(
-                &name,
-                format!(
-                    "not launched, finding its location failed: {}",
-                    error_chain(err.as_ref())
-                ),
-            );
-            notify(reporter, &events, Event::VmGone { id });
-            return true;
-        }
-    };
-    if let Err(err) = context.records.add_location(&location) {
-        // Without the record the VM is not created, so it is gone.
-        reporter.vm_eprint(&name, format!("not launched: {}", error_chain(&err)));
-        notify(reporter, &events, Event::VmGone { id });
-        return true;
-    }
-
     let spec = VmSpec {
         name: name.clone(),
         image: kind.image.clone(),
@@ -261,6 +237,11 @@ pub(crate) async fn run(
         memory: kind.memory,
         disk: kind.disk,
         location: location.location.clone(),
+        configured: context
+            .selection
+            .config()
+            .location(kind.provider)
+            .map(str::to_owned),
     };
     match provider.launch(&spec).await {
         Ok(vm) => {
@@ -936,9 +917,13 @@ pub(crate) mod tests {
         /// When set, `destroy` notifies it and never returns.
         /// The call holds a clone of it, which it drops only when it is cancelled.
         pub(crate) hang_destroy: Option<Arc<tokio::sync::Notify>>,
+        /// When set, `destroy` of this VM never returns.
+        pub(crate) hang_destroy_of: Option<String>,
         pub(crate) fail_inventory: Arc<AtomicBool>,
         /// When set, `inventory` waits for a notification before it lists.
         pub(crate) inventory_gate: Option<Arc<tokio::sync::Notify>>,
+        /// When set, `inventory` of this location never returns.
+        pub(crate) hang_inventory_in: Option<Location>,
     }
 
     impl FakeProvider {
@@ -972,6 +957,9 @@ pub(crate) mod tests {
                 if let Some(gate) = &self.inventory_gate {
                     gate.notified().await;
                 }
+                if self.hang_inventory_in.as_ref() == Some(location) {
+                    std::future::pending::<()>().await;
+                }
                 if self.fail_inventory.load(Ordering::Relaxed) {
                     return Err("the location is unreachable".into());
                 }
@@ -1001,6 +989,9 @@ pub(crate) mod tests {
                 if let Some(entered) = &self.hang_destroy {
                     let entered = Arc::clone(entered);
                     entered.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                if self.hang_destroy_of.as_deref() == Some(name) {
                     std::future::pending::<()>().await;
                 }
                 if self.fail_destroy.load(Ordering::Relaxed) {
@@ -1064,7 +1055,7 @@ pub(crate) mod tests {
         };
         let (events, _events) = mpsc::unbounded_channel();
         let (_shutdown, shutdown) = watch::channel(false);
-        run(context, admitted, events, shutdown).await
+        run(context, admitted, default_location(), events, shutdown).await
     }
 
     /// The location of the context's incus VMs.
@@ -1075,9 +1066,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// A launch without capacity records its location first, deletes whatever the provider may
-    /// have left, reports the VM gone, which frees the reservation, and says so as an event of
-    /// the session.
+    /// A launch without capacity deletes whatever the provider may have left, reports the VM
+    /// gone, which frees the reservation, and says so as an event of the session.
     #[tokio::test]
     async fn no_capacity_cleans_up_and_frees_the_reservation() {
         let directory = tempfile::tempdir().unwrap();
@@ -1091,10 +1081,6 @@ pub(crate) mod tests {
         assert!(run_runner(&context, &name).await);
         assert_that!(*destroyed.lock(), elements_are![eq(&name)]);
         assert_that!(*vms.lock(), is_empty());
-        assert_that!(
-            Records::load(directory.path()).unwrap().locations(),
-            elements_are![eq(&default_location())]
-        );
 
         // The refusal is a session event, about no VM, as `up` always printed it.
         let messages = context.reporter.snapshot(Instant::now()).messages;
@@ -1110,8 +1096,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// A VM that could not be deleted stays, and its location stays recorded for the listings
-    /// that find it.
+    /// A VM that could not be deleted stays for the listings to find.
     #[tokio::test]
     async fn a_failed_deletion_leaves_the_vm_to_the_listings() {
         let directory = tempfile::tempdir().unwrap();
@@ -1127,10 +1112,6 @@ pub(crate) mod tests {
 
         assert!(!run_runner(&context, &name).await);
         assert!(vms.lock().contains_key(&name));
-        assert_that!(
-            Records::load(directory.path()).unwrap().locations(),
-            elements_are![eq(&default_location())]
-        );
     }
 
     /// Registers the runner `gh-runner-a` against a test server that answers with `respond`.

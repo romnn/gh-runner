@@ -2,25 +2,26 @@
 //! their queued jobs until stopped.
 
 use crate::admission::{Admission, RunnerId};
+use crate::config::ProviderKind;
 use crate::config::{Label, RepositoryName, Size};
 use crate::demand::{Job, RepositoryDemand};
 use crate::error_chain;
 use crate::github::{GitHub, GitHubError, Listing, PageCache, Repository, RepositoryId};
 use crate::package::Packages;
-use crate::provider::BoxFuture;
+use crate::provider::{BoxFuture, ProviderError};
 #[cfg(unix)]
 use crate::ps;
-use crate::records::{self, Records, RecordsError};
+use crate::records::{self, LocationRecord, Records, RecordsError};
 use crate::report::Reporter;
 use crate::runner::{self, Context, Event, Providers, Question, QuestionKind};
 use crate::scope::{Counted, Held, Next, STALE_LISTING, Scope};
 use crate::selection::{Selection, SelectionError, Serving};
 use crate::ssh::{Ssh, SshError};
 use crate::status::{Phase, PhaseChange, Stage, Status, VmStatus, age};
-use crate::sweep::{self, Inventory};
+use crate::sweep::{self, Swept};
 use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -91,18 +92,24 @@ pub enum UpError {
         #[source]
         source: std::io::Error,
     },
-    /// VMs earlier runs left could not all be listed and deleted, so nothing is admitted.
+    /// The place a provider creates this run's VMs in could not be found, so nothing is
+    /// admitted.
+    #[error("failed to find where {provider} creates VMs")]
+    Locate {
+        /// The provider.
+        provider: ProviderKind,
+        /// The provider's error.
+        #[source]
+        source: ProviderError,
+    },
+    /// VMs earlier runs left were listed but could not be deleted, so nothing is admitted.
     #[error(
-        "VMs earlier runs left could not all be listed and deleted, so nothing was admitted; \
-         delete them or make their locations reachable, then start again, or remove a location \
-         that is gone for good from {records}:\n{vms}"
+        "VMs earlier runs left could not be deleted, so nothing was admitted; delete them, then \
+         start again:\n{vms}"
     )]
     UndeletedVms {
-        /// One line per VM, naming its provider, name and location, and one per location that
-        /// could not be listed.
+        /// One line per VM, naming its provider, name and location.
         vms: String,
-        /// The records file, which lists the locations.
-        records: PathBuf,
     },
     /// The cleanup of what earlier runs left took longer than [`STARTUP_CLEANUP_BUDGET`], so
     /// nothing is admitted.
@@ -118,12 +125,9 @@ pub enum UpError {
     )]
     CleanupInterrupted,
     /// Some VMs or registrations could not be deleted; the next start tries again.
-    #[error(
-        "{count} VMs, VM locations or runner registrations could not be cleaned up; the next \
-         start retries"
-    )]
+    #[error("{count} VMs or runner registrations could not be cleaned up; the next start retries")]
     Leftovers {
-        /// The number of VMs, locations that could not be listed, and registrations left.
+        /// The number of records left.
         count: usize,
     },
 }
@@ -180,13 +184,13 @@ fn print_runner_kinds(selection: &Selection, reporter: &Reporter) {
 /// Runs `gh-runner up` for the runner kinds of `selection` until SIGINT or SIGTERM, then
 /// deletes every VM and registration.
 ///
-/// Its VMs carry this installation's owner id, kept in the data directory, and it records
-/// each location it creates VMs in.
+/// Its VMs carry this installation's owner id, kept in the data directory, and it finds and
+/// records the one location per provider it creates VMs in when it starts.
 ///
 /// It listens for interrupts first, then takes the GitHub token from `gh auth token`, or else
 /// `env_token`, the value of `GH_TOKEN`.
 /// It takes the locks that keep a second `up` on its data directory or of this user away,
-/// deletes whatever earlier runs left behind in every recorded location, within
+/// deletes whatever earlier runs left behind in every recorded location it can list, within
 /// [`STARTUP_CLEANUP_BUDGET`] and unless interrupted, and lists the repositories the `gh` login
 /// can see before admitting runners: every exactly named repository must be private and
 /// administered by the login, and so must the one `--repo` names, whose id it then serves
@@ -208,9 +212,10 @@ fn print_runner_kinds(selection: &Selection, reporter: &Reporter) {
 ///
 /// # Errors
 ///
-/// Returns [`UpError::UndeletedVms`] when VMs earlier runs left behind cannot be listed or
-/// deleted, [`UpError::CleanupTimedOut`] or [`UpError::CleanupInterrupted`] when that cleanup
-/// does not finish, [`UpError::PublicRepository`], [`UpError::IneligibleRepository`] or
+/// Returns [`UpError::Locate`] when a provider cannot say where it creates VMs,
+/// [`UpError::UndeletedVms`] when VMs earlier runs left behind cannot be deleted,
+/// [`UpError::CleanupTimedOut`] or [`UpError::CleanupInterrupted`] when that cleanup does not
+/// finish, [`UpError::PublicRepository`], [`UpError::IneligibleRepository`] or
 /// [`UpError::StaleListing`] when the safety rule stops it, [`UpError::Endpoint`] when the
 /// socket of `gh-runner ps` cannot be bound, after that cleanup, [`UpError::Leftovers`] when
 /// some VMs or registrations could not be deleted at the end, and the other variants when
@@ -310,7 +315,7 @@ async fn run(
     // A socket that cannot be bound keeps `up` from admitting anything, but not from the
     // cleanup a crash left, which would otherwise never run while the socket's path stays
     // unusable.
-    clean_up_at_start(&context, shutdown).await?;
+    let targets = clean_up_at_start(&context, shutdown).await?;
     #[cfg(unix)]
     let _endpoint = endpoint?;
     publish(&context, Stage::Starting, Vec::new());
@@ -343,8 +348,8 @@ async fn run(
         context
             .reporter
             .detail("waiting for queued jobs; press Ctrl-C to stop");
-        let stopped = admit_until_shutdown(&context, shutdown, scope).await;
-        let vms_left = clean_up_at_stop(&context, &stopped).await;
+        let stopped = admit_until_shutdown(&context, shutdown, scope, targets).await;
+        let vms_left = clean_up_at_stop(&context, &stopped.abandoned).await;
         (stopped.reason, vms_left)
     } else {
         (Ok(()), Vec::new())
@@ -384,116 +389,150 @@ fn report_leftovers(
     }
 }
 
-/// Deletes the VMs and registrations earlier runs left behind, whatever the repositories'
-/// visibility, within [`STARTUP_CLEANUP_BUDGET`] and until a shutdown.
+/// Finds where each provider of the runner kinds this run starts creates VMs, before `deadline`,
+/// and records each location before any VM is created there.
+async fn locate(context: &Context, deadline: Instant) -> Result<Vec<LocationRecord>, UpError> {
+    let mut targets: Vec<LocationRecord> = Vec::new();
+    for kind in context.selection.kinds() {
+        if targets
+            .iter()
+            .any(|target| target.provider == kind.provider)
+        {
+            continue;
+        }
+        let provider = context.providers.get(kind.provider);
+        let configured = context.selection.config().location(kind.provider);
+        let location = tokio::time::timeout_at(deadline, provider.locate(configured))
+            .await
+            .map_err(|_| UpError::CleanupTimedOut)?
+            .map_err(|source| UpError::Locate {
+                provider: kind.provider,
+                source,
+            })?;
+        let target = LocationRecord {
+            provider: kind.provider,
+            location,
+        };
+        context.records.add_location(&target)?;
+        targets.push(target);
+    }
+    Ok(targets)
+}
+
+/// Finds where this run creates its VMs, then deletes the VMs and registrations earlier runs
+/// left behind, whatever the repositories' visibility, within [`STARTUP_CLEANUP_BUDGET`] and
+/// until a shutdown, and returns those locations.
 ///
-/// A registration is deleted also when its VM could not be.
+/// It deletes the VMs the records of gh-runner 0.1 name, then lists every recorded location
+/// and deletes the VMs found, while it deletes every registration, also one whose VM could not
+/// be deleted.
+/// A location that cannot be listed is reported and left to the passes that follow.
 /// The records keep whatever is not known to be deleted.
 ///
 /// # Errors
 ///
-/// Returns [`UpError::UndeletedVms`] when a VM survives or a location cannot be listed: a VM
-/// would hold CPUs and memory the budgets do not know about, so nothing may start.
-/// Returns [`UpError::CleanupTimedOut`] when the VMs are not dealt with within the budget, and
-/// [`UpError::CleanupInterrupted`] after a shutdown.
+/// Returns [`UpError::Locate`] when a provider cannot say where it creates VMs, and
+/// [`UpError::UndeletedVms`] when a VM survives: it would hold CPUs and memory the budgets do
+/// not know about, so nothing may start.
+/// Returns [`UpError::CleanupTimedOut`] when the registrations are not dealt with within the
+/// budget, and [`UpError::CleanupInterrupted`] after a shutdown.
 async fn clean_up_at_start(
     context: &Context,
     shutdown: &watch::Sender<bool>,
-) -> Result<(), UpError> {
+) -> Result<Vec<LocationRecord>, UpError> {
     let deadline = Instant::now() + STARTUP_CLEANUP_BUDGET;
     let cleanup = async {
-        let vms = tokio::time::timeout_at(deadline, delete_leftover_vms(context)).await;
+        let targets = locate(context, deadline).await?;
+        let started = Instant::now();
+        let show = |names: Vec<String>, phase| {
+            publish(
+                context,
+                Stage::CleaningUpLeftovers,
+                vm_rows(names, phase, started),
+            );
+        };
+
+        // The VMs gh-runner 0.1 recorded
+        let recorded = context.records.vms();
+        show(
+            recorded.iter().map(|vm| vm.name.clone()).collect(),
+            Phase::Removing,
+        );
+        let mut undeleted = Vec::new();
+        for vm in recorded {
+            let deletion = sweep::delete_recorded(context, &vm);
+            if !tokio::time::timeout_at(deadline, deletion)
+                .await
+                .unwrap_or(false)
+            {
+                undeleted.push(vm);
+            }
+        }
+
+        // This installation's VMs in every location, and the registrations
         let registrations = async {
             for registration in context.records.registrations() {
-                publish(context, Stage::CleaningUpLeftovers, Vec::new());
                 runner::resolve_registration(context, &registration, runner::unix_now()).await;
             }
         };
-        // A registration still recorded after the budget stays held for the safety rule.
-        tokio::time::timeout_at(deadline, registrations).await.ok();
-        vms.unwrap_or(Err(UpError::CleanupTimedOut))
+        let (swept, registrations) = tokio::join!(
+            sweep::sweep(context, deadline, &|_| false),
+            tokio::time::timeout_at(deadline, registrations),
+        );
+
+        let mut names = sweep::left_names(&swept);
+        names.extend(undeleted.iter().map(|vm| vm.name.clone()));
+        show(names, Phase::NotDeleted);
+        let mut lines: Vec<String> = undeleted
+            .iter()
+            .map(|vm| format!("{} VM {}", vm.provider, vm.name))
+            .collect();
+        lines.extend(sweep::describe(&swept));
+        if !lines.is_empty() {
+            let lines: Vec<String> = lines.iter().map(|line| format!("  {line}")).collect();
+            return Err(UpError::UndeletedVms {
+                vms: lines.join("\n"),
+            });
+        }
+        registrations.map_err(|_| UpError::CleanupTimedOut)?;
+        Ok(targets)
     };
     runner::until_shutdown(&mut shutdown.subscribe(), cleanup)
         .await
         .unwrap_or(Err(UpError::CleanupInterrupted))
 }
 
-/// Deletes every VM a record of gh-runner 0.1 names, and every VM of this installation in each
-/// recorded location.
-async fn delete_leftover_vms(context: &Context) -> Result<(), UpError> {
-    let started = Instant::now();
-    let show = |names: Vec<String>, phase| {
-        publish(
-            context,
-            Stage::CleaningUpLeftovers,
-            vm_rows(names, phase, started),
-        );
-    };
-    let mut left = Vec::new();
-
-    // The VMs gh-runner 0.1 recorded
-    let recorded = context.records.vms();
-    if !recorded.is_empty() {
-        show(
-            recorded.iter().map(|vm| vm.name.clone()).collect(),
-            Phase::Removing,
-        );
-    }
-    for vm in recorded {
-        if !sweep::delete_recorded(context, &vm).await {
-            left.push(format!("{} VM {}", vm.provider, vm.name));
-        }
-    }
-
-    // This installation's VMs in every location
-    let inventory = Inventory::list(context).await;
-    show(inventory.names(), Phase::Removing);
-    let inventory = inventory.delete(context).await;
-    show(inventory.names(), Phase::NotDeleted);
-    left.extend(inventory.describe());
-
-    if left.is_empty() {
-        Ok(())
-    } else {
-        let vms: Vec<String> = left.iter().map(|line| format!("  {line}")).collect();
-        Err(UpError::UndeletedVms {
-            vms: vms.join("\n"),
-            records: context.records.path().to_owned(),
-        })
-    }
-}
-
 /// Deletes the VMs and registrations left once admission has ended, both at once within
-/// [`FINAL_CLEANUP_BUDGET`], and returns a line for each VM it could not delete and each
-/// location it could not list.
+/// [`FINAL_CLEANUP_BUDGET`], and returns a line for each VM the final pass listed and could not
+/// delete.
 ///
 /// Every runner task has ended or was cancelled, so no VM is protected.
-/// The registrations of the cancelled runners stay, as their VMs may still run or appear.
-async fn clean_up_at_stop(context: &Context, stopped: &Stopped) -> Vec<String> {
+/// The registrations of the `abandoned` runners stay, as their VMs may still run or appear.
+async fn clean_up_at_stop(context: &Context, abandoned: &[String]) -> Vec<String> {
     let deadline = Instant::now() + FINAL_CLEANUP_BUDGET;
-    // The VMs not known to be gone, which the deletion of VMs narrows.
-    let vms = Mutex::new(stopped.vms.clone());
+    let started = Instant::now();
+    // The VMs the final pass listed and could not delete, once it is done.
+    let left = Mutex::new(Vec::new());
     let show_progress = || {
-        let left = context.records.registration_count();
+        let registrations = context.records.registration_count();
+        let vms = vm_rows(left.lock().clone(), Phase::NotDeleted, started);
         publish(
             context,
-            Stage::CleaningUpRegistrations { left },
-            vms.lock().clone(),
+            Stage::CleaningUpRegistrations {
+                left: registrations,
+            },
+            vms,
         );
     };
     let delete_vms = async {
-        let deleted = tokio::time::timeout_at(deadline, async {
-            Inventory::list(context).await.delete(context).await
-        })
-        .await;
-        let left = deleted.unwrap_or_else(|_| Inventory::unknown(context));
-        vms.lock().retain(|vm| !left.is_gone(&vm.name));
+        let swept = sweep::sweep(context, deadline, &|_| false).await;
+        *left.lock() = sweep::left_names(&swept);
         show_progress();
-        left.describe()
+        sweep::describe(&swept)
     };
     let registrations = tokio::time::timeout_at(
         deadline,
-        resolve_registrations(context, &stopped.abandoned, &show_progress),
+        resolve_registrations(context, abandoned, &show_progress),
     );
     let (vms_left, _) = tokio::join!(delete_vms, registrations);
     vms_left
@@ -572,6 +611,8 @@ struct Tracked {
     id: RunnerId,
     /// The name of its VM.
     name: String,
+    /// Where it creates its VM.
+    location: LocationRecord,
     /// The repository its runner is for.
     repository: Repository,
     /// The label of its runner's kind.
@@ -651,23 +692,11 @@ async fn discover(
 }
 
 /// A VM whose runner task ended without deleting it, which keeps its reservation until a
-/// reconciliation pass finds it gone.
+/// reconciliation pass shows it gone.
 struct Leftover {
     id: RunnerId,
     name: String,
-}
-
-/// A step of a reconciliation pass, which [`Admitter::pass_step`] takes.
-enum PassStep {
-    /// The VMs are listed; the pass has until `ends_at` for the rest.
-    Listed {
-        inventory: Inventory,
-        ends_at: Instant,
-    },
-    /// The eligible VMs were deleted, and what is left.
-    Deleted(Inventory),
-    /// The pass did not finish within [`RECONCILE_INTERVAL`].
-    TimedOut,
+    location: LocationRecord,
 }
 
 /// How the admission loop ended.
@@ -676,16 +705,15 @@ struct Stopped {
     reason: Result<(), UpError>,
     /// The names of the runners whose tasks were cancelled at the drain deadline.
     abandoned: Vec<String>,
-    /// The VMs not known to be gone: those of the cancelled tasks and the leftovers.
-    vms: Vec<VmStatus>,
 }
 
-/// Lists the repositories in the background and runs the admission loop of [`admit`] until a
-/// shutdown has stopped it.
+/// Lists the repositories in the background and runs the admission loop of [`admit`], which
+/// creates VMs in `targets`, until a shutdown has stopped it.
 async fn admit_until_shutdown(
     context: &Arc<Context>,
     shutdown: &watch::Sender<bool>,
     scope: Scope<'_>,
+    targets: Vec<LocationRecord>,
 ) -> Stopped {
     let (events_sender, events) = mpsc::unbounded_channel();
     tokio::spawn(discover(
@@ -694,7 +722,7 @@ async fn admit_until_shutdown(
         shutdown.subscribe(),
     ));
     admit(
-        Admitter::new(context, shutdown, events_sender, scope),
+        Admitter::new(context, shutdown, events_sender, scope, targets),
         events,
     )
     .await
@@ -708,6 +736,8 @@ async fn admit_until_shutdown(
 /// A reservation is freed only when its VM is known to be gone.
 /// The pass has a timer of its own, so neither the GitHub listing nor the rate limit delays
 /// it, and the loop polls it beside everything else, so a hung provider call delays nothing.
+/// A pass protects the VMs of the runner tasks running when each listing returns, so a VM is
+/// protected from before its launch until its task ended, the task's own deletion included.
 /// When the safety rule fails, the loop sets `shutdown` and returns its error once it stopped.
 /// The tasks still running at the drain deadline are cancelled, and their registration records
 /// stay for the next start.
@@ -722,7 +752,7 @@ async fn admit(mut state: Admitter<'_>, mut events: mpsc::UnboundedReceiver<Even
         } else {
             state.start_read()
         };
-        let holding = !state.tracked.is_empty() || context.records.registration_count() > 0;
+        let holding = !state.tracked.lock().is_empty() || context.records.registration_count() > 0;
         tokio::select! {
             // A shutdown wins over anything that is ready at the same time, and the drain
             // deadline over the events still queued.
@@ -747,13 +777,12 @@ async fn admit(mut state: Admitter<'_>, mut events: mpsc::UnboundedReceiver<Even
             }
             () = tokio::time::sleep_until(state.next_pass),
                 if state.drain_deadline.is_none() && state.pass.is_none() => state.start_pass(),
-            step = runner::poll_some(&mut state.pass) => state.pass_step(step),
+            swept = runner::poll_some(&mut state.pass) => state.pass_ended(&swept),
         }
     }
 
     let abandoned = state.abandon().await;
     Stopped {
-        vms: state.admission.vms(),
         reason: state.stopped,
         abandoned,
     }
@@ -769,11 +798,14 @@ struct Admitter<'a> {
     /// Each task returns whether it reported its VM gone with [`Event::VmGone`], which released
     /// its reservation already.
     tasks: JoinSet<bool>,
-    /// The running tasks, whose VMs no reconciliation pass deletes.
-    tracked: HashMap<tokio::task::Id, Tracked>,
+    /// The running tasks, whose VMs no reconciliation pass deletes; the pass in flight reads
+    /// it.
+    tracked: Arc<Mutex<HashMap<tokio::task::Id, Tracked>>>,
     leftovers: Vec<Leftover>,
+    /// Where the runner tasks create their VMs, one location per provider.
+    targets: Vec<LocationRecord>,
     /// The reconciliation pass in flight.
-    pass: Option<BoxFuture<'a, PassStep>>,
+    pass: Option<BoxFuture<'a, Vec<Swept>>>,
     /// When the next reconciliation pass starts, once none is in flight.
     next_pass: Instant,
     /// The runners' questions, each answered by the first read of its repository that starts
@@ -794,6 +826,7 @@ impl<'a> Admitter<'a> {
         shutdown: &'a watch::Sender<bool>,
         events: mpsc::UnboundedSender<Event>,
         scope: Scope<'a>,
+        targets: Vec<LocationRecord>,
     ) -> Self {
         Self {
             context,
@@ -802,8 +835,9 @@ impl<'a> Admitter<'a> {
             admission: Admission::new(context.selection.config()),
             scope,
             tasks: JoinSet::new(),
-            tracked: HashMap::new(),
+            tracked: Arc::default(),
             leftovers: Vec::new(),
+            targets,
             pass: None,
             // The cleanup at startup just ran.
             next_pass: Instant::now() + RECONCILE_INTERVAL,
@@ -948,12 +982,15 @@ impl<'a> Admitter<'a> {
                 (err.id(), false)
             }
         };
-        if let Some(Tracked { id, name, .. }) = self.tracked.remove(&task)
+        let ended = self.tracked.lock().remove(&task);
+        if let Some(Tracked {
+            id, name, location, ..
+        }) = ended
             && !reported_gone
         {
             // From now on a reconciliation pass may delete the VM.
             self.admission.set_phase(id, Phase::NotDeleted);
-            self.leftovers.push(Leftover { id, name });
+            self.leftovers.push(Leftover { id, name, location });
         }
     }
 
@@ -968,6 +1005,7 @@ impl<'a> Admitter<'a> {
         }
         let abandoned: Vec<String> = self
             .tracked
+            .lock()
             .values()
             .map(|tracked| tracked.name.clone())
             .collect();
@@ -980,7 +1018,7 @@ impl<'a> Admitter<'a> {
                 age(DRAIN_BUDGET.as_secs())
             ));
             self.tasks.shutdown().await;
-            for tracked in self.tracked.values() {
+            for tracked in self.tracked.lock().values() {
                 self.admission.set_phase(tracked.id, Phase::NotDeleted);
             }
             self.publish();
@@ -1076,9 +1114,25 @@ impl<'a> Admitter<'a> {
             self.admission
                 .admit(demand, self.scope.kinds(), &context.owner, &context.host)
         {
+            let provider = admitted.kind.provider;
+            let Some(location) = self
+                .targets
+                .iter()
+                .find(|target| target.provider == provider)
+                .cloned()
+            else {
+                // The startup located the provider of every kind this run starts.
+                context.reporter.vm_eprint(
+                    &admitted.name,
+                    format!("not launched: {provider} has no location"),
+                );
+                self.admission.release(admitted.id);
+                continue;
+            };
             let tracked = Tracked {
                 id: admitted.id,
                 name: admitted.name.clone(),
+                location: location.clone(),
                 repository: admitted.repository.clone(),
                 label: admitted.kind.label.clone(),
             };
@@ -1086,61 +1140,37 @@ impl<'a> Admitter<'a> {
                 let context = Arc::clone(context);
                 let events = self.events.clone();
                 let shutdown = self.shutdown.subscribe();
-                async move { runner::run(&context, admitted, events, shutdown).await }
+                async move { runner::run(&context, admitted, location, events, shutdown).await }
             });
-            self.tracked.insert(task.id(), tracked);
+            self.tracked.lock().insert(task.id(), tracked);
         }
     }
 
-    /// Starts a reconciliation pass, which first lists this installation's VMs in every
-    /// recorded location.
+    /// Starts a reconciliation pass, which ends by [`RECONCILE_INTERVAL`].
     fn start_pass(&mut self) {
         let context: &'a Context = self.context;
+        let tracked = Arc::clone(&self.tracked);
         let ends_at = Instant::now() + RECONCILE_INTERVAL;
         self.pass = Some(Box::pin(async move {
-            match tokio::time::timeout_at(ends_at, Inventory::list(context)).await {
-                Ok(inventory) => PassStep::Listed { inventory, ends_at },
-                Err(_) => PassStep::TimedOut,
-            }
+            let protected = |name: &str| tracked.lock().values().any(|task| task.name == name);
+            sweep::sweep(context, ends_at, &protected).await
         }));
     }
 
-    /// Takes a finished step of the reconciliation pass and starts the next one.
+    /// Takes a finished reconciliation pass: each leftover it shows gone gives back its
+    /// reservation.
     ///
-    /// Once the listing returned, the VMs of running tasks are left out, so a VM is protected
-    /// from before its launch until its task ended, the task's own deletion attempt included.
-    /// Every launch gets a new name, so no VM deleted now can be a later launch's.
-    /// Once the deletion returned, each leftover found gone gives back its reservation.
-    fn pass_step(&mut self, step: PassStep) {
+    /// Only the full listing of the leftover's location counts, as the pass may have listed the
+    /// VM while its task still ran and left it alone.
+    fn pass_ended(&mut self, swept: &[Swept]) {
         self.pass = None;
-        match step {
-            PassStep::Listed {
-                mut inventory,
-                ends_at,
-            } => {
-                let tracked = &self.tracked;
-                inventory.retain(|name| !tracked.values().any(|task| task.name == name));
-                let context: &'a Context = self.context;
-                self.pass = Some(Box::pin(async move {
-                    match tokio::time::timeout_at(ends_at, inventory.delete(context)).await {
-                        Ok(left) => PassStep::Deleted(left),
-                        Err(_) => PassStep::TimedOut,
-                    }
-                }));
-                return;
-            }
-            PassStep::Deleted(left) => {
-                for leftover in self
-                    .leftovers
-                    .extract_if(.., |leftover| left.is_gone(&leftover.name))
-                {
-                    self.admission.release(leftover.id);
-                }
-            }
-            PassStep::TimedOut => self.context.reporter.eprint(format!(
-                "a pass to delete leftover VMs did not finish within {}",
-                age(RECONCILE_INTERVAL.as_secs())
-            )),
+        let gone = |leftover: &mut Leftover| {
+            swept
+                .iter()
+                .any(|swept| swept.shows_gone(&leftover.location, &leftover.name))
+        };
+        for leftover in self.leftovers.extract_if(.., gone) {
+            self.admission.release(leftover.id);
         }
         self.next_pass = Instant::now() + RECONCILE_INTERVAL;
     }
@@ -1150,6 +1180,7 @@ impl<'a> Admitter<'a> {
     fn held(&self) -> Vec<Held> {
         let config = self.context.selection.config();
         self.tracked
+            .lock()
             .values()
             .map(|task| Held::task(config, &task.repository, &task.label))
             .chain(
@@ -1241,10 +1272,9 @@ impl Signals {
 #[cfg(test)]
 mod tests {
     use super::{
-        Admitter, DRAIN_BUDGET, FINAL_CLEANUP_BUDGET, JobsRead, PassStep, RECONCILE_INTERVAL,
-        REGISTRATION_RETRY_INTERVAL, Reading, STARTUP_CLEANUP_BUDGET, Stopped, Tracked, UpError,
-        admit, clean_up_at_start, clean_up_at_stop, report_leftovers, resolve_registrations,
-        vm_rows,
+        Admitter, DRAIN_BUDGET, FINAL_CLEANUP_BUDGET, JobsRead, RECONCILE_INTERVAL,
+        REGISTRATION_RETRY_INTERVAL, Reading, STARTUP_CLEANUP_BUDGET, Tracked, UpError, admit,
+        clean_up_at_start, clean_up_at_stop, report_leftovers, resolve_registrations,
     };
     use crate::admission::RunnerId;
     use crate::config::{Config, HostResources, Label, ProviderKind};
@@ -1260,7 +1290,7 @@ mod tests {
     use crate::runner::{self, Event, Question, QuestionKind};
     use crate::scope::Scope;
     use crate::status::{LabelQueue, Phase, Stage, VmStatus};
-    use crate::sweep::Inventory;
+    use crate::sweep;
     use googletest::prelude::*;
     use parking_lot::Mutex;
     use std::num::NonZeroU32;
@@ -1320,7 +1350,7 @@ mod tests {
                 .apply(&listing(&[(1, "o/r"), (2, "o/other")]), &[], now)
                 .unwrap()
         );
-        let mut state = Admitter::new(&context, &shutdown, events, scope);
+        let mut state = Admitter::new(&context, &shutdown, events, scope, vec![location()]);
         state.reading = Some(Reading {
             repository: Repository {
                 id: RepositoryId(1),
@@ -1380,7 +1410,7 @@ mod tests {
             now,
         );
         assert!(scope.apply(&listing(&[(1, "o/r")]), &[], now).unwrap());
-        let mut state = Admitter::new(&context, &shutdown, events, scope);
+        let mut state = Admitter::new(&context, &shutdown, events, scope, vec![location()]);
 
         // A complete read with one queued job admits a runner, which launches.
         let started = now - Duration::from_secs(3);
@@ -1473,8 +1503,8 @@ mod tests {
         );
     }
 
-    /// The final cleanup deletes the VMs left and the registrations at once: it shows the VMs
-    /// not deleted until they are gone, and ends once nothing is left.
+    /// The final cleanup deletes the VMs left and the registrations at once, and ends once
+    /// nothing is left.
     #[tokio::test(start_paused = true)]
     async fn the_final_cleanup_deletes_what_is_left() {
         let directory = tempfile::tempdir().unwrap();
@@ -1490,14 +1520,9 @@ mod tests {
                 ..registration("gh-runner-old", 0)
             })
             .unwrap();
-        let stopped = Stopped {
-            reason: Ok(()),
-            abandoned: Vec::new(),
-            vms: vm_rows(vec![name.clone()], Phase::NotDeleted, Instant::now()),
-        };
 
         let started = Instant::now();
-        let left = clean_up_at_stop(&context, &stopped).await;
+        let left = clean_up_at_stop(&context, &[]).await;
 
         // Nothing is left, without waiting for the budget.
         assert!(started.elapsed() < FINAL_CLEANUP_BUDGET);
@@ -1509,35 +1534,33 @@ mod tests {
         assert_that!(published.vms, is_empty());
     }
 
-    /// A final cleanup whose listing hangs ends with the final minute, reports the location as
-    /// not cleaned up, and still shows the VM as not deleted.
+    /// A final cleanup whose deletion of one VM hangs ends with the final minute, and reports
+    /// and shows what it actually did: the other VM is deleted, and the hung one is left.
     #[tokio::test(start_paused = true)]
     async fn the_final_cleanup_ends_within_the_final_minute() {
         let directory = tempfile::tempdir().unwrap();
+        let hung = vm_name();
         let fake = FakeProvider {
-            inventory_gate: Some(Arc::new(Notify::new())),
+            hang_destroy_of: Some(hung.clone()),
             ..FakeProvider::default()
         };
         let context = context(fake.clone(), unused_github(), directory.path());
-        let name = left_vm(&context, &fake);
-        let stopped = Stopped {
-            reason: Ok(()),
-            abandoned: Vec::new(),
-            vms: vm_rows(vec![name.clone()], Phase::NotDeleted, Instant::now()),
-        };
+        let deleted = left_vm(&context, &fake);
+        leave_vm(&context, &fake, &hung);
 
         let started = Instant::now();
-        let left = clean_up_at_stop(&context, &stopped).await;
+        let left = clean_up_at_stop(&context, &[]).await;
 
         assert_eq!(started.elapsed(), FINAL_CLEANUP_BUDGET);
+        assert!(!fake.has(&deleted));
         assert_that!(
             left,
-            elements_are![eq("the incus VMs in default, not listed")]
+            elements_are![eq(&format!("incus VM {hung} in default"))]
         );
         assert_that!(
             context.reporter.status().vms,
             elements_are![matches_pattern!(VmStatus {
-                name: eq(name.as_str()),
+                name: eq(hung.as_str()),
                 phase: eq(&Phase::NotDeleted),
                 ..
             })]
@@ -1560,8 +1583,7 @@ mod tests {
     }
 
     /// A runner task whose VM deletion never returns is cancelled at the drain deadline, its VM
-    /// shows as not deleted, and its location and registration stay recorded for the next
-    /// start.
+    /// shows as not deleted, and its registration stays recorded for the next start.
     #[tokio::test(start_paused = true)]
     async fn a_hung_runner_task_is_abandoned_at_the_drain_deadline() {
         let directory = tempfile::tempdir().unwrap();
@@ -1582,7 +1604,7 @@ mod tests {
             now,
         );
         assert!(scope.apply(&listing(&[(1, "o/r")]), &[], now).unwrap());
-        let mut state = Admitter::new(&context, &shutdown, events, scope);
+        let mut state = Admitter::new(&context, &shutdown, events, scope, vec![location()]);
 
         // A read with one queued job starts a runner task, whose launch finds no capacity and
         // whose VM deletion then hangs.
@@ -1592,7 +1614,7 @@ mod tests {
             jobs: Ok(vec![queued_job(&label)]),
             cache: PageCache::default(),
         });
-        let name = state.tracked.values().next().unwrap().name.clone();
+        let name = state.tracked.lock().values().next().unwrap().name.clone();
         // The runner holds a registration, as a runner that ran a job does while its VM is
         // deleted.
         context
@@ -1636,13 +1658,8 @@ mod tests {
                 ..
             })]
         );
-        assert_that!(
-            stopped.vms,
-            elements_are![field!(VmStatus.name, eq(name.as_str()))]
-        );
-        // Its location and its registration are on disk for the next start.
+        // Its registration is on disk for the next start.
         let reloaded = Records::load(directory.path()).unwrap();
-        assert_that!(reloaded.locations(), elements_are![eq(&location())]);
         assert_that!(reloaded.registration(&name), some(anything()));
     }
 
@@ -1656,31 +1673,20 @@ mod tests {
             unused_github(),
             directory.path(),
         ));
-        let label = context.selection.config().runners[0].label.clone();
         let shutdown = watch::Sender::new(false);
         let (events, _events) = mpsc::unbounded_channel();
-        let scope = Scope::new(
-            context.selection.kinds().collect(),
-            None,
-            &context.reporter,
-            Instant::now(),
-        );
-        let mut state = Admitter::new(&context, &shutdown, events, scope);
-        let tracked = |name: &str| super::Tracked {
-            id: RunnerId::default(),
-            name: name.to_owned(),
-            repository: Repository {
-                id: RepositoryId(1),
-                name: "o/r".parse().unwrap(),
-            },
-            label: label.clone(),
-        };
+        let mut state = idle_admitter(&context, &shutdown, events);
+        let runner = |name: &str| tracked(&context, RunnerId::default(), name);
         let ended = state.tasks.spawn(async { false });
-        state.tracked.insert(ended.id(), tracked("gh-runner-ended"));
+        state
+            .tracked
+            .lock()
+            .insert(ended.id(), runner("gh-runner-ended"));
         let running = state.tasks.spawn(std::future::pending::<bool>());
         state
             .tracked
-            .insert(running.id(), tracked("gh-runner-running"));
+            .lock()
+            .insert(running.id(), runner("gh-runner-running"));
         // The first task ends, and its result waits in the join set.
         while !ended.is_finished() {
             tokio::task::yield_now().await;
@@ -1763,7 +1769,7 @@ mod tests {
             &context.reporter,
             Instant::now(),
         );
-        let mut state = Admitter::new(&context, &shutdown, events, scope);
+        let mut state = Admitter::new(&context, &shutdown, events, scope, vec![location()]);
 
         state.stop(UpError::StaleListing);
         let result = report_leftovers(
@@ -1955,7 +1961,7 @@ mod tests {
             now,
         );
         assert!(scope.apply(&listing(&[(1, "o/r")]), &[], now).unwrap());
-        let mut state = Admitter::new(&context, &shutdown, events, scope);
+        let mut state = Admitter::new(&context, &shutdown, events, scope, vec![location()]);
         let mut public = listing(&[(1, "o/r")]).rows;
         public[0].visibility = "public".to_owned();
         let (reply, decision) = oneshot::channel();
@@ -1980,25 +1986,30 @@ mod tests {
     /// Records the default location and creates a VM of the context's owner there in `fake`,
     /// as a run leaves one, and returns its name.
     fn left_vm(context: &crate::runner::Context, fake: &FakeProvider) -> String {
-        context.records.add_location(&location()).unwrap();
-        let name = new_name(context);
-        fake.vms.lock().insert(name.clone(), location().location);
+        let name = vm_name();
+        leave_vm(context, fake, &name);
         name
     }
 
-    /// Returns a new VM name of the context's owner.
-    fn new_name(context: &crate::runner::Context) -> String {
-        let label = &context.selection.config().runners[0].label;
-        context.owner.new_name("host", label)
+    /// Records the default location and creates the VM `name` there in `fake`.
+    fn leave_vm(context: &crate::runner::Context, fake: &FakeProvider, name: &str) {
+        context.records.add_location(&location()).unwrap();
+        fake.vms.lock().insert(name.to_owned(), location().location);
+    }
+
+    /// Returns a new VM name of the test contexts' owner and runner kind.
+    fn vm_name() -> String {
+        let label = crate::runner::tests::config("small", 2, "2GiB").runners[0]
+            .label
+            .clone();
+        crate::runner::tests::owner().new_name("host", &label)
     }
 
     /// Runs one whole reconciliation pass of `state`.
     async fn run_pass(state: &mut Admitter<'_>) {
         state.start_pass();
-        while state.pass.is_some() {
-            let step = runner::poll_some(&mut state.pass).await;
-            state.pass_step(step);
-        }
+        let swept = runner::poll_some(&mut state.pass).await;
+        state.pass_ended(&swept);
     }
 
     /// An admission loop for the test context's runner kind, serving nothing.
@@ -2013,7 +2024,7 @@ mod tests {
             &context.reporter,
             Instant::now(),
         );
-        Admitter::new(context, shutdown, events, scope)
+        Admitter::new(context, shutdown, events, scope, vec![location()])
     }
 
     /// A VM of this installation that appears after `up` started, as one whose creation a
@@ -2028,7 +2039,7 @@ mod tests {
         let shutdown = watch::Sender::new(false);
         let (events, received) = mpsc::unbounded_channel();
         let state = idle_admitter(&context, &shutdown, events);
-        let late = new_name(&context);
+        let late = vm_name();
         let others = [
             "gh-runner-host-small-2c-2g-mine",
             "gh-runner-build-ubuntu22",
@@ -2053,11 +2064,12 @@ mod tests {
         }
     }
 
-    /// The tracked name of a runner of the context's kind in `o/r`.
-    fn tracked(context: &crate::runner::Context, name: &str) -> Tracked {
+    /// The tracked name of a runner of the context's kind in `o/r`, at the default location.
+    fn tracked(context: &crate::runner::Context, id: RunnerId, name: &str) -> Tracked {
         Tracked {
-            id: RunnerId::default(),
+            id,
             name: name.to_owned(),
+            location: location(),
             repository: Repository {
                 id: RepositoryId(1),
                 name: "o/r".parse().unwrap(),
@@ -2066,7 +2078,7 @@ mod tests {
         }
     }
 
-    /// A pass decides what to delete once its listing returned, so the VM of a runner that
+    /// A pass decides what to delete once a listing returned, so the VM of a runner that
     /// started while the listing was under way, and appears in it, is never deleted, while an
     /// orphan is.
     #[tokio::test]
@@ -2082,30 +2094,85 @@ mod tests {
         let shutdown = watch::Sender::new(false);
         let (events, _events) = mpsc::unbounded_channel();
         let mut state = idle_admitter(&context, &shutdown, events);
-        let live = new_name(&context);
+        let live = vm_name();
 
+        state.start_pass();
+        let pass = runner::poll_some(&mut state.pass);
         let starting = async {
             // Admission starts a runner, whose VM appears before the listing reads.
             let task = state.tasks.spawn(std::future::pending::<bool>());
-            state.tracked.insert(task.id(), tracked(&context, &live));
+            let runner = tracked(&context, RunnerId::default(), &live);
+            state.tracked.lock().insert(task.id(), runner);
             fake.vms.lock().insert(live.clone(), location().location);
             gate.notify_one();
         };
-        let (inventory, ()) = tokio::join!(Inventory::list(&context), starting);
-        assert_that!(
-            inventory.names(),
-            unordered_elements_are![eq(&live), eq(&orphan)]
-        );
-        state.pass_step(PassStep::Listed {
-            inventory,
-            ends_at: Instant::now() + RECONCILE_INTERVAL,
-        });
-        let step = runner::poll_some(&mut state.pass).await;
-        state.pass_step(step);
+        tokio::join!(pass, starting);
 
         // Only the orphan was deleted.
         assert_that!(*fake.destroyed.lock(), elements_are![eq(&orphan)]);
         assert!(fake.has(&live));
+    }
+
+    /// A pass that listed a runner's VM while its task ran, and so left the VM alone, does not
+    /// count as showing the VM gone once that task ends without deleting it: the reservation
+    /// stays until a later pass deletes the VM.
+    #[tokio::test(start_paused = true)]
+    async fn a_pass_that_skipped_a_vm_does_not_release_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let orphan = vm_name();
+        let fake = FakeProvider {
+            hang_destroy_of: Some(orphan.clone()),
+            ..FakeProvider::default()
+        };
+        let context = Arc::new(context(fake.clone(), unused_github(), directory.path()));
+        leave_vm(&context, &fake, &orphan);
+        let label = context.selection.config().runners[0].label.clone();
+        let shutdown = watch::Sender::new(false);
+        let (events, _events) = mpsc::unbounded_channel();
+        let mut state = idle_admitter(&context, &shutdown, events);
+
+        // A running runner, whose VM exists and holds a reservation
+        let demand = crate::demand::RepositoryDemand::new(
+            Repository {
+                id: RepositoryId(1),
+                name: "o/r".parse().unwrap(),
+            },
+            &[queued_job(&label)],
+            std::slice::from_ref(&label),
+        );
+        let kinds: Vec<_> = context.selection.kinds().collect();
+        let [admitted] = state
+            .admission
+            .admit(&demand, &kinds, &context.owner, &context.host)
+            .try_into()
+            .unwrap();
+        let live = admitted.name.clone();
+        fake.vms.lock().insert(live.clone(), location().location);
+        let task = state.tasks.spawn(std::future::pending::<bool>());
+        let runner = tracked(&context, admitted.id, &live);
+        state.tracked.lock().insert(task.id(), runner);
+
+        // The pass lists both VMs, leaves the runner's alone and hangs deleting the orphan,
+        // while the runner's task ends without deleting its VM.
+        state.start_pass();
+        let mut pass = state.pass.take().unwrap();
+        let ending = async {
+            while !fake.destroyed.lock().contains(&orphan) {
+                tokio::task::yield_now().await;
+            }
+            task.abort();
+            let joined = state.tasks.join_next_with_id().await.unwrap();
+            state.task_ended(joined);
+        };
+        let (swept, ()) = tokio::join!(&mut pass, ending);
+        state.pass_ended(&swept);
+        assert!(fake.has(&live));
+        assert_eq!(state.admission.reserved_cpus(), 2);
+
+        // The next pass deletes the VM and gives the reservation back.
+        run_pass(&mut state).await;
+        assert!(!fake.has(&live));
+        assert_eq!(state.admission.reserved_cpus(), 0);
     }
 
     /// A runner task that could not delete its VM leaves its reservation held: a pass that
@@ -2119,6 +2186,7 @@ mod tests {
             ..FakeProvider::default()
         };
         let context = Arc::new(context(fake.clone(), unused_github(), directory.path()));
+        context.records.add_location(&location()).unwrap();
         let label = context.selection.config().runners[0].label.clone();
         let shutdown = watch::Sender::new(false);
         let (events, _events) = mpsc::unbounded_channel();
@@ -2130,7 +2198,7 @@ mod tests {
             now,
         );
         assert!(scope.apply(&listing(&[(1, "o/r")]), &[], now).unwrap());
-        let mut state = Admitter::new(&context, &shutdown, events, scope);
+        let mut state = Admitter::new(&context, &shutdown, events, scope, vec![location()]);
 
         // A queued job starts a runner, whose launch leaves a VM it then fails to delete.
         state.demand_read(JobsRead {
@@ -2164,67 +2232,76 @@ mod tests {
         assert_that!(state.admission.vms(), is_empty());
     }
 
-    /// The startup cleanup lists every location an earlier run recorded, also once the config
-    /// names another, deletes the VM it finds there, and keeps the location although it is
-    /// empty now.
+    /// The startup records where this run creates VMs, lists every location an earlier run
+    /// recorded, also once the config names another, deletes the VM it finds there, and keeps
+    /// the location although it is empty now.
     #[tokio::test]
     async fn a_location_from_an_earlier_run_is_revisited() {
         let directory = tempfile::tempdir().unwrap();
         let fake = FakeProvider::default();
         let context = context(fake.clone(), unused_github(), directory.path());
-        // The earlier run's config named the pool `old`; this one names none.
+        // The earlier run's config named the place `old`; this one names none.
         let old = LocationRecord {
             provider: ProviderKind::Incus,
             location: Location::new("old".to_owned()),
         };
         context.records.add_location(&old).unwrap();
-        let name = new_name(&context);
+        let name = vm_name();
         fake.vms.lock().insert(name.clone(), old.location.clone());
 
         let result = clean_up_at_start(&context, &watch::Sender::new(false)).await;
 
-        assert_that!(result, ok(()));
+        assert_that!(result, ok(elements_are![eq(&location())]));
         assert_that!(*fake.destroyed.lock(), elements_are![eq(&name)]);
         assert_that!(
             Records::load(directory.path()).unwrap().locations(),
-            elements_are![eq(&old)]
+            elements_are![eq(&old), eq(&location())]
         );
     }
 
-    /// A location that cannot be listed keeps the startup from admitting anything, although it
-    /// found no VM.
-    #[tokio::test]
-    async fn an_unlisted_location_fails_the_startup() {
+    /// A location that cannot be listed in time is reported and does not keep the startup from
+    /// admitting runners, while a VM in a location that lists is still deleted.
+    #[tokio::test(start_paused = true)]
+    async fn an_unlisted_location_does_not_fail_the_startup() {
         let directory = tempfile::tempdir().unwrap();
-        let provider = FakeProvider {
-            fail_inventory: Arc::new(AtomicBool::new(true)),
+        let fake = FakeProvider {
+            hang_inventory_in: Some(Location::new("unmounted".to_owned())),
             ..FakeProvider::default()
         };
-        let context = context(provider, unused_github(), directory.path());
-        context.records.add_location(&location()).unwrap();
+        let context = context(fake.clone(), unused_github(), directory.path());
+        let unmounted = LocationRecord {
+            provider: ProviderKind::Incus,
+            location: Location::new("unmounted".to_owned()),
+        };
+        context.records.add_location(&unmounted).unwrap();
+        let name = left_vm(&context, &fake);
 
+        let started = Instant::now();
         let result = clean_up_at_start(&context, &watch::Sender::new(false)).await;
 
+        assert_that!(result, ok(anything()));
+        assert_eq!(started.elapsed(), STARTUP_CLEANUP_BUDGET);
+        assert!(!fake.has(&name));
+        let messages = context.reporter.snapshot(Instant::now()).messages;
         assert_that!(
-            result,
-            err(matches_pattern!(UpError::UndeletedVms {
-                vms: eq("  the incus VMs in default, not listed"),
-                ..
-            }))
+            messages,
+            contains(field!(
+                Message.text,
+                eq("listing the incus VMs in unmounted did not finish in time")
+            ))
         );
     }
 
-    /// A startup listing that hangs ends with the first interrupt, or else with the startup
-    /// budget, each as an error that admits nothing, and leaves the records as they were.
+    /// A startup listing that hangs ends with the first interrupt as an error that admits
+    /// nothing, and leaves the records as they were.
     #[tokio::test(start_paused = true)]
-    async fn a_hung_listing_does_not_hold_up_the_startup() {
+    async fn a_hung_listing_does_not_hold_up_a_stop_at_startup() {
         let directory = tempfile::tempdir().unwrap();
-        let provider = FakeProvider {
-            inventory_gate: Some(Arc::new(Notify::new())),
+        let fake = FakeProvider {
+            hang_inventory_in: Some(location().location),
             ..FakeProvider::default()
         };
-        let context = context(provider, unused_github(), directory.path());
-        context.records.add_location(&location()).unwrap();
+        let context = context(fake, unused_github(), directory.path());
         let recorded = VmRecord {
             name: "gh-runner-host-small-2c-2g-a1b2c3d4e5f6".to_owned(),
             provider: ProviderKind::Incus,
@@ -2232,7 +2309,6 @@ mod tests {
         };
         context.records.add_vm(recorded.clone()).unwrap();
 
-        // The first interrupt
         let shutdown = watch::Sender::new(false);
         let started = Instant::now();
         let interrupt = async {
@@ -2240,18 +2316,79 @@ mod tests {
             shutdown.send_replace(true);
         };
         let (result, ()) = tokio::join!(clean_up_at_start(&context, &shutdown), interrupt);
+
         assert_that!(result, err(matches_pattern!(UpError::CleanupInterrupted)));
         assert_eq!(started.elapsed(), Duration::from_secs(1));
-
-        // No interrupt
-        let started = Instant::now();
-        let result = clean_up_at_start(&context, &watch::Sender::new(false)).await;
-        assert_that!(result, err(matches_pattern!(UpError::CleanupTimedOut)));
-        assert_eq!(started.elapsed(), STARTUP_CLEANUP_BUDGET);
-
         // The recorded VM was deleted, and only its record is gone.
         let reloaded = Records::load(directory.path()).unwrap();
         assert_that!(reloaded.vms(), is_empty());
         assert_that!(reloaded.locations(), elements_are![eq(&location())]);
+    }
+
+    /// Registrations whose deletion stalls keep the startup from admitting anything once the
+    /// startup budget is spent, although every VM was dealt with.
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_registration_cleanup_fails_the_startup() {
+        let directory = tempfile::tempdir().unwrap();
+        // A server that takes every connection and never answers
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut connections = Vec::new();
+            while let Ok((connection, _)) = listener.accept().await {
+                connections.push(connection);
+            }
+        });
+        let github = GitHub::with_api(&api, "token".to_owned()).unwrap();
+        let context = context(FakeProvider::default(), github, directory.path());
+        // Each request ends at the client's own timeouts at the latest, so enough of them
+        // outlast the budget.
+        for index in 0..10 {
+            context
+                .records
+                .add_registration(registration(&format!("gh-runner-{index}"), index))
+                .unwrap();
+        }
+
+        let started = Instant::now();
+        let result = clean_up_at_start(&context, &watch::Sender::new(false)).await;
+
+        assert_that!(result, err(matches_pattern!(UpError::CleanupTimedOut)));
+        assert_eq!(started.elapsed(), STARTUP_CLEANUP_BUDGET);
+    }
+
+    /// One location whose listing hangs holds up no other: the VM of a location that lists is
+    /// deleted at once, and the pass ends with its budget.
+    #[tokio::test(start_paused = true)]
+    async fn a_hung_location_holds_up_no_other() {
+        let directory = tempfile::tempdir().unwrap();
+        let hung = LocationRecord {
+            provider: ProviderKind::Incus,
+            location: Location::new("hung".to_owned()),
+        };
+        let fake = FakeProvider {
+            hang_inventory_in: Some(hung.location.clone()),
+            ..FakeProvider::default()
+        };
+        let context = context(fake.clone(), unused_github(), directory.path());
+        // The hung location comes first.
+        context.records.add_location(&hung).unwrap();
+        let name = left_vm(&context, &fake);
+
+        let started = Instant::now();
+        let deadline = started + RECONCILE_INTERVAL;
+        let sweeping = sweep::sweep(&context, deadline, &|_: &str| false);
+        let watching = async {
+            while fake.has(&name) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            started.elapsed()
+        };
+        let (swept, deleted_after) = tokio::join!(sweeping, watching);
+
+        assert!(deleted_after < Duration::from_secs(1), "{deleted_after:?}");
+        assert_eq!(started.elapsed(), RECONCILE_INTERVAL);
+        assert!(swept[1].shows_gone(&location(), &name));
+        assert!(!swept[0].shows_gone(&hung, &name));
     }
 }

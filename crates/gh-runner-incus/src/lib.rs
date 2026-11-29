@@ -4,8 +4,9 @@
 //! when the job ends.
 //! It drives incus through the `incus` command line with `--format json`, so it uses the user's
 //! incus remotes, projects and permissions.
-//! A VM's location is the default remote and its current project when the VM is located, and
-//! the configured storage pool, written as `<remote>:<project>` or `<remote>:<project>/<pool>`.
+//! A VM's location is the default remote and its current project when `gh-runner up` starts,
+//! written as `<remote>:<project>`; the configured storage pool only decides where `incus init`
+//! puts a VM's disk.
 //! Every command names that remote and project, so switching either later does not lose a VM.
 
 use gh_runner_core::provider::{
@@ -83,7 +84,7 @@ pub enum IncusError {
         name: String,
     },
     /// A location is not one this provider wrote.
-    #[error("{location} is not an incus location of the form <remote>:<project>[/<pool>]")]
+    #[error("{location} is not an incus location of the form <remote>:<project>")]
     Location {
         /// The location.
         location: String,
@@ -123,9 +124,11 @@ pub enum IncusError {
 }
 
 impl Provider for Incus {
+    /// Returns the default remote and its current project; the storage pool `configured`
+    /// names is no part of it.
     fn locate<'a>(
         &'a self,
-        configured: Option<&'a str>,
+        _configured: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Location, ProviderError>> {
         Box::pin(async move {
             let remote = current(&["remote", "get-default"]).await?;
@@ -133,7 +136,6 @@ impl Provider for Incus {
             let place = Place {
                 remote: &remote,
                 project: &project,
-                pool: configured,
             };
             Ok(place.location())
         })
@@ -147,8 +149,8 @@ impl Provider for Incus {
         })
     }
 
-    /// Lists the VM instances of the location's remote and project, on its storage pool when
-    /// it names one, whose own config carries the marker for their name.
+    /// Lists the VM instances of the location's remote and project whose own config carries
+    /// the marker for their name.
     fn inventory<'a>(
         &'a self,
         location: &'a Location,
@@ -168,7 +170,7 @@ impl Provider for Incus {
             let instances: Vec<Instance> = parse(&command, &read(&command).await?)?;
             Ok(instances
                 .into_iter()
-                .filter(|instance| instance.is_owned_by(owner, place.pool))
+                .filter(|instance| instance.is_owned_by(owner))
                 .map(|instance| instance.name)
                 .collect())
         })
@@ -195,8 +197,7 @@ impl Provider for Incus {
                 Err(IncusError::Missing { .. }) => return Ok(()),
                 Err(err) => return Err(err.into()),
             }
-            let target = place.instance(name);
-            match incus(&["delete", "--force", &target, "--project", place.project]).await {
+            match delete(&place, name).await {
                 Ok(_) => Ok(()),
                 Err(IncusError::Failed { stderr, .. }) if stderr.contains("Instance not found") => {
                     Ok(())
@@ -207,48 +208,31 @@ impl Provider for Incus {
     }
 }
 
-/// An incus location: a remote, a project in it, and the storage pool, if one is configured.
+/// An incus location: a remote and a project in it.
 #[derive(Debug, PartialEq, Eq)]
 struct Place<'a> {
     remote: &'a str,
     project: &'a str,
-    pool: Option<&'a str>,
 }
 
 impl<'a> Place<'a> {
     /// Reads `location`, as [`Place::location`] wrote it.
     ///
-    /// incus allows no `:` in a remote's name and no `/` in a project's, so the first of each
-    /// ends the part before it.
+    /// incus allows no `:` in a remote's name, so the first one ends it.
     fn parse(location: &'a Location) -> Result<Self, IncusError> {
-        let invalid = || IncusError::Location {
-            location: location.to_string(),
-        };
-        let (remote, rest) = location.as_str().split_once(':').ok_or_else(invalid)?;
-        let (project, pool) = match rest.split_once('/') {
-            Some((project, pool)) => (project, Some(pool)),
-            None => (rest, None),
-        };
-        if remote.is_empty() || project.is_empty() || pool.is_some_and(str::is_empty) {
-            return Err(invalid());
+        match location.as_str().split_once(':') {
+            Some((remote, project)) if !remote.is_empty() && !project.is_empty() => {
+                Ok(Self { remote, project })
+            }
+            _ => Err(IncusError::Location {
+                location: location.to_string(),
+            }),
         }
-        Ok(Self {
-            remote,
-            project,
-            pool,
-        })
     }
 
     fn location(&self) -> Location {
-        let Self {
-            remote,
-            project,
-            pool,
-        } = self;
-        Location::new(match pool {
-            Some(pool) => format!("{remote}:{project}/{pool}"),
-            None => format!("{remote}:{project}"),
-        })
+        let Self { remote, project } = self;
+        Location::new(format!("{remote}:{project}"))
     }
 
     /// Returns how commands name the instance or network `name` on the remote.
@@ -295,7 +279,7 @@ async fn launch(vm: &VmSpec) -> Result<Vm, IncusError> {
         "-c",
         &marker,
     ];
-    if let Some(pool) = place.pool {
+    if let Some(pool) = &vm.configured {
         init.extend(["-s", pool]);
     }
     let root = vm
@@ -375,6 +359,18 @@ async fn incus(args: &[&str]) -> Result<String, IncusError> {
     let mut command = command();
     command.args(args);
     finish(command.output().await, args)
+}
+
+/// Force-deletes the instance `name` in `place`.
+///
+/// Dropping the call stops the command, unlike [`incus`]: a deletion cut short is safe, and the
+/// next pass repeats it.
+async fn delete(place: &Place<'_>, name: &str) -> Result<String, IncusError> {
+    let target = place.instance(name);
+    let args = ["delete", "--force", &target, "--project", place.project];
+    let mut command = command();
+    command.args(args).kill_on_drop(true);
+    finish(command.output().await, &args)
 }
 
 /// Runs `incus` with `args`, which only read, and returns its standard output, stopping it
@@ -481,12 +477,10 @@ struct Nic {
 }
 
 impl Instance {
-    /// Returns whether the instance is a VM of `owner` on `pool`, when one is given: its name
-    /// has the owner's shape, and its own config marks it with that name.
-    fn is_owned_by(&self, owner: &Owner, pool: Option<&str>) -> bool {
-        self.kind == "virtual-machine"
-            && self.is_claimed(Claim::Owner(owner))
-            && pool.is_none_or(|pool| self.root_pool() == Some(pool))
+    /// Returns whether the instance is a VM of `owner`: its name has the owner's shape, and
+    /// its own config marks it with that name.
+    fn is_owned_by(&self, owner: &Owner) -> bool {
+        self.kind == "virtual-machine" && self.is_claimed(Claim::Owner(owner))
     }
 
     /// Returns whether `claim` holds: the instance's own config carries the marker for its
@@ -497,16 +491,6 @@ impl Instance {
             Claim::Owner(owner) => owner.owns(&self.name) && marker == Some(self.name.as_str()),
             Claim::Record => marker == Some(RECORDED_MARKER),
         }
-    }
-
-    /// Returns the storage pool of the root disk, the disk device mounted at `/`.
-    fn root_pool(&self) -> Option<&str> {
-        self.expanded_devices.values().find_map(|config| {
-            let disk = config.get("type").map(String::as_str) == Some("disk")
-                && config.get("path").map(String::as_str) == Some("/");
-            disk.then(|| config.get("pool").map(String::as_str))
-                .flatten()
-        })
     }
 
     /// Returns the first network interface device, with the MAC address it has: the one
@@ -702,22 +686,17 @@ mod tests {
         assert_eq!(instance.arch().unwrap(), Arch::Arm64);
     }
 
-    /// A location names the remote and the project, and the storage pool when one is
-    /// configured, and reads back as written.
+    /// A location names the remote and the project, and reads back as written.
     #[test]
-    fn locations_name_remote_project_and_pool() {
+    fn locations_name_remote_and_project() {
         let place = Place {
             remote: "local",
             project: "default",
-            pool: Some("fast:pool"),
         };
         let location = place.location();
-        assert_eq!(location.as_str(), "local:default/fast:pool");
+        assert_eq!(location.as_str(), "local:default");
         assert_eq!(Place::parse(&location).unwrap(), place);
-
-        let without_pool = Location::new("remote:project".to_owned());
-        assert_eq!(Place::parse(&without_pool).unwrap().pool, None);
-        for invalid in ["default", ":project", "remote:", "remote:project/"] {
+        for invalid in ["default", ":project", "remote:"] {
             assert!(
                 Place::parse(&Location::new(invalid.to_owned())).is_err(),
                 "{invalid}"
@@ -726,8 +705,8 @@ mod tests {
     }
 
     /// An instance as `incus list` describes it, named `name`, of `kind`, with `config` as
-    /// its own config, `expanded` as its expanded config, and its root disk on `pool`.
-    fn listed(name: &str, kind: &str, config: &str, expanded: &str, pool: &str) -> Instance {
+    /// its own config and `expanded` as its expanded config.
+    fn listed(name: &str, kind: &str, config: &str, expanded: &str) -> Instance {
         serde_json::from_str(&format!(
             r#"{{
                 "name": "{name}",
@@ -735,7 +714,7 @@ mod tests {
                 "architecture": "x86_64",
                 "config": {config},
                 "expanded_config": {expanded},
-                "expanded_devices": {{"root": {{"path": "/", "pool": "{pool}", "type": "disk"}}}},
+                "expanded_devices": {{}},
                 "state": null
             }}"#
         ))
@@ -743,56 +722,46 @@ mod tests {
     }
 
     /// Only a VM whose own config marks it with its own name, which has the owner's shape,
-    /// on the location's pool counts as the owner's.
+    /// counts as the owner's.
     #[test]
     fn only_the_owners_marked_vms_are_listed() {
         let owner = Owner::parse("abc123").unwrap();
         let name = "gh-runner-host-small-2c-2g-abc123x9y8z7";
         let marked = format!(r#"{{"user.gh-runner": "{name}"}}"#);
 
-        // The owner's VM, on the pool and without a pool to check
-        let vm = listed(name, "virtual-machine", &marked, "{}", "gh-runner");
-        assert!(vm.is_owned_by(&owner, Some("gh-runner")));
-        assert!(vm.is_owned_by(&owner, None));
+        // The owner's VM
+        let vm = listed(name, "virtual-machine", &marked, "{}");
+        assert!(vm.is_owned_by(&owner));
         assert!(vm.is_claimed(Claim::Owner(&owner)));
 
-        // On another pool, as a container, or for another owner
-        assert!(!vm.is_owned_by(&owner, Some("default")));
-        let container = listed(name, "container", &marked, "{}", "gh-runner");
-        assert!(!container.is_owned_by(&owner, None));
-        assert!(!vm.is_owned_by(&Owner::parse("zzz999").unwrap(), None));
+        // A container, or another owner's
+        let container = listed(name, "container", &marked, "{}");
+        assert!(!container.is_owned_by(&owner));
+        assert!(!vm.is_owned_by(&Owner::parse("zzz999").unwrap()));
 
         // A copy under another name keeps the marker of the original.
         let copy = "gh-runner-host-small-2c-2g-abc123aaaaaa";
-        let copied = listed(copy, "virtual-machine", &marked, "{}", "gh-runner");
-        assert!(!copied.is_owned_by(&owner, None));
+        let copied = listed(copy, "virtual-machine", &marked, "{}");
+        assert!(!copied.is_owned_by(&owner));
         assert!(!copied.is_claimed(Claim::Owner(&owner)));
 
         // A profile cannot confer the marker.
-        let from_profile = listed(name, "virtual-machine", "{}", &marked, "gh-runner");
-        assert!(!from_profile.is_owned_by(&owner, None));
+        let from_profile = listed(name, "virtual-machine", "{}", &marked);
+        assert!(!from_profile.is_owned_by(&owner));
 
         // A user's VM with a similar name, the base image's build VM, and a VM of gh-runner 0.1
+        let recorded_marker = r#"{"user.gh-runner": "1"}"#;
         for (other, config) in [
             ("gh-runner-host-small-2c-2g-mine", "{}"),
             ("gh-runner-build-ubuntu22", "{}"),
-            (
-                "gh-runner-host-small-2c-2g-abc123x9y8z7",
-                r#"{"user.gh-runner": "1"}"#,
-            ),
+            (name, recorded_marker),
         ] {
-            let vm = listed(other, "virtual-machine", config, "{}", "gh-runner");
-            assert!(!vm.is_owned_by(&owner, None), "{other} {config}");
+            let vm = listed(other, "virtual-machine", config, "{}");
+            assert!(!vm.is_owned_by(&owner), "{other} {config}");
         }
 
         // The VM of gh-runner 0.1 is claimed by its record alone.
-        let recorded = listed(
-            name,
-            "virtual-machine",
-            r#"{"user.gh-runner": "1"}"#,
-            "{}",
-            "p",
-        );
+        let recorded = listed(name, "virtual-machine", recorded_marker, "{}");
         assert!(recorded.is_claimed(Claim::Record));
         assert!(!vm.is_claimed(Claim::Record));
     }
@@ -818,6 +787,7 @@ mod tests {
             memory: "2GiB".parse().unwrap(),
             disk: Some("12GiB".parse().unwrap()),
             location: location.clone(),
+            configured: None,
         };
         let launched = Incus.launch(&spec).await;
         let lease = match &launched {

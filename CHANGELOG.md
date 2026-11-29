@@ -3,9 +3,9 @@
 ## Unreleased
 
 - `gh-runner up` finds the VMs it left behind, also one whose creation finished after it stopped,
-  in every incus remote, project and storage pool and every tart home it used, and deletes them
-  at startup within two minutes, every five minutes while it serves, and when it stops; the first
-  Ctrl-C ends the startup cleanup, and a location it cannot list keeps it from starting.
+  in every incus remote and project and every tart home it used, and deletes them at startup
+  within two minutes, every five minutes while it serves, and when it stops; the first Ctrl-C
+  ends the startup cleanup, and a location it cannot list is reported and tried again.
   VM names end in an id of the installation, kept in the file `owner` of the data directory, and
   incus VMs carry their own name in `user.gh-runner` instead of `1`.
 

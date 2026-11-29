@@ -8,123 +8,140 @@ use crate::error_chain;
 use crate::provider::Claim;
 use crate::records::{LocationRecord, VmRecord};
 use crate::runner::{self, Context};
+use std::future::Future;
+use std::pin::Pin;
+use std::task::Poll;
+use tokio::time::Instant;
 
-/// This installation's VMs as a pass found them in one location.
-struct Found {
+/// What a pass found and did in one location.
+pub(crate) struct Swept {
     location: LocationRecord,
-    /// The VMs' names, or `None` when the location could not be listed.
-    vms: Option<Vec<String>>,
+    /// What the listing returned and what was deleted, or `None` when the location could not
+    /// be listed by the deadline.
+    listed: Option<Listed>,
 }
 
-/// This installation's VMs as a pass found them in every recorded location.
-pub(crate) struct Inventory {
-    found: Vec<Found>,
+/// The VMs a successful listing returned, and those of them a pass deleted.
+struct Listed {
+    /// Every VM listed, those a runner task protected included.
+    vms: Vec<String>,
+    deleted: Vec<String>,
 }
 
-impl Inventory {
-    /// Lists this installation's VMs in every recorded location, and reports each location
-    /// that cannot be listed.
-    pub(crate) async fn list(context: &Context) -> Self {
-        let mut found = Vec::new();
-        for location in context.records.locations() {
-            let provider = context.providers.get(location.provider);
-            let vms = match provider.inventory(&location.location, &context.owner).await {
-                Ok(vms) => Some(vms),
-                Err(err) => {
-                    context.reporter.eprint(format!(
-                        "listing the {} VMs in {} failed: {}",
-                        location.provider,
-                        location.location,
-                        error_chain(err.as_ref())
-                    ));
-                    None
-                }
-            };
-            found.push(Found { location, vms });
-        }
-        Self { found }
-    }
-
-    /// Returns an inventory of every recorded location that lists nothing, as a pass that was
-    /// cut short knows nothing.
-    pub(crate) fn unknown(context: &Context) -> Self {
-        let found = context
-            .records
-            .locations()
-            .into_iter()
-            .map(|location| Found {
-                location,
-                vms: None,
+impl Swept {
+    /// Returns whether this pass shows the VM `name` in `location` gone: the location was
+    /// listed, and the listing did not hold the VM or the pass deleted it.
+    pub(crate) fn shows_gone(&self, location: &LocationRecord, name: &str) -> bool {
+        self.location == *location
+            && self.listed.as_ref().is_some_and(|Listed { vms, deleted }| {
+                !vms.iter().any(|vm| vm == name) || deleted.iter().any(|vm| vm == name)
             })
-            .collect();
-        Self { found }
     }
 
-    /// Keeps only the VMs whose names `eligible` accepts.
-    pub(crate) fn retain(&mut self, eligible: impl Fn(&str) -> bool) {
-        for vms in self.found.iter_mut().filter_map(|found| found.vms.as_mut()) {
-            vms.retain(|name| eligible(name));
-        }
-    }
-
-    /// Deletes every VM listed, one at a time, and returns what is left: the VMs whose
-    /// deletion failed, and the locations that could not be listed.
-    pub(crate) async fn delete(mut self, context: &Context) -> Self {
-        for Found { location, vms } in &mut self.found {
-            let Some(vms) = vms else {
-                continue;
-            };
-            let mut left = Vec::new();
-            for name in vms.drain(..) {
-                if !runner::delete_vm(context, location, &name).await {
-                    left.push(name);
-                }
-            }
-            *vms = left;
-        }
-        self
-    }
-
-    /// Returns whether the VM `name` is gone: every location was listed, and none holds it.
-    ///
-    /// Every location counts, as names are unique to this installation, so one location
-    /// listing the VM is enough for it to exist.
-    pub(crate) fn is_gone(&self, name: &str) -> bool {
-        self.found.iter().all(|found| {
-            found
-                .vms
-                .as_ref()
-                .is_some_and(|vms| !vms.iter().any(|vm| vm == name))
-        })
-    }
-
-    /// Returns the names of the VMs listed.
-    pub(crate) fn names(&self) -> Vec<String> {
-        self.found
+    /// Returns the VMs listed and not deleted.
+    fn left(&self) -> impl Iterator<Item = &String> {
+        self.listed
             .iter()
-            .filter_map(|found| found.vms.as_ref())
-            .flatten()
-            .cloned()
-            .collect()
+            .flat_map(|Listed { vms, deleted }| vms.iter().filter(|vm| !deleted.contains(vm)))
     }
+}
 
-    /// Returns one line for each VM listed and each location that could not be listed.
-    pub(crate) fn describe(&self) -> Vec<String> {
-        let mut lines = Vec::new();
-        for Found { location, vms } in &self.found {
-            let LocationRecord { provider, location } = location;
-            match vms {
-                Some(vms) => {
-                    lines.extend(
-                        vms.iter()
-                            .map(|name| format!("{provider} VM {name} in {location}")),
-                    );
-                }
-                None => lines.push(format!("the {provider} VMs in {location}, not listed")),
-            }
+/// Lists this installation's VMs in every recorded location and deletes each one `protected`
+/// does not accept, all locations at once and every VM of a location at once, and returns
+/// once each is done or `deadline` has passed.
+///
+/// A location's VMs are deleted as soon as its own listing returns, so a location that hangs
+/// holds up no other.
+/// `protected` decides once a listing returned, so it sees the runner tasks of that moment.
+/// Each location that cannot be listed, and each VM that cannot be deleted, is reported.
+pub(crate) async fn sweep(
+    context: &Context,
+    deadline: Instant,
+    protected: &(impl Fn(&str) -> bool + Sync),
+) -> Vec<Swept> {
+    let locations = context.records.locations();
+    join_all(
+        locations
+            .into_iter()
+            .map(|location| sweep_location(context, location, deadline, protected)),
+    )
+    .await
+}
+
+async fn sweep_location(
+    context: &Context,
+    location: LocationRecord,
+    deadline: Instant,
+    protected: &(impl Fn(&str) -> bool + Sync),
+) -> Swept {
+    let reporter = &context.reporter;
+    let provider = context.providers.get(location.provider);
+    let listing = tokio::time::timeout_at(
+        deadline,
+        provider.inventory(&location.location, &context.owner),
+    )
+    .await;
+    let vms = match listing {
+        Ok(Ok(vms)) => vms,
+        Ok(Err(err)) => {
+            reporter.eprint(format!(
+                "listing the {} VMs in {} failed: {}",
+                location.provider,
+                location.location,
+                error_chain(err.as_ref())
+            ));
+            return Swept {
+                location,
+                listed: None,
+            };
         }
-        lines
+        Err(_) => {
+            reporter.eprint(format!(
+                "listing the {} VMs in {} did not finish in time",
+                location.provider, location.location
+            ));
+            return Swept {
+                location,
+                listed: None,
+            };
+        }
+    };
+
+    let eligible = vms.iter().filter(|name| !protected(name));
+    // Each deletion returns the name of the VM it deleted.
+    let deletions = eligible.map(|name| async {
+        let deletion = runner::delete_vm(context, &location, name);
+        let Ok(deleted) = tokio::time::timeout_at(deadline, deletion).await else {
+            reporter.vm_eprint(name, "deleting the VM did not finish in time");
+            return None;
+        };
+        deleted.then(|| name.clone())
+    });
+    let deleted = join_all(deletions).await.into_iter().flatten().collect();
+    Swept {
+        location,
+        listed: Some(Listed { vms, deleted }),
     }
+}
+
+/// Returns the names of the VMs `swept` listed and did not delete.
+pub(crate) fn left_names(swept: &[Swept]) -> Vec<String> {
+    swept.iter().flat_map(Swept::left).cloned().collect()
+}
+
+/// Returns one line for each VM `swept` listed and did not delete.
+///
+/// A location that could not be listed is reported by [`sweep`] and left to the next pass.
+pub(crate) fn describe(swept: &[Swept]) -> Vec<String> {
+    swept
+        .iter()
+        .flat_map(|swept| {
+            let LocationRecord { provider, location } = &swept.location;
+            swept
+                .left()
+                .map(move |name| format!("{provider} VM {name} in {location}"))
+        })
+        .collect()
 }
 
 /// Deletes the VM a record of gh-runner 0.1 names, where the record says, and drops the record
@@ -153,4 +170,42 @@ pub(crate) async fn delete_recorded(context: &Context, vm: &VmRecord) -> bool {
     }
     reporter.vm_print(name, "VM deleted");
     true
+}
+
+/// A future of [`join_all`], running or done.
+enum Slot<F: Future> {
+    Running(Pin<Box<F>>),
+    Done(F::Output),
+}
+
+/// Runs every future of `futures` at once and returns their outputs in the same order.
+async fn join_all<F: Future>(futures: impl IntoIterator<Item = F>) -> Vec<F::Output> {
+    let mut slots: Vec<Slot<F>> = futures
+        .into_iter()
+        .map(|future| Slot::Running(Box::pin(future)))
+        .collect();
+    std::future::poll_fn(|context| {
+        let mut running = false;
+        for slot in &mut slots {
+            if let Slot::Running(future) = slot {
+                match future.as_mut().poll(context) {
+                    Poll::Ready(output) => *slot = Slot::Done(output),
+                    Poll::Pending => running = true,
+                }
+            }
+        }
+        if running {
+            Poll::Pending
+        } else {
+            Poll::Ready(())
+        }
+    })
+    .await;
+    slots
+        .into_iter()
+        .filter_map(|slot| match slot {
+            Slot::Done(output) => Some(output),
+            Slot::Running(_) => None,
+        })
+        .collect()
 }

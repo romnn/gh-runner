@@ -42,14 +42,20 @@ pub struct Tart {
     reporter: Arc<Reporter>,
 }
 
+/// A VM of this provider, from the start of its launch until it is known to be gone.
 #[derive(Debug)]
 struct RunningVm {
+    /// The tart home the VM is in.
+    home: String,
     /// The `tart run` process, which hosts the VM until it exits; `None` before the VM runs
     /// and once it is stopped.
     run: Option<Child>,
+    /// Whether its deletion was tried, which ends its launch, so that its absence from a
+    /// listing of its home shows it gone.
+    deleting: bool,
     #[expect(
         dead_code,
-        reason = "held for its drop, which frees the VM's slot once the VM is deleted"
+        reason = "held for its drop, which frees the VM's slot once the VM is gone"
     )]
     permit: OwnedSemaphorePermit,
 }
@@ -157,6 +163,9 @@ impl Provider for Tart {
 
     /// Lists the local VMs in the home whose names have the owner's shape, after checking that
     /// the home holds a directory of VMs, so an unmounted disk does not look empty.
+    ///
+    /// A VM whose deletion failed and that the listing no longer shows frees its slot, as no
+    /// later deletion will.
     fn inventory<'a>(
         &'a self,
         location: &'a Location,
@@ -165,15 +174,21 @@ impl Provider for Tart {
         Box::pin(async move {
             let home = location.as_str();
             let vms = Path::new(home).join("vms");
-            if !vms.is_dir() {
+            let is_home = tokio::fs::metadata(&vms)
+                .await
+                .is_ok_and(|metadata| metadata.is_dir());
+            if !is_home {
                 return Err(TartError::NoVms { home: home.into() }.into());
             }
-            let listed = tart(home, &["list", "--format", "json"]).await?;
-            Ok(owned(&listed, owner)?)
+            let listed = tart(home, &["list", "--source", "local", "--format", "json"]).await?;
+            let local = local_vms(&listed)?;
+            free_vanished(&mut self.vms.lock(), home, &local);
+            Ok(local.into_iter().filter(|name| owner.owns(name)).collect())
         })
     }
 
-    /// Stops and deletes the VM, and frees its slot only once it is deleted.
+    /// Stops and deletes the VM, and frees its slot once it is deleted, or once a listing of its
+    /// home no longer shows it.
     fn destroy<'a>(
         &'a self,
         name: &'a str,
@@ -190,11 +205,10 @@ impl Provider for Tart {
                 .into());
             }
             let location = location.as_str();
-            let run = self
-                .vms
-                .lock()
-                .get_mut(name)
-                .and_then(|running| running.run.take());
+            let run = self.vms.lock().get_mut(name).and_then(|running| {
+                running.deleting = true;
+                running.run.take()
+            });
             if let Some(mut run) = run {
                 if let Err(err) = run.kill().await {
                     self.reporter
@@ -228,9 +242,13 @@ impl Tart {
         let home = vm.location.as_str();
         // The VM holds a slot until it is deleted, even when the launch fails from here on;
         // `tart clone` can create the VM and still fail.
-        self.vms
-            .lock()
-            .insert(name.to_owned(), RunningVm { run: None, permit });
+        let running = RunningVm {
+            home: home.to_owned(),
+            run: None,
+            deleting: false,
+            permit,
+        };
+        self.vms.lock().insert(name.to_owned(), running);
         tart(home, &["clone", &vm.image, name])
             .await
             .map_err(other)?;
@@ -334,22 +352,20 @@ async fn forward_stderr(
 /// A VM as `tart list --format json` describes it.
 #[derive(Debug, Deserialize)]
 struct Listed {
-    /// `local` for a VM in the home's `vms` directory, `OCI` for a pulled image.
-    #[serde(rename = "Source")]
-    source: String,
     #[serde(rename = "Name")]
     name: String,
 }
 
-/// Returns the local VMs in `listed`, the output of `tart list --format json`, whose names
-/// have `owner`'s shape.
-fn owned(listed: &str, owner: &Owner) -> Result<Vec<String>, TartError> {
+/// Returns the names in `listed`, the output of `tart list --source local --format json`.
+fn local_vms(listed: &str) -> Result<Vec<String>, TartError> {
     let listed: Vec<Listed> = serde_json::from_str(listed).map_err(TartError::Json)?;
-    Ok(listed
-        .into_iter()
-        .filter(|vm| vm.source == "local" && owner.owns(&vm.name))
-        .map(|vm| vm.name)
-        .collect())
+    Ok(listed.into_iter().map(|vm| vm.name).collect())
+}
+
+/// Drops each VM of `vms` in `home` whose deletion was tried and that `local`, the local VMs
+/// a listing of `home` found, does not hold, which frees its slot.
+fn free_vanished(vms: &mut HashMap<String, RunningVm>, home: &str, local: &[String]) {
+    vms.retain(|name, vm| !(vm.deleting && vm.home == home && !local.contains(name)));
 }
 
 /// Returns whether tart refused because the VM does not exist.
@@ -394,25 +410,55 @@ async fn tart(home: &str, args: &[&str]) -> Result<String, TartError> {
 
 #[cfg(test)]
 mod tests {
-    use super::owned;
+    use super::{RunningVm, free_vanished, local_vms};
     use gh_runner_core::provider::Owner;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use tokio::sync::Semaphore;
 
-    /// Only the local VMs with the owner's name shape are the owner's: not a pulled image, a
+    /// The listing's names, of which only those with the owner's shape are the owner's: not a
     /// user's VM with a similar name, the base image or its build VM, nor another owner's VM.
     #[test]
-    fn only_the_owners_local_vms_are_listed() {
+    fn only_the_owners_vms_are_listed() {
         let owner = Owner::parse("abc123").unwrap();
         let listed = r#"[
             {"Source": "local", "Name": "gh-runner-mac-macos-sequoia-4c-8g-abc123x9y8z7", "Running": false},
-            {"Source": "OCI", "Name": "gh-runner-mac-macos-sequoia-4c-8g-abc123aaaaaa", "Running": false},
             {"Source": "local", "Name": "gh-runner-mac-macos-sequoia-4c-8g-mine", "Running": true},
             {"Source": "local", "Name": "gh-runner-macos-sequoia", "Running": false},
             {"Source": "local", "Name": "gh-runner-build-macos-sequoia", "Running": false},
             {"Source": "local", "Name": "gh-runner-mac-macos-sequoia-4c-8g-zzz999x9y8z7", "Running": false}
         ]"#;
-        assert_eq!(
-            owned(listed, &owner).unwrap(),
-            ["gh-runner-mac-macos-sequoia-4c-8g-abc123x9y8z7"]
-        );
+        let theirs: Vec<String> = local_vms(listed)
+            .unwrap()
+            .into_iter()
+            .filter(|name| owner.owns(name))
+            .collect();
+        assert_eq!(theirs, ["gh-runner-mac-macos-sequoia-4c-8g-abc123x9y8z7"]);
+    }
+
+    /// A VM whose deletion failed frees its slot once a listing of its home no longer shows
+    /// it, while a VM still launching, a VM still listed and a VM in another home keep theirs.
+    #[test]
+    fn a_vanished_vm_frees_its_slot() {
+        let permits = Arc::new(Semaphore::new(4));
+        let vm = |home: &str, deleting| RunningVm {
+            home: home.to_owned(),
+            run: None,
+            deleting,
+            permit: Arc::clone(&permits).try_acquire_owned().unwrap(),
+        };
+        let mut vms = HashMap::from([
+            ("vanished".to_owned(), vm("/home", true)),
+            ("launching".to_owned(), vm("/home", false)),
+            ("listed".to_owned(), vm("/home", true)),
+            ("elsewhere".to_owned(), vm("/other", true)),
+        ]);
+
+        free_vanished(&mut vms, "/home", &["listed".to_owned()]);
+
+        let mut kept: Vec<&str> = vms.keys().map(String::as_str).collect();
+        kept.sort_unstable();
+        assert_eq!(kept, ["elsewhere", "launching", "listed"]);
+        assert_eq!(permits.available_permits(), 1);
     }
 }

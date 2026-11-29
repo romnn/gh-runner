@@ -18,10 +18,10 @@ pub type ProviderError = Box<dyn Error + Send + Sync>;
 /// Creates and deletes the VMs that run jobs.
 pub trait Provider: Send + Sync {
     /// Resolves `configured`, the config's place for VMs or `None` for the provider's default,
-    /// to the exact [`Location`] a launch creates its VM in.
+    /// to the exact [`Location`] whose VMs one [`Provider::inventory`] lists.
     ///
-    /// The core records the location before it launches a VM there, and lists it for leftovers
-    /// on every later start.
+    /// `gh-runner up` locates each provider once, at its start, and records the location before
+    /// it launches a VM there; every later pass and start lists it for leftovers.
     ///
     /// # Errors
     ///
@@ -77,8 +77,8 @@ pub trait Provider: Send + Sync {
     ) -> BoxFuture<'a, Result<(), ProviderError>>;
 }
 
-/// Where a provider keeps VMs, resolved to an exact place such as an incus remote, project and
-/// storage pool, or tart's home.
+/// Where a provider keeps VMs, resolved to an exact place such as an incus remote and project,
+/// or tart's home.
 ///
 /// Only the provider that made it reads it; the core records it and shows it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -229,6 +229,9 @@ pub struct VmSpec {
     pub disk: Option<Size>,
     /// Where the provider creates the VM, as [`Provider::locate`] resolved it.
     pub location: Location,
+    /// The config's place for VMs that [`Provider::locate`] was given, such as an incus storage
+    /// pool, which a location need not include.
+    pub configured: Option<String>,
 }
 
 /// A running VM.

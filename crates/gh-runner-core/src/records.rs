@@ -291,11 +291,6 @@ impl Records {
         })
     }
 
-    /// Returns the records file.
-    pub(crate) fn path(&self) -> &Path {
-        &self.path
-    }
-
     pub(crate) fn vms(&self) -> Vec<VmRecord> {
         self.state.lock().vms.clone()
     }
