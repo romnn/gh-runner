@@ -6,6 +6,8 @@
 //! themes: green works, cyan starts, magenta winds down, red is a failure, and dim is
 //! secondary.
 //! A glyph backs up each phase's color.
+//! The accent, which no phase uses, fills the gauges and marks the selection, and a gauge
+//! turns yellow and then red as its budget runs low.
 
 use gh_runner_core::status::{Phase, QueueSnapshot, Snapshot, Stage, VmSnapshot, age};
 use gh_runner_core::{Level, Message};
@@ -33,6 +35,15 @@ const PHASE_WIDTH: u16 = 13;
 
 /// The width of a message's age, such as `1h52m`.
 const AGE_WIDTH: usize = 5;
+
+/// The color of the gauges and the selection: bright blue, which stands out against both the
+/// background and black text in common light and dark palettes, where plain blue is too dark
+/// on a black background and white text on blue too pale in some.
+const ACCENT: Color = Color::LightBlue;
+
+/// The percentages used at which a gauge turns yellow and red.
+const WARN_PERCENT: u128 = 75;
+const CRITICAL_PERCENT: u128 = 90;
 
 /// The space between two table columns.
 const COLUMN_SPACING: u16 = 2;
@@ -148,12 +159,14 @@ pub(crate) fn draw(frame: &mut Frame, shown: &Shown) {
         None => draw_events(frame, snapshot, since, messages),
     }
 
-    // A stale answer turns gray, so no color suggests a live state.
+    // A stale answer turns gray, so no color suggests a live state; the selection loses its
+    // background too, as dimmed text on it would be hard to read.
     if shown.failure.is_some() {
         frame.buffer_mut().set_style(
             body,
             Style::new()
                 .fg(Color::Reset)
+                .bg(Color::Reset)
                 .remove_modifier(Modifier::BOLD)
                 .add_modifier(Modifier::DIM),
         );
@@ -287,8 +300,8 @@ fn budgets_width(width: u16) -> u16 {
 }
 
 /// Draws the CPU and memory gauges, filled as far as the reservations hold the budgets, and
-/// the rate-limit gauge, filled as far as requests are used and showing those left, red while
-/// demand reads pause.
+/// the rate-limit gauge, filled as far as requests are used and showing those left, all red
+/// while demand reads pause, which the border then says until the reset.
 fn draw_budgets(frame: &mut Frame, snapshot: &Snapshot, area: Rect) {
     let mut gauges = vec![
         Gauge {
@@ -313,10 +326,14 @@ fn draw_budgets(frame: &mut Frame, snapshot: &Snapshot, area: Rect) {
     let mut block = panel(title("Budgets"));
     match snapshot.rate_limit {
         Some(rate_limit) => {
-            block = block.title_bottom(note(&format!(
-                "api resets in {}",
-                age(rate_limit.resets_in_secs)
-            )));
+            let resets = age(rate_limit.resets_in_secs);
+            block = block.title_bottom(if rate_limit.paused {
+                // The pause drops the dim of the border under it, as it is a problem.
+                let problem = bold().fg(Color::Red).remove_modifier(Modifier::DIM);
+                Line::styled(format!(" api paused for {resets} "), problem).right_aligned()
+            } else {
+                note(&format!("api resets in {resets}"))
+            });
             gauges.push(Gauge {
                 name: "api",
                 filled: rate_limit
@@ -361,7 +378,7 @@ struct Gauge {
     full: u64,
     /// The text after the bar, such as `8/16`.
     value: String,
-    /// The style of the filled part and of the value.
+    /// The style of the value and the filled part, over the colors of a budget running low.
     style: Style,
 }
 
@@ -377,13 +394,36 @@ impl Gauge {
                 u128::from(self.filled.min(self.full)) * bar as u128 / u128::from(self.full);
             usize::try_from(filled).unwrap_or(bar)
         };
+        let color = fill_color(self.filled, self.full);
+        let fill = Style::new().fg(color).patch(self.style);
+        // The value of a budget running low takes its color in bold, which stands out even
+        // where a light theme's yellow is dark.
+        let value = if color == ACCENT {
+            self.style
+        } else {
+            bold().fg(color).patch(self.style)
+        };
         Line::from(vec![
             Span::styled(format!("{} ", self.name), dim()),
-            Span::styled("━".repeat(filled), self.style),
+            Span::styled("━".repeat(filled), fill),
             Span::styled("─".repeat(bar - filled), dim()),
             Span::raw(" "),
-            Span::styled(format!("{:>value_width$}", self.value), self.style),
+            Span::styled(format!("{:>value_width$}", self.value), value),
         ])
+    }
+}
+
+/// Returns the color of a gauge filled `filled` of `full`: yellow from [`WARN_PERCENT`] used,
+/// red from [`CRITICAL_PERCENT`], and the accent below them or when `full` is 0.
+fn fill_color(filled: u64, full: u64) -> Color {
+    let used = u128::from(filled) * 100;
+    let full = u128::from(full);
+    if full == 0 || used < WARN_PERCENT * full {
+        ACCENT
+    } else if used < CRITICAL_PERCENT * full {
+        Color::Yellow
+    } else {
+        Color::Red
     }
 }
 
@@ -600,7 +640,9 @@ fn draw_vms(
     .block(block);
     frame.render_widget(table, area);
 
-    // The selected row is one reversed bar, which no color inside breaks up.
+    // The selected row is one bar of the accent, which no color inside breaks up.
+    // Its text is not bold, as terminals that draw bold in bright colors would turn the black
+    // text gray.
     if selected.is_some() {
         let y = inner.y + 1 + u16::try_from(position - offset).unwrap_or(0);
         let row = Rect {
@@ -611,9 +653,9 @@ fn draw_vms(
         frame.buffer_mut().set_style(
             row,
             Style::new()
-                .fg(Color::Reset)
-                .remove_modifier(Modifier::DIM)
-                .add_modifier(Modifier::REVERSED),
+                .fg(Color::Black)
+                .bg(ACCENT)
+                .remove_modifier(Modifier::BOLD | Modifier::DIM),
         );
     }
 }
@@ -750,8 +792,10 @@ struct Entry {
 /// it entered each phase, how its job ended, and its problems among the latest messages.
 fn draw_timeline(frame: &mut Frame, snapshot: &Snapshot, vm: &VmSnapshot, since: u64, area: Rect) {
     let place = vm.repository.as_deref().unwrap_or(EARLIER_RUN);
+    // The VM's name drops the dim of the border under it, so its accent matches the selection.
+    let name = bold().fg(ACCENT).remove_modifier(Modifier::DIM);
     let block = panel(Line::from(vec![
-        Span::styled(format!(" VM {} ", short_id(&vm.name)), bold()),
+        Span::styled(format!(" VM {} ", short_id(&vm.name)), name),
         Span::styled(format!("· {place} "), dim()),
     ]));
     let inner = block.inner(area);
@@ -830,7 +874,7 @@ fn truncate(text: &str, width: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Shown, draw};
+    use super::{ACCENT, Shown, draw, fill_color};
     use gh_runner_core::config::ProviderKind;
     use gh_runner_core::selection::Skipped;
     use gh_runner_core::status::{
@@ -1016,8 +1060,9 @@ mod tests {
         assert!(!text.contains("job build started"), "{text}");
     }
 
-    /// The selected VM's row is one reversed bar, and its timeline replaces the events: when
-    /// it entered each phase, and its problem.
+    /// The selected VM's row is one bar of the accent with black text, not bold, and its
+    /// timeline, titled in the accent, replaces the events: when it entered each phase, and its
+    /// problem.
     #[test]
     fn a_selected_vm_shows_its_timeline() {
         let snapshot = serving();
@@ -1029,9 +1074,14 @@ mod tests {
         let text = rows(&screen).join("\n");
 
         let (row, column) = find(&screen, "● build");
-        assert!(screen[(column, row)].modifier.contains(Modifier::REVERSED));
-        assert_eq!(screen[(column, row)].fg, Color::Reset);
+        let cell = &screen[(column, row)];
+        assert_eq!((cell.fg, cell.bg), (Color::Black, Color::LightBlue));
+        assert!(!cell.modifier.intersects(Modifier::BOLD | Modifier::DIM));
         assert!(text.contains("VM o19lm1qv · o/app"), "{text}");
+        let (row, column) = find(&screen, "VM o19lm1qv");
+        let title = &screen[(column, row)];
+        assert_eq!(title.fg, Color::LightBlue);
+        assert!(!title.modifier.contains(Modifier::DIM));
         assert!(!text.contains("serving o/app"), "{text}");
         for line in [
             "│    3m  ◐ admitted, launching",
@@ -1042,6 +1092,51 @@ mod tests {
             assert!(text.contains(line), "{line:?} in\n{text}");
         }
         assert!(text.contains("esc events"), "{text}");
+    }
+
+    /// A gauge fills in the accent, turns yellow at 75% used and red at 90%, its value in
+    /// bold with it, and turns red while demand reads pause, even with an unknown limit.
+    #[test]
+    fn a_gauge_turns_yellow_then_red_as_its_budget_runs_low() {
+        // The thresholds, and an unknown limit
+        assert_eq!(fill_color(74, 100), ACCENT);
+        assert_eq!(fill_color(75, 100), Color::Yellow);
+        assert_eq!(fill_color(89, 100), Color::Yellow);
+        assert_eq!(fill_color(90, 100), Color::Red);
+        assert_eq!(fill_color(0, 0), ACCENT);
+
+        // A quarter of the CPUs, 29 of 32 GiB, and 4000 of 5000 requests used
+        let mut snapshot = serving();
+        snapshot.reserved_cpus = 4;
+        snapshot.reserved_memory_bytes = 29 << 30;
+        snapshot.rate_limit.as_mut().unwrap().remaining = 1000;
+        let fill = |screen: &Buffer, name: &str| {
+            let (row, column) = find(screen, &format!("{name} ━"));
+            screen[(column + 4, row)].fg
+        };
+        // The color of a value and whether it is bold
+        let value = |screen: &Buffer, text: &str| {
+            let (row, column) = find(screen, text);
+            let cell = &screen[(column, row)];
+            (cell.fg, cell.modifier.contains(Modifier::BOLD))
+        };
+        let screen = drawn(&shown(&snapshot), 80, 24);
+        assert_eq!(fill(&screen, "cpu"), ACCENT);
+        assert_eq!(fill(&screen, "mem"), Color::Red);
+        assert_eq!(fill(&screen, "api"), Color::Yellow);
+        assert_eq!(value(&screen, "4/16"), (Color::Reset, false));
+        assert_eq!(value(&screen, "29/32 GiB"), (Color::Red, true));
+        assert_eq!(value(&screen, "1000 left"), (Color::Yellow, true));
+
+        // A pause, as at 500 requests left or fewer, shows the value and the border in red,
+        // even with an unknown limit, where no fill gives the color.
+        let rate_limit = snapshot.rate_limit.as_mut().unwrap();
+        rate_limit.limit = None;
+        rate_limit.remaining = 400;
+        rate_limit.paused = true;
+        let screen = drawn(&shown(&snapshot), 80, 24);
+        assert_eq!(value(&screen, "400 left"), (Color::Red, true));
+        assert_eq!(color(&screen, "api paused for 41m"), Color::Red);
     }
 
     /// A job that only the probe after its end saw shows how it ended, before the VM's
@@ -1130,6 +1225,16 @@ mod tests {
         assert_eq!(color(&screen, "no answer"), Color::Red);
         assert_eq!(color(&screen, "● build"), Color::Reset);
         assert!(rows(&screen).join("\n").contains("16s"));
+
+        // A selected VM's bar loses its background with its text color.
+        let stale_selected = Shown {
+            selected: Some(RUNNING),
+            ..stale
+        };
+        let screen = drawn(&stale_selected, 80, 24);
+        let (row, column) = find(&screen, "● build");
+        let cell = &screen[(column, row)];
+        assert_eq!((cell.fg, cell.bg), (Color::Reset, Color::Reset));
 
         let waiting = Shown {
             snapshot: None,
