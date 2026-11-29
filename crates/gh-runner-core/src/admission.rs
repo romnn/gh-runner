@@ -2,12 +2,12 @@
 //!
 //! [`Admission`] is the one owner of the budgets and of every runner's reservation.
 //! A runner reserves its CPUs, its memory and a slot on its route before its launch starts,
-//! and holds them until its runner task reports its VM gone, which is the one release.
+//! and holds them until its VM is gone.
 //! The reservations also name repositories the safety rule must check.
 //! Every decision comes from the complete read of one repository that just finished, and
 //! concerns that repository's routes only.
 
-use crate::config::{Config, RunnerKind, Size};
+use crate::config::{Config, RepositoryName, RunnerKind, Size};
 use crate::demand::{RepositoryDemand, Route};
 use crate::github::Repository;
 use crate::runner;
@@ -22,8 +22,6 @@ use tokio::time::Instant;
 pub(crate) struct RunnerId(u64);
 
 /// A runner admission started, with its reservation already held.
-///
-/// It moves into the runner task, which alone reports when the reservation ends.
 #[derive(Debug)]
 pub(crate) struct Admitted {
     pub(crate) id: RunnerId,
@@ -42,7 +40,7 @@ struct Reservation {
     /// The VM's name, the repository by the name it was admitted under, the phases it went
     /// through, the last `phase`, and its runner's job and how it ended, for the status.
     name: String,
-    repository: Repository,
+    repository: RepositoryName,
     phases: Vec<PhaseChange>,
     job: Option<String>,
     job_end: Option<JobEnd>,
@@ -107,7 +105,7 @@ impl Admission {
                         memory,
                         phase: Phase::Launching,
                         name: name.clone(),
-                        repository: demand.repository.clone(),
+                        repository: demand.repository.name.clone(),
                         phases: vec![PhaseChange {
                             phase: Phase::Launching,
                             at: Instant::now(),
@@ -217,7 +215,7 @@ impl Admission {
         }
     }
 
-    /// Frees a runner's reservation once its runner task reported its VM gone.
+    /// Frees a runner's reservation once its VM is gone.
     pub(crate) fn release(&mut self, id: RunnerId) {
         self.reservations.remove(&id);
     }
@@ -229,12 +227,13 @@ impl Admission {
 
     /// Returns the repository of every reservation, with the consent `config` gives its kind,
     /// for the safety rule.
-    ///
-    /// A reservation lasts while its VM may be there, also after a failed deletion, so such a
-    /// VM keeps its repository held.
     pub(crate) fn held<'a>(&'a self, config: &'a Config) -> impl Iterator<Item = Held> + 'a {
         self.reservations.values().map(|reservation| {
-            Held::task(config, &reservation.repository, &reservation.route.label)
+            let repository = Repository {
+                id: reservation.route.repository,
+                name: reservation.repository.clone(),
+            };
+            Held::task(config, &repository, &reservation.route.label)
         })
     }
 
@@ -244,7 +243,7 @@ impl Admission {
             .values()
             .map(|reservation| VmStatus {
                 name: reservation.name.clone(),
-                repository: Some(reservation.repository.name.clone()),
+                repository: Some(reservation.repository.clone()),
                 label: Some(reservation.route.label.clone()),
                 phase: reservation.phase,
                 phases: reservation.phases.clone(),

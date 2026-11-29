@@ -25,6 +25,8 @@ After each try at the VM, the task tries to delete the runner's registration, if
 recorded.
 The next try at the VM does not wait for that deletion, which a GitHub rate limit can delay
 for minutes; it is cut short, and its record stays for a later try.
+The deletion after the last try, the one that finds the VM gone or the one after a stop, runs
+to its end, which the drain bounds.
 
 The task sends `Event::VmGone` once its VM is deleted or absent, and at once when it launched
 none, as when a stop came first or the VM's record could not be written.

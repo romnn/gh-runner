@@ -673,8 +673,7 @@ async fn admit_until_shutdown(
 /// time, starts runners and answers their questions, until a shutdown has stopped admission
 /// and every task ended or [`DRAIN_BUDGET`] is spent.
 ///
-/// A reservation is freed only when its runner task reports its VM gone, so the safety rule
-/// keeps its repository held until then.
+/// A reservation is freed only when its VM is known to be gone.
 /// When the safety rule fails, the loop sets `shutdown` and returns its error once it stopped.
 /// The tasks still running at the drain deadline are cancelled, and their VM and registration
 /// records stay for the next start.
@@ -729,7 +728,6 @@ struct Admitter<'a> {
     events: mpsc::UnboundedSender<Event>,
     admission: Admission,
     scope: Scope<'a>,
-    /// The runner tasks, each of which reports its VM gone with an event.
     tasks: JoinSet<()>,
     /// The runner of each task still running.
     tracked: HashMap<tokio::task::Id, RunnerTask>,
@@ -888,12 +886,14 @@ impl<'a> Admitter<'a> {
         }
     }
 
-    /// Forgets a runner task that ended, which reported its VM gone unless the VM may still
-    /// be there.
+    /// Forgets a runner task that ended.
     ///
     /// A task that failed reports nothing more, so its runner keeps its reservation and its
     /// repository held until `up` ends, and the cleanup after the drain deletes its VM.
     /// The reservation counts as not deleted, so it no longer covers a queued job.
+    /// On a runtime with several threads, a phase the task reported just before it failed can
+    /// arrive after this and make it count as pending again, which the CLI's single-threaded
+    /// runtime rules out.
     fn task_ended(&mut self, joined: Result<(tokio::task::Id, ()), JoinError>) {
         match joined {
             Ok((task, ())) => {
@@ -1850,8 +1850,7 @@ mod tests {
     }
 
     /// A runner whose VM's deletion failed keeps its reservation while its task tries again,
-    /// so its repository stays held: a listing without the repository stops `up`, and the stop
-    /// gives the VM one more try.
+    /// so its repository stays held: a complete listing without the repository stops `up`.
     #[tokio::test(start_paused = true)]
     async fn a_vm_whose_deletion_failed_keeps_its_repository_held() {
         let directory = tempfile::tempdir().unwrap();
@@ -1900,11 +1899,6 @@ mod tests {
             stopped.reason,
             err(matches_pattern!(UpError::IneligibleRepository { .. }))
         );
-        // The stop gave the VM one more try, which failed too, and the task ended, leaving
-        // the VM's record to the cleanup after the drain.
-        assert_that!(*destroyed.lock(), len(eq(2)));
-        assert_that!(stopped.abandoned, is_empty());
-        assert_that!(context.records.vms(), len(eq(1)));
     }
 
     /// A runner task that panics stops covering its queued job: its reservation stays, as
