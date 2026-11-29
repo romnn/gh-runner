@@ -17,12 +17,12 @@ use crate::scope::{Counted, Held, Next, STALE_LISTING, Scope};
 use crate::selection::{Selection, SelectionError, Serving};
 use crate::ssh::{Ssh, SshError};
 use crate::status::{Phase, PhaseChange, Stage, Status, VmStatus, age};
-use std::cell::Cell;
 use std::collections::HashMap;
 use std::future::Future;
 use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{JoinError, JoinSet};
@@ -472,49 +472,57 @@ struct Stopped {
 
 /// Runs `admission`, the admission loop with its drain, and cleans up from the stop on.
 ///
-/// From the stop on, `up` alone deletes registrations: [`resolve_registrations`] runs alongside
-/// the drain and through the cleanup after it.
+/// From the stop on, `up` alone deletes registrations, each in a loop of its own that this polls
+/// alongside the drain and through the cleanup after it.
 /// That cleanup also deletes every VM still recorded, those of cancelled runners included, and
 /// ends within [`FINAL_CLEANUP_BUDGET`], once nothing is left to try.
 async fn clean_up_from_stop(
-    context: &Arc<Context>,
+    context: &Context,
     shutdown: &watch::Sender<bool>,
     admission: impl Future<Output = Result<(), UpError>>,
 ) -> Stopped {
-    // The status shows the cleanup only once the drain, which shows its own, ended.
-    let cleanup_began = Cell::new(None);
-    let show_progress = || {
-        if let Some(began) = cleanup_began.get() {
-            let left = context.records.registration_count();
-            publish(
-                context,
-                Stage::CleaningUpRegistrations { left },
-                recorded_vms(context, Phase::NotDeleted, began),
-            );
-        }
-    };
-    let registrations = async {
-        runner::stopping(&mut shutdown.subscribe()).await;
-        resolve_registrations(context, &show_progress).await;
-    };
-    tokio::pin!(admission, registrations);
+    // The loop of each registration `up` deletes, by the name of its runner
+    let mut settling = HashMap::new();
+    let mut stop = shutdown.subscribe();
+    // Once none is left, the drain stops looking; the cleanup after it looks again.
     let mut swept = false;
+    tokio::pin!(admission);
     let reason = loop {
         tokio::select! {
             reason = &mut admission => break reason,
-            () = &mut registrations, if !swept => swept = true,
+            more = async {
+                runner::stopping(&mut stop).await;
+                settle_next(context, &mut settling).await
+            }, if !swept => swept = !more,
         }
     };
 
     // Admission has ended, so a VM still recorded failed to delete or was abandoned.
-    cleanup_began.set(Some(Instant::now()));
+    let began = Instant::now();
+    let show_progress = || {
+        let left = context.records.registration_count();
+        publish(
+            context,
+            Stage::CleaningUpRegistrations { left },
+            recorded_vms(context, Phase::NotDeleted, began),
+        );
+    };
+    show_progress();
     let mut pending = Vec::new();
-    let cleanup = async {
-        tokio::join!(delete_vms(context, &mut pending, &show_progress), async {
-            if !swept {
-                registrations.as_mut().await;
+    let registrations = async {
+        loop {
+            let more = settle_next(context, &mut settling).await;
+            show_progress();
+            if !more {
+                return;
             }
-        })
+        }
+    };
+    let cleanup = async {
+        tokio::join!(
+            delete_vms(context, &mut pending, &show_progress),
+            registrations
+        )
     };
     // The caller reports what is left once the budget is spent.
     tokio::time::timeout(FINAL_CLEANUP_BUDGET, cleanup)
@@ -563,40 +571,48 @@ fn recorded_vms(context: &Context, phase: Phase, since: Instant) -> Vec<VmStatus
         .collect()
 }
 
-/// Tries to delete every recorded runner registration until none is left, calling
-/// `show_progress` after each attempt.
+/// Polls the registration loops in `settling`, by the names of their runners, until one of
+/// them ends, and returns whether any is left.
 ///
-/// Each pass reads the records again, so it finds the registrations that settled since, and
-/// tries them all at once, so a request that GitHub leaves waiting holds up no other.
+/// Each poll first gives every registration recorded since a loop of its own, so one recorded
+/// during the drain is deleted too.
+async fn settle_next<'a>(
+    context: &'a Context,
+    settling: &mut HashMap<String, BoxFuture<'a, ()>>,
+) -> bool {
+    std::future::poll_fn(|cx| {
+        for registration in context.records.registrations() {
+            settling
+                .entry(registration.name)
+                .or_insert_with_key(|name| Box::pin(resolve_until_settled(context, name.clone())));
+        }
+        let looping = settling.len();
+        settling.retain(|_, settled| settled.as_mut().poll(cx).is_pending());
+        if settling.len() < looping || settling.is_empty() {
+            Poll::Ready(!settling.is_empty())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
+}
+
+/// Tries to delete the registration of the runner `name` until its record is gone, every
+/// [`REGISTRATION_RETRY_INTERVAL`].
+///
 /// A registration is tried also while its VM may still run: GitHub refuses one that runs a
 /// job, and one it deletes takes no new job.
-/// A registration whose VM is still recorded stays on a 404, and a later pass drops it once
-/// the VM's deletion removed the VM record.
-/// The caller bounds the passes, including a request that waits for a rate limit to pass.
+/// A registration whose VM is still recorded stays on a 404, and a later try drops it once the
+/// VM's deletion removed the VM record.
+/// The caller bounds the tries, including a request that waits for a rate limit to pass.
 /// A record whose request is cut short stays for the next start.
-async fn resolve_registrations(context: &Arc<Context>, show_progress: &impl Fn()) {
+async fn resolve_until_settled(context: &Context, name: String) {
     loop {
-        let registrations = context.records.registrations();
-        if registrations.is_empty() {
+        let Some(registration) = context.records.registration(&name) else {
             return;
-        }
-        show_progress();
-        let mut attempts = JoinSet::new();
-        for registration in registrations {
-            let context = Arc::clone(context);
-            attempts.spawn(async move {
-                runner::resolve_registration(&context, &registration, runner::unix_now()).await;
-            });
-        }
-        while let Some(attempt) = attempts.join_next().await {
-            if let Err(err) = attempt {
-                context
-                    .reporter
-                    .eprint(format!("deleting a runner registration failed: {err}"));
-            }
-            show_progress();
-        }
-        if context.records.registration_count() == 0 {
+        };
+        runner::resolve_registration(context, &registration, runner::unix_now()).await;
+        if context.records.registration(&name).is_none() {
             return;
         }
         tokio::time::sleep(REGISTRATION_RETRY_INTERVAL).await;
@@ -1154,9 +1170,9 @@ impl Signals {
 #[cfg(test)]
 mod tests {
     use super::{
-        Admitter, DRAIN_BUDGET, FINAL_CLEANUP_BUDGET, JobsRead, Reading, STARTUP_CLEANUP_BUDGET,
-        UpError, admit, clean_up_at_start, clean_up_from_stop, report_leftovers,
-        resolve_registrations,
+        Admitter, DRAIN_BUDGET, FINAL_CLEANUP_BUDGET, JobsRead, REGISTRATION_RETRY_INTERVAL,
+        Reading, STARTUP_CLEANUP_BUDGET, UpError, admit, clean_up_at_start, clean_up_from_stop,
+        report_leftovers,
     };
     use crate::admission::RunnerId;
     use crate::config::{Config, HostResources, Label, ProviderKind};
@@ -1178,7 +1194,7 @@ mod tests {
     use std::num::NonZeroU32;
     use std::ops::ControlFlow;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
     use tokio::sync::{Notify, mpsc, oneshot, watch};
     use tokio::time::Instant;
@@ -1981,8 +1997,10 @@ mod tests {
             shutdown.send_replace(true);
         };
         let cleanup = clean_up_from_stop(&context, &shutdown, admit(state, received));
-        let (cleaned, ()) =
-            tokio::join!(tokio::time::timeout(Duration::from_secs(10), cleanup), stop);
+        let cleaned = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(cleanup, stop)
+        })
+        .await;
 
         // The stop and its cleanup did not wait for the runner, and left no registration.
         assert!(
@@ -2063,32 +2081,45 @@ mod tests {
         assert_that!(context.records.registrations(), is_empty());
     }
 
-    /// A registration whose deletion GitHub never answers does not keep the cleanup from
-    /// deleting another one.
+    /// A registration whose deletion GitHub never answers does not hold up another one, which
+    /// GitHub refuses as busy at first and deletes on the next try.
     #[tokio::test]
     async fn a_stalled_registration_does_not_hold_up_another() {
         let directory = tempfile::tempdir().unwrap();
-        let respond: test_server::Respond = Arc::new(|request| match request.path.as_str() {
-            "/repositories/1/actions/runners/7" => Some(Reply::stalled()),
-            path => {
-                assert_eq!(path, "/repositories/1/actions/runners/8");
-                Some(Reply::json(204, ""))
+        let busy_tries = Arc::new(AtomicUsize::new(0));
+        let respond: test_server::Respond = Arc::new({
+            let busy_tries = Arc::clone(&busy_tries);
+            move |request| match request.path.as_str() {
+                "/repositories/1/actions/runners/7" => Some(Reply::stalled()),
+                path => {
+                    assert_eq!(path, "/repositories/1/actions/runners/8");
+                    if busy_tries.fetch_add(1, Ordering::Relaxed) == 0 {
+                        Some(Reply::json(
+                            422,
+                            r#"{"message": "Bad request - Runner gh-runner-busy is currently running a job and cannot be deleted."}"#,
+                        ))
+                    } else {
+                        Some(Reply::json(204, ""))
+                    }
+                }
             }
         });
         let api = test_server::start(respond).await;
         let github = GitHub::with_api(&api, "token".to_owned()).unwrap();
         let context = Arc::new(context(FakeProvider::default(), github, directory.path()));
-        // The stalled one comes first.
         for record in [
             registration("gh-runner-stalled", 7),
-            registration("gh-runner-other", 8),
+            registration("gh-runner-busy", 8),
         ] {
             context.records.add_registration(record).unwrap();
         }
 
-        let other_deleted = async {
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while context.records.registration("gh-runner-other").is_some() {
+        // The cleanup after a stop whose admission ended at once
+        let stopped = watch::Sender::new(true);
+        let busy_deleted = async {
+            let waited = REGISTRATION_RETRY_INTERVAL + Duration::from_secs(5);
+            tokio::time::timeout(waited, async {
+                while context.records.registration("gh-runner-busy").is_some() {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             })
@@ -2096,15 +2127,18 @@ mod tests {
             .is_ok()
         };
         let deleted = tokio::select! {
-            () = resolve_registrations(&context, &|| {}) => false,
-            deleted = other_deleted => deleted,
+            _ = clean_up_from_stop(&context, &stopped, std::future::ready(Ok(()))) => {
+                context.records.registration("gh-runner-busy").is_none()
+            }
+            deleted = busy_deleted => deleted,
         };
 
-        // The other registration went while the stalled request still waited.
+        // The busy registration's next try came while the stalled request still waited.
         assert!(
             deleted,
-            "the stalled request held up the other registration"
+            "the stalled request held up the busy registration's next try"
         );
+        assert_eq!(busy_tries.load(Ordering::Relaxed), 2);
         assert_that!(
             context.records.registrations(),
             elements_are![field!(RegistrationRecord.name, eq("gh-runner-stalled"))]

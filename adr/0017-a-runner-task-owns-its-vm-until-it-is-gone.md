@@ -33,10 +33,11 @@ for minutes; it is cut short, and its record stays for a later try.
 
 From the moment a stop begins, `up` alone deletes registrations.
 The runner tasks stop their registration work then, and only finish their VM work.
-One sweep starts at the stop, runs alongside the drain and through the minute of cleanup after
-it, and ends once no registration is recorded.
-Each pass reads the records again, so it finds the registrations that settled during the drain,
-and tries them all at once, so a request that GitHub leaves waiting holds up no other.
+From the stop on, each recorded registration gets a loop of its own, which tries to delete it
+every 5 seconds until its record is gone, so a request that GitHub leaves waiting holds up no
+other.
+`up` polls these loops alongside the drain and through the minute of cleanup after it, gives a
+registration recorded meanwhile a loop too, and is done once no registration is recorded.
 Each try keeps the rules for one registration: a deletion GitHub confirms drops the record, a
 404 drops it only once its VM's record is gone, as GitHub also answers 404 for a repository the
 `gh` login no longer sees, and a request GitHub does not yet list by name stays recorded.
@@ -85,4 +86,4 @@ A registration that is left is reported, and the next start tries it again.
   uses.
 - `run` and `remove` in `crates/gh-runner-core/src/runner.rs`, `Admission::held` in
   `crates/gh-runner-core/src/admission.rs`, and `Admitter::task_ended`, `clean_up_from_stop`
-  and `resolve_registrations` in `crates/gh-runner-core/src/up.rs`.
+  and `resolve_until_settled` in `crates/gh-runner-core/src/up.rs`.
