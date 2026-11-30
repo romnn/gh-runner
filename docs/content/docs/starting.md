@@ -85,6 +85,24 @@ starts.
 Sometimes a job goes to another runner, and a runner is left waiting. A runner that has waited 10
 minutes without a job removes itself, unless jobs of its label are still queued and need it.
 
+## Several machines
+
+`gh-runner up` can run on several machines for the same repositories and labels. Each machine starts
+a VM for each queued job, and GitHub gives the job to whichever runner asks first, so the others
+wait and remove themselves later. Nothing runs twice, but every machine registers a runner.
+
+`other_runners_grace_secs` lets a machine skip that registration:
+
+```toml
+other_runners_grace_secs = 15
+```
+
+When its VM is ready to register, the machine first reads the repository's runners. While another
+machine's gh-runner has an idle runner of the same label online for each job left, the VM waits, and
+it leaves once the job is taken. GitHub gives a queued job to an idle runner within seconds, so a job
+still queued after the grace gets this machine's runner anyway, even when the other machine died or
+its runner hangs. Each wait costs one more GitHub API request every 5 seconds.
+
 ## GitHub's rate limit
 
 gh-runner's checks count against your `gh` login's limit of 5,000 GitHub API requests an hour. When 500

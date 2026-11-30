@@ -1,7 +1,7 @@
 //! Demand: the queued jobs per route, counted from GitHub's job lists.
 
 use crate::config::Label;
-use crate::github::{Repository, RepositoryId};
+use crate::github::{ListedRunner, Repository, RepositoryId};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 
@@ -72,6 +72,26 @@ impl RepositoryDemand {
     }
 }
 
+/// Returns the labels of the idle runners in `runners`, a repository's runner list, that
+/// gh-runner on other machines registered: online, not busy, named like a runner of
+/// gh-runner and not among `own`, the names this machine registered, and with the single
+/// label gh-runner gives a runner.
+pub(crate) fn idle_peer_labels(runners: &[ListedRunner], own: &HashSet<String>) -> Vec<String> {
+    runners
+        .iter()
+        .filter(|runner| {
+            runner.status == "online"
+                && !runner.busy
+                && runner.name.starts_with("gh-runner-")
+                && !own.contains(&runner.name)
+        })
+        .filter_map(|runner| match runner.labels.as_slice() {
+            [label] => Some(label.name.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Returns the runner label a job with `job_labels` runs on: the job asks for exactly one
 /// label, a runner kind's, compared case-insensitively as GitHub does.
 ///
@@ -88,10 +108,11 @@ fn matching_label<'a>(job_labels: &[String], labels: &'a [Label]) -> Option<&'a 
 
 #[cfg(test)]
 mod tests {
-    use super::{Job, RepositoryDemand, RouteDemand};
+    use super::{Job, RepositoryDemand, RouteDemand, idle_peer_labels};
     use crate::config::{Config, HostResources, Label};
-    use crate::github::{Repository, RepositoryId};
+    use crate::github::{ListedRunner, Repository, RepositoryId};
     use googletest::prelude::*;
+    use std::collections::HashSet;
     use std::num::NonZeroU32;
 
     fn labels() -> Vec<Label> {
@@ -211,5 +232,29 @@ mod tests {
             ),
         ]);
         assert_that!(demand.routes, is_empty());
+    }
+
+    /// Only another machine's idle runner counts: offline, busy, own and foreign runners, and
+    /// runners with more labels than gh-runner gives, do not.
+    #[test]
+    fn counts_only_idle_runners_of_other_machines() {
+        let runners: Vec<ListedRunner> = serde_json::from_str(
+            r#"[
+                {"id": 1, "name": "gh-runner-b-ubuntu22-4c-8g-a", "status": "online", "busy": false, "labels": [{"name": "ubuntu22-4c-8g"}]},
+                {"id": 2, "name": "gh-runner-b-ubuntu22-4c-8g-b", "status": "offline", "busy": false, "labels": [{"name": "ubuntu22-4c-8g"}]},
+                {"id": 3, "name": "gh-runner-b-ubuntu22-4c-8g-c", "status": "online", "busy": true, "labels": [{"name": "ubuntu22-4c-8g"}]},
+                {"id": 4, "name": "gh-runner-a-ubuntu22-4c-8g-d", "status": "online", "busy": false, "labels": [{"name": "ubuntu22-4c-8g"}]},
+                {"id": 5, "name": "build-box", "status": "online", "busy": false, "labels": [{"name": "ubuntu22-4c-8g"}]},
+                {"id": 6, "name": "gh-runner-b-ubuntu22-4c-8g-e", "status": "online", "busy": false, "labels": [{"name": "self-hosted"}, {"name": "ubuntu22-4c-8g"}]},
+                {"id": 7, "name": "gh-runner-b-win25-8c-16g-f", "status": "online", "busy": false, "labels": [{"name": "Win25-8C-16G"}]}
+            ]"#,
+        )
+        .unwrap();
+        let own = HashSet::from(["gh-runner-a-ubuntu22-4c-8g-d".to_owned()]);
+
+        assert_that!(
+            idle_peer_labels(&runners, &own),
+            elements_are![eq("ubuntu22-4c-8g"), eq("Win25-8C-16G")]
+        );
     }
 }

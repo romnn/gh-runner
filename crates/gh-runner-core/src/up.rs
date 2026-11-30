@@ -1,12 +1,13 @@
 //! `gh-runner up`: clean up leftovers, list the repositories to serve, then admit runners for
 //! their queued jobs until stopped.
 
-use crate::admission::{Admission, RunnerId};
+use crate::admission::{Admission, Confirmation, RunnerId};
 use crate::config::{RepositoryName, Size};
-use crate::demand::{Job, RepositoryDemand};
+use crate::demand::{self, Job, RepositoryDemand};
 use crate::error_chain;
 use crate::github::{
-    GitHub, GitHubError, ListedRepository, Listing, PageCache, Repository, RepositoryId,
+    GitHub, GitHubError, ListedRepository, ListedRunner, Listing, PageCache, Repository,
+    RepositoryId,
 };
 use crate::package::Packages;
 use crate::provider::BoxFuture;
@@ -15,7 +16,7 @@ use crate::ps;
 use crate::records::{self, Records, RecordsError};
 use crate::report::Reporter;
 use crate::runner::{self, Context, Event, Providers, Question, QuestionKind, Stop, VmDeletion};
-use crate::scope::{Counted, Held, Next, STALE_LISTING, Scope};
+use crate::scope::{CONFIRM_INTERVAL, Counted, Held, Next, STALE_LISTING, Scope};
 use crate::selection::{Selection, SelectionError, Serving};
 use crate::ssh::{Ssh, SshError};
 use crate::status::{LabelQueue, Phase, PhaseChange, Stage, Status, VmStatus, age};
@@ -635,6 +636,10 @@ struct JobsRead {
     /// The repository as GitHub described it right after its jobs were read, fetched only when
     /// a runner of it waited to register as the read started and the jobs were read.
     row: Option<Result<ListedRepository, GitHubError>>,
+    /// The repository's runners, read before its row when a runner of it waited to register
+    /// and the config lets it wait for other machines' idle runners, unless the rate limit
+    /// could not spare the request or the read did not finish in time.
+    runners: Option<Result<Vec<ListedRunner>, GitHubError>>,
     cache: PageCache,
 }
 
@@ -642,6 +647,44 @@ struct JobsRead {
 struct Reading<'a> {
     repository: Repository,
     read: BoxFuture<'a, JobsRead>,
+}
+
+/// Returns whether a demand read met a rate-limit backoff in its `jobs`, its `row` or its
+/// `runners`, the latter also when GitHub throttled that read itself.
+fn met_backoff(
+    jobs: &Result<Vec<Job>, GitHubError>,
+    row: Option<&Result<ListedRepository, GitHubError>>,
+    runners: Option<&Result<Vec<ListedRunner>, GitHubError>>,
+) -> bool {
+    matches!(jobs, Err(GitHubError::DemandBackoff))
+        || matches!(row, Some(Err(GitHubError::DemandBackoff)))
+        || matches!(
+            runners,
+            Some(Err(
+                GitHubError::DemandBackoff | GitHubError::RateLimited { .. }
+            ))
+        )
+}
+
+/// Returns the labels of other machines' idle runners in `runners`, a repository's runner
+/// list, if it was read.
+///
+/// A list that could not be read shows no other machine's runner, so the runners that wait to
+/// register do so as without the setting.
+fn idle_peers(
+    context: &Context,
+    runners: Option<Result<Vec<ListedRunner>, GitHubError>>,
+) -> Vec<String> {
+    let Some(Ok(runners)) = runners else {
+        return Vec::new();
+    };
+    let own = context
+        .records
+        .registrations()
+        .into_iter()
+        .map(|registration| registration.name)
+        .collect();
+    demand::idle_peer_labels(&runners, &own)
 }
 
 /// Awaits the demand read in `reading`, or forever while there is none.
@@ -937,6 +980,7 @@ impl<'a> Admitter<'a> {
                 mut cache,
             } => {
                 let confirming = confirming(repository.id);
+                let peers = confirming && context.selection.config().other_runners_grace.is_some();
                 let read = Box::pin({
                     let repository = repository.clone();
                     async move {
@@ -944,6 +988,20 @@ impl<'a> Admitter<'a> {
                             .github
                             .active_jobs(&repository.name, &mut cache)
                             .await;
+                        // The runner list is optional: it never takes the request the row
+                        // needs above the reserve, and never holds the row back longer than
+                        // a confirmation read's interval.
+                        let runners =
+                            if peers && jobs.is_ok() && context.github.spares_a_demand_request() {
+                                tokio::time::timeout(
+                                    CONFIRM_INTERVAL,
+                                    context.github.demand_runners(repository.id),
+                                )
+                                .await
+                                .ok()
+                            } else {
+                                None
+                            };
                         // The row comes last, so a runner is confirmed with the freshest
                         // description of its repository.
                         let row = if confirming && jobs.is_ok() {
@@ -956,6 +1014,7 @@ impl<'a> Admitter<'a> {
                             started: now,
                             jobs,
                             row,
+                            runners,
                             cache,
                         }
                     }
@@ -1053,14 +1112,14 @@ impl<'a> Admitter<'a> {
             started,
             jobs,
             row,
+            runners,
             cache,
         } = read;
         if let Some(Ok(row)) = &row {
             self.scope
                 .check(std::slice::from_ref(row), false, &self.held())?;
         }
-        if matches!(jobs, Err(GitHubError::DemandBackoff))
-            || matches!(row, Some(Err(GitHubError::DemandBackoff)))
+        if met_backoff(&jobs, row.as_ref(), runners.as_ref())
             || self.runners.context.github.backing_off()
         {
             self.scope.finish_read(repository, cache);
@@ -1118,13 +1177,27 @@ impl<'a> Admitter<'a> {
             }
             None => None,
         };
-        let config = self.runners.context.selection.config();
+        let context = self.runners.context;
+        let config = context.selection.config();
+        let idle_peers = idle_peers(context, runners);
         for question in answered {
             let value = match question.kind {
                 QuestionKind::Confirm => {
-                    self.runners
-                        .admission
-                        .confirm(question.id, &demand, row.as_ref(), config)
+                    match self.runners.admission.confirm(
+                        question.id,
+                        &demand,
+                        row.as_ref(),
+                        &idle_peers,
+                        config,
+                    ) {
+                        Confirmation::Register => true,
+                        Confirmation::Leave => false,
+                        // Asked again, so the next read answers it.
+                        Confirmation::Wait => {
+                            self.questions.push(question);
+                            continue;
+                        }
+                    }
                 }
                 QuestionKind::MayRetire => self.runners.admission.may_retire(question.id, &demand),
             };
@@ -1268,6 +1341,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
+    use tokio::sync::oneshot::error::TryRecvError;
     use tokio::sync::{Notify, mpsc, oneshot, watch};
     use tokio::time::Instant;
 
@@ -1579,6 +1653,7 @@ mod tests {
                 started: now,
                 jobs: Ok(vec![queued_job(&label)]),
                 row: None,
+                runners: None,
                 cache: PageCache::default(),
             })
             .unwrap();
@@ -1891,6 +1966,7 @@ mod tests {
                 started: now,
                 jobs: Ok(vec![queued_job(&label)]),
                 row: None,
+                runners: None,
                 cache: PageCache::default(),
             })
             .unwrap();
@@ -2014,6 +2090,7 @@ mod tests {
                 started: Instant::now(),
                 jobs: Ok(vec![queued_job(&label)]),
                 row: None,
+                runners: None,
                 cache: PageCache::default(),
             })
             .unwrap();
@@ -2047,6 +2124,7 @@ mod tests {
                 &context.selection.config().runners[0].label,
             )]),
             row: None,
+            runners: None,
             cache: PageCache::default(),
         }
     }
@@ -2632,9 +2710,10 @@ mod tests {
         .expect("the runners did not get their answers")
     }
 
-    /// A read of a repository whose runner waits to register reads the repository last, and
-    /// the runner it confirms sends its registration request right after the read, without
-    /// any request of its own before it.
+    /// A read of a repository whose runner waits to register reads its runners, when other
+    /// machines' runners may hold it back, and the repository last, and the runner it confirms
+    /// sends its registration request right after the read, without any request of its own
+    /// before it.
     #[tokio::test]
     async fn a_confirmed_runner_sends_its_registration_next() {
         let directory = tempfile::tempdir().unwrap();
@@ -2647,13 +2726,23 @@ mod tests {
                 match request.path.as_str() {
                     "/repos/o/r" => Some(Reply::json(200, PRIVATE_O_R)),
                     "/repos/o/r/actions/runners/generate-jitconfig" => Some(registered_reply()),
+                    path if path.starts_with("/repositories/1/actions/runners") => {
+                        Some(Reply::json(200, r#"{"runners": []}"#))
+                    }
                     _ => demand_reply(request, 1),
                 }
             }
         });
         let api = test_server::start(respond).await;
         let github = GitHub::with_api(&api, "token".to_owned()).unwrap();
-        let context = Arc::new(context(FakeProvider::default(), github, directory.path()));
+        let config = Config {
+            other_runners_grace: Some(Duration::from_secs(15)),
+            ..crate::runner::tests::config("small", 2, "2GiB")
+        };
+        let context = Arc::new(crate::runner::Context {
+            selection: crate::selection::Selection::new(config, &[], None, |_| true).unwrap(),
+            ..context(FakeProvider::default(), github, directory.path())
+        });
 
         let registered = serve_runners(&context, 1, 1, |ids, events| {
             let context = Arc::clone(&context);
@@ -2674,10 +2763,67 @@ mod tests {
                 starts_with("GET /repos/o/r/actions/runs?status="),
                 starts_with("GET /repos/o/r/actions/runs?status="),
                 starts_with("GET /repos/o/r/actions/runs/5/jobs"),
+                starts_with("GET /repositories/1/actions/runners"),
                 eq("GET /repos/o/r"),
                 eq("POST /repos/o/r/actions/runners/generate-jitconfig"),
             ]
         );
+    }
+
+    /// A runner that waits to register while another machine's idle runner could take its job
+    /// is asked again by each later read, keeps covering the job so that no other runner is
+    /// admitted for it, and registers once its grace has passed although that runner never
+    /// took the job.
+    #[tokio::test(start_paused = true)]
+    async fn a_runner_waits_for_another_machines_runner_until_its_grace_passes() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = Config {
+            other_runners_grace: Some(Duration::from_secs(15)),
+            ..crate::runner::tests::config("small", 2, "2GiB")
+        };
+        let context = Arc::new(crate::runner::Context {
+            selection: crate::selection::Selection::new(config, &[], None, |_| true).unwrap(),
+            ..context(FakeProvider::default(), unused_github(), directory.path())
+        });
+        let label = context.selection.config().runners[0].label.clone();
+        let shutdown = watch::Sender::new(Stop::None);
+        let (events, _received) = mpsc::unbounded_channel();
+        let mut state = Admitter::new(&context, &shutdown, events, scope_of_o_r(&context));
+        let [id] = reserve(&mut state, 1).try_into().unwrap();
+        let (reply, mut answer) = oneshot::channel();
+        state
+            .handle_event(Event::Ask(Question {
+                id,
+                repository: RepositoryId(1),
+                kind: QuestionKind::Confirm,
+                asked: Instant::now(),
+                reply,
+            }))
+            .unwrap();
+        let peer: Vec<super::ListedRunner> = serde_json::from_str(
+            r#"[{"id": 9, "name": "gh-runner-b-small-2c-2g-x", "status": "online", "busy": false, "labels": [{"name": "small-2c-2g"}]}]"#,
+        )
+        .unwrap();
+        let row: ListedRepository = serde_json::from_str(PRIVATE_O_R).unwrap();
+        let read = || JobsRead {
+            repository: RepositoryId(1),
+            started: Instant::now(),
+            jobs: Ok(vec![queued_job(&label)]),
+            row: Some(Ok(row.clone())),
+            runners: Some(Ok(peer.clone())),
+            cache: PageCache::default(),
+        };
+
+        for wait in [10, 4] {
+            state.demand_read(read()).unwrap();
+            assert_eq!(answer.try_recv(), Err(TryRecvError::Empty));
+            assert_that!(state.runners.admission.vms(), len(eq(1)));
+            tokio::time::advance(Duration::from_secs(wait)).await;
+        }
+        tokio::time::advance(Duration::from_secs(2)).await;
+        state.demand_read(read()).unwrap();
+
+        assert_eq!(answer.try_recv(), Ok(true));
     }
 
     /// A read whose last request, for the repository, starts a rate-limit backoff answers

@@ -10,6 +10,7 @@ use std::fmt;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::time::Duration;
 
 /// The validated settings of every config file read, merged.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,6 +24,9 @@ pub struct Config {
     /// tart's home directory for tart VMs, as an absolute path, or `None` when it is unknown
     /// and tart picks its own default.
     pub tart_home: Option<String>,
+    /// How long a VM ready to register waits while idle runners of other machines could take
+    /// the jobs it would run, or `None` when it registers without looking.
+    pub other_runners_grace: Option<Duration>,
     /// The runner kinds, each with a label no other kind has, in the order their labels first
     /// appear in the files.
     pub runners: Vec<RunnerKind>,
@@ -469,6 +473,7 @@ fn list_paths(paths: &[PathBuf]) -> String {
 struct RawConfig {
     cpu_budget: Option<NonZeroU32>,
     memory_budget: Option<Size>,
+    other_runners_grace_secs: Option<u64>,
     #[serde(default)]
     incus: RawIncus,
     #[serde(default)]
@@ -558,6 +563,7 @@ struct Layer {
     incus_storage_pool: Option<String>,
     /// An absolute path, a relative one resolved against the directory of its file.
     tart_home: Option<String>,
+    other_runners_grace_secs: Option<u64>,
     /// One per label, in the order the labels first appear.
     runners: Vec<Definition>,
 }
@@ -655,6 +661,7 @@ impl ConfigFiles {
         let Layer {
             cpu_budget,
             memory_budget,
+            other_runners_grace_secs,
             runners,
             ..
         } = self.merged;
@@ -670,6 +677,9 @@ impl ConfigFiles {
             memory_budget: memory_budget.unwrap_or(host.memory),
             incus_storage_pool,
             tart_home,
+            other_runners_grace: other_runners_grace_secs
+                .filter(|&secs| secs > 0)
+                .map(Duration::from_secs),
             runners,
         })
     }
@@ -712,6 +722,7 @@ impl Layer {
             memory_budget: raw.memory_budget,
             incus_storage_pool: raw.incus.storage_pool,
             tart_home,
+            other_runners_grace_secs: raw.other_runners_grace_secs,
             runners,
         })
     }
@@ -723,12 +734,14 @@ impl Layer {
             memory_budget,
             incus_storage_pool,
             tart_home,
+            other_runners_grace_secs,
             runners,
         } = nearer;
         self.cpu_budget = cpu_budget.or(self.cpu_budget);
         self.memory_budget = memory_budget.or(self.memory_budget);
         self.incus_storage_pool = incus_storage_pool.or(self.incus_storage_pool.take());
         self.tart_home = tart_home.or(self.tart_home.take());
+        self.other_runners_grace_secs = other_runners_grace_secs.or(self.other_runners_grace_secs);
         for definition in runners {
             match self
                 .runners

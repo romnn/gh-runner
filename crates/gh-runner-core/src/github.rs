@@ -293,13 +293,29 @@ struct JobsPage {
 
 #[derive(Deserialize)]
 struct RunnersPage {
-    runners: Vec<Runner>,
+    runners: Vec<ListedRunner>,
+}
+
+/// A self-hosted runner as a repository's runner list describes it.
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct ListedRunner {
+    id: u64,
+    pub(crate) name: String,
+    /// `online` or `offline`.
+    pub(crate) status: String,
+    pub(crate) busy: bool,
+    pub(crate) labels: Vec<RunnerLabel>,
+}
+
+/// A label of a [`ListedRunner`].
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct RunnerLabel {
+    pub(crate) name: String,
 }
 
 #[derive(Deserialize)]
 struct Runner {
     id: u64,
-    name: String,
 }
 
 #[derive(Deserialize)]
@@ -559,7 +575,18 @@ impl GitHub {
         }
     }
 
-    async fn runners(&self, repository: RepositoryId) -> Result<Vec<Runner>, GitHubError> {
+    /// Returns the first 100 self-hosted runners of `repository`, as a demand read.
+    pub(crate) async fn demand_runners(
+        &self,
+        repository: RepositoryId,
+    ) -> Result<Vec<ListedRunner>, GitHubError> {
+        let RepositoryId(repository) = repository;
+        let url = first_page_url(&format!("/repositories/{repository}/actions/runners"));
+        let page: RunnersPage = self.get(&url, Pace::Demand).await?;
+        Ok(page.runners)
+    }
+
+    async fn runners(&self, repository: RepositoryId) -> Result<Vec<ListedRunner>, GitHubError> {
         let RepositoryId(repository) = repository;
         let url = first_page_url(&format!("/repositories/{repository}/actions/runners"));
         self.get_all(&url, Pace::Lifecycle, None, |page: RunnersPage| {
@@ -655,6 +682,15 @@ impl GitHub {
         self.backoff_until
             .lock()
             .is_some_and(|until| until > Instant::now())
+    }
+
+    /// Returns whether a demand read may send one request more than it needs and still leave
+    /// a request above [`RATE_LIMIT_RESERVE`] for the next.
+    pub(crate) fn spares_a_demand_request(&self) -> bool {
+        let now = unix_seconds(SystemTime::now());
+        self.rate_limit.lock().is_none_or(|rate_limit| {
+            rate_limit.remaining > RATE_LIMIT_RESERVE + 1 || rate_limit.reset <= now
+        })
     }
 
     /// Returns when demand reads may go on, while the rate limit is down to

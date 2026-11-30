@@ -46,6 +46,18 @@ struct Reservation {
     job_end: Option<JobEnd>,
 }
 
+/// The answer to a runner that is ready to register.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Confirmation {
+    /// It registers now.
+    Register,
+    /// It leaves, as its repository changed or no queued job is left for it.
+    Leave,
+    /// It asks again at the next read: idle runners of other machines could take every job
+    /// left for it, and its grace has not passed.
+    Wait,
+}
+
 /// The budgets and every runner's reservation.
 #[derive(Debug)]
 pub(crate) struct Admission {
@@ -125,8 +137,9 @@ impl Admission {
         admitted
     }
 
-    /// Decides from `demand`, a read of its repository, and `row`, the repository as GitHub
-    /// described it at the end of that read, whether an unconfirmed runner may register now.
+    /// Decides from `demand`, a read of its repository, `row`, the repository as GitHub
+    /// described it at the end of that read, and `idle_peers`, the labels of the idle runners
+    /// other machines registered for it, whether an unconfirmed runner registers now.
     ///
     /// The row must still describe the repository the runner was admitted for, by its id and
     /// its name, as one the runner's kind in `config` may serve: administered by the `gh`
@@ -134,6 +147,9 @@ impl Admission {
     /// Without a row, as when it could not be read, the runner is refused.
     /// Confirmed runners come first: the runner may register only while its route has more
     /// queued jobs than confirmed runners without a job.
+    /// While the other machines' idle runners of its label could take all of those jobs, it
+    /// waits instead, for at most [`Config::other_runners_grace`] since it became ready, as
+    /// GitHub gives a queued job to an idle runner within seconds.
     /// A confirmed runner is registering from then on.
     /// A refused runner leaves, so it is removing from then on and no longer covers a job when
     /// the same read answers the next question.
@@ -142,19 +158,22 @@ impl Admission {
         id: RunnerId,
         demand: &RepositoryDemand,
         row: Option<&ListedRepository>,
+        idle_peers: &[String],
         config: &Config,
-    ) -> bool {
-        let Some(Reservation {
-            route,
-            repository,
-            phase: Phase::Launching | Phase::Confirming,
-            ..
-        }) = self.reservations.get(&id)
+    ) -> Confirmation {
+        let Some(
+            reservation @ Reservation {
+                route,
+                repository,
+                phase: Phase::Launching | Phase::Confirming,
+                ..
+            },
+        ) = self.reservations.get(&id)
         else {
-            return false;
+            return Confirmation::Leave;
         };
         if route.repository != demand.repository.id {
-            return false;
+            return Confirmation::Leave;
         }
         let unchanged = row.is_some_and(|row| {
             row.id == route.repository
@@ -164,14 +183,31 @@ impl Admission {
         let confirmed_without_job = self.count(route, |phase| {
             matches!(phase, Phase::Registering | Phase::Waiting)
         });
-        let confirmed = unchanged && demand.queued(&route.label) > confirmed_without_job;
-        let next = if confirmed {
-            Phase::Registering
+        let left = demand
+            .queued(&route.label)
+            .saturating_sub(confirmed_without_job);
+        let peers = idle_peers
+            .iter()
+            .filter(|label| label.eq_ignore_ascii_case(route.label.as_str()))
+            .count();
+        let waiting = config.other_runners_grace.is_some_and(|grace| {
+            reservation
+                .ready_since()
+                .is_some_and(|ready| ready.elapsed() < grace)
+        });
+        let confirmation = if !unchanged || left == 0 {
+            Confirmation::Leave
+        } else if waiting && peers >= left {
+            Confirmation::Wait
         } else {
-            Phase::Removing
+            Confirmation::Register
         };
-        self.set_phase(id, next);
-        confirmed
+        match confirmation {
+            Confirmation::Register => self.set_phase(id, Phase::Registering),
+            Confirmation::Leave => self.set_phase(id, Phase::Removing),
+            Confirmation::Wait => {}
+        }
+        confirmation
     }
 
     /// Decides from `demand`, a read of its repository, whether a runner that has waited long
@@ -307,6 +343,17 @@ impl Admission {
     }
 }
 
+impl Reservation {
+    /// Returns when the runner first became ready to register, so that asking again, as after
+    /// a rate-limit backoff, does not renew its grace.
+    fn ready_since(&self) -> Option<Instant> {
+        self.phases
+            .iter()
+            .find(|change| change.phase == Phase::Confirming)
+            .map(|change| change.at)
+    }
+}
+
 /// Whether a runner in `phase` has no job yet and covers one: launching, confirming,
 /// registering or waiting.
 fn is_pending(phase: Phase) -> bool {
@@ -318,13 +365,14 @@ fn is_pending(phase: Phase) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Admission, Admitted, RunnerId};
+    use super::{Admission, Admitted, Confirmation, RunnerId};
     use crate::config::{Config, HostResources, RunnerKind};
     use crate::demand::{Job, RepositoryDemand};
     use crate::github::{ListedRepository, Permissions, Repository, RepositoryId};
     use crate::status::Phase;
     use googletest::prelude::*;
     use std::num::NonZeroU32;
+    use std::time::Duration;
     use tokio::time::Instant;
 
     /// Two kinds on a 16-CPU, 32 GiB machine: `small` (4 CPUs, 8 GiB) and `big` (12 CPUs,
@@ -403,7 +451,8 @@ mod tests {
 
     /// Confirms runner `id` from `demand` and the unchanged row of its repository.
     fn confirm(admission: &mut Admission, id: RunnerId, demand: &RepositoryDemand) -> bool {
-        admission.confirm(id, demand, Some(&row_of(demand)), &config())
+        admission.confirm(id, demand, Some(&row_of(demand)), &[], &config())
+            == Confirmation::Register
     }
 
     fn admit(admission: &mut Admission, demand: &RepositoryDemand) -> Vec<Admitted> {
@@ -522,6 +571,105 @@ mod tests {
         assert_eq!(end.at, ended);
     }
 
+    /// [`config`] with a grace of 15 seconds for other machines' idle runners.
+    fn config_with_grace() -> Config {
+        Config {
+            other_runners_grace: Some(Duration::from_secs(15)),
+            ..config()
+        }
+    }
+
+    /// Answers runner `id` from `demand`, the unchanged row and `idle_peers`, with a grace.
+    fn confirm_with_peers(
+        admission: &mut Admission,
+        id: RunnerId,
+        demand: &RepositoryDemand,
+        idle_peers: &[&str],
+    ) -> Confirmation {
+        let idle_peers: Vec<String> = idle_peers.iter().map(|&peer| peer.to_owned()).collect();
+        admission.confirm(
+            id,
+            demand,
+            Some(&row_of(demand)),
+            &idle_peers,
+            &config_with_grace(),
+        )
+    }
+
+    /// A ready runner waits while another machine's idle runner of its label could take its
+    /// job, and registers once its grace has passed, as for a runner that never takes the
+    /// job; an idle runner of another label holds no runner back, and neither do offline and
+    /// busy runners, which never count as idle.
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_runner_waits_for_other_machines_runners_until_its_grace_passes() {
+        let mut admission = admission();
+        let queued = demand(&[("small-4c-8g", "2026-11-28T03:00:00Z")]);
+        let [runner] = admit(&mut admission, &queued).try_into().unwrap();
+        admission.set_phase(runner.id, Phase::Confirming);
+
+        for _ in 0..2 {
+            assert_eq!(
+                confirm_with_peers(&mut admission, runner.id, &queued, &["SMALL-4C-8G"]),
+                Confirmation::Wait
+            );
+            assert_eq!(phase(&admission, runner.id), Some(Phase::Confirming));
+            tokio::time::advance(Duration::from_secs(5)).await;
+        }
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert_eq!(
+            confirm_with_peers(&mut admission, runner.id, &queued, &["small-4c-8g"]),
+            Confirmation::Register
+        );
+
+        // An idle runner of another label does not hold a runner back.
+        let mut other = Admission::new(&config());
+        let [runner] = admit(&mut other, &queued).try_into().unwrap();
+        other.set_phase(runner.id, Phase::Confirming);
+        assert_eq!(
+            confirm_with_peers(&mut other, runner.id, &queued, &["big-12c-24g"]),
+            Confirmation::Register
+        );
+    }
+
+    /// A waiting runner leaves once the other machine's runner took the job.
+    #[tokio::test(start_paused = true)]
+    async fn a_waiting_runner_leaves_once_another_machine_took_its_job() {
+        let mut admission = admission();
+        let queued = demand(&[("small-4c-8g", "2026-11-28T03:00:00Z")]);
+        let [runner] = admit(&mut admission, &queued).try_into().unwrap();
+        admission.set_phase(runner.id, Phase::Confirming);
+        assert_eq!(
+            confirm_with_peers(&mut admission, runner.id, &queued, &["small-4c-8g"]),
+            Confirmation::Wait
+        );
+
+        assert_eq!(
+            confirm_with_peers(&mut admission, runner.id, &demand(&[]), &[]),
+            Confirmation::Leave
+        );
+        assert_eq!(phase(&admission, runner.id), Some(Phase::Removing));
+    }
+
+    /// Another machine's idle runners cover only the jobs this machine's confirmed runners do
+    /// not: of two runners for two jobs, with one idle runner elsewhere, one registers and one
+    /// waits.
+    #[tokio::test(start_paused = true)]
+    async fn own_runners_come_before_other_machines_runners() {
+        let mut admission = admission();
+        let queued = demand(&[
+            ("small-4c-8g", "2026-11-28T03:00:00Z"),
+            ("small-4c-8g", "2026-11-28T03:00:01Z"),
+        ]);
+        let [first, second] = admit(&mut admission, &queued).try_into().unwrap();
+        for runner in [&first, &second] {
+            admission.set_phase(runner.id, Phase::Confirming);
+        }
+
+        let answers = [first.id, second.id]
+            .map(|id| confirm_with_peers(&mut admission, id, &queued, &["small-4c-8g"]));
+        assert_eq!(answers, [Confirmation::Register, Confirmation::Wait]);
+    }
+
     /// Before registering, a runner rechecks that its job is still queued in a read of its own
     /// repository; registered runners take the queued jobs first.
     #[test]
@@ -553,7 +701,8 @@ mod tests {
         let refused = |row: Option<ListedRepository>| {
             let mut admission = admission();
             let [runner] = admit(&mut admission, &queued).try_into().unwrap();
-            let confirmed = admission.confirm(runner.id, &queued, row.as_ref(), &config());
+            let confirmed = admission.confirm(runner.id, &queued, row.as_ref(), &[], &config())
+                == Confirmation::Register;
             !confirmed && phase(&admission, runner.id) == Some(Phase::Removing)
         };
 
