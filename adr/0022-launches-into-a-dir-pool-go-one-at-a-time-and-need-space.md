@@ -33,7 +33,8 @@ Copy-on-write pools clone one copy of the image, and launch as before.
 
 Launches into a `dir` pool no longer run in parallel, which they did slower than one after the
 other anyway, as they share the disk.
-A launch that waits for its turn or for space prints why on every poll.
+A launch that waits for its turn or for space is retried on every poll, and says why once until
+the reason changes or a launch gets through.
 Refusing rather than waiting keeps a launch from starting after a stop began, and from leaving
 the record of a VM it never created.
 The room needed is an estimate from the archive's size, which an image whose disk unpacks much

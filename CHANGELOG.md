@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- A launch that a provider refuses for lack of capacity, as an incus `dir` pool while it creates
+  another VM, or tart at its two VMs, says why once until the reason changes or a launch gets
+  through, instead of on every poll, and no longer reports the VM it never created as gone.
 - `gh-runner up` creates one VM at a time in an incus `dir` pool, and only while incus's
   filesystems have room for the two copies of the image it writes and 10 GiB more, so concurrent
   launches no longer fill the disk; a launch that does not fit says why and is retried later.
