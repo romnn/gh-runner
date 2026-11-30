@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A stop of `gh-runner up` also asks Windows runners to end their jobs, and waits up to a minute
+  before it deletes their VMs, so GitHub ends their jobs at once and deletes their runners.
 - `other_runners_grace_secs` lets a VM that is ready to register wait, for up to that many seconds,
   while another machine's gh-runner has an idle runner online that could take its job, so machines
   that serve the same repositories no longer all register a runner for one job.

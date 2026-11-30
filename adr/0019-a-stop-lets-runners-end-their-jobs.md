@@ -1,6 +1,6 @@
 # 19. A stop lets runners end their jobs before their VMs go
 
-**Status:** accepted · **Date:** 2026-11-30
+**Status:** accepted, its exception for Windows guests superseded by [ADR 21](0021-a-stop-script-lets-windows-runners-end-their-jobs.md) · **Date:** 2026-11-30
 
 ## Context
 

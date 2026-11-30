@@ -12,7 +12,7 @@ use crate::provider::{BoxFuture, Destroyed, LaunchError, Provider, Vm, VmSpec};
 use crate::records::{Records, RecordsError, RegistrationRecord, VmRecord};
 use crate::report::Reporter;
 use crate::selection::Selection;
-use crate::ssh::RunnerSession;
+use crate::ssh::{EndRequest, RunnerSession};
 use crate::ssh::{Ssh, SshError};
 use crate::status::{Phase, age};
 use std::future::Future;
@@ -445,7 +445,7 @@ impl Runner<'_> {
             path: log_path.clone(),
             source,
         })?;
-        let mut session = context.ssh.start_runner(vm, &start, log).await?;
+        let mut session = context.ssh.start_runner(vm, start, log).await?;
         self.notify(Event::Phase {
             id: self.id,
             phase: Phase::Waiting,
@@ -462,7 +462,7 @@ impl Runner<'_> {
                 // A shutdown wins over anything that is ready at the same time.
                 biased;
                 () = stopping(shutdown) => {
-                    self.stop_runner(&mut session, shutdown).await;
+                    self.stop_runner(vm, &mut session, shutdown).await;
                     return Ok(());
                 }
                 status = session.child.wait() => {
@@ -510,8 +510,13 @@ impl Runner<'_> {
 
     /// Lets the runner of `session` end its job, as [`let_runner_end`] does, and says so when
     /// it did not end in time.
-    async fn stop_runner(&self, session: &mut RunnerSession, shutdown: &mut watch::Receiver<Stop>) {
-        if !let_runner_end(session, shutdown).await {
+    async fn stop_runner(
+        &self,
+        vm: &Vm,
+        session: &mut RunnerSession,
+        shutdown: &mut watch::Receiver<Stop>,
+    ) {
+        if !let_runner_end(&self.context.ssh, vm, session, shutdown).await {
             self.context.reporter.vm_print(
                 self.name,
                 format!(
@@ -819,27 +824,40 @@ async fn tearing_down(shutdown: &mut watch::Receiver<Stop>) {
     shutdown.wait_for(|stop| *stop == Stop::Safety).await.ok();
 }
 
-/// Asks the runner of `session` to end its job, and waits until it ended, at most
+/// Asks the runner of `session` in `vm` to end its job, and waits until it ended, at most
 /// [`JOB_END_LIMIT`]; returns `false` when it did not end by then.
 ///
 /// A runner that ends its job reports that it ended, so GitHub neither keeps the job running
 /// nor refuses to delete the registration of a runner it still counts busy.
 /// A runner without a job ends too.
-/// It asks nothing of a session that cannot be asked, and the safety rule skips or cuts short
-/// the wait, as the VM must go at once.
-async fn let_runner_end(session: &mut RunnerSession, shutdown: &mut watch::Receiver<Stop>) -> bool {
-    let Some(input) = session.input.take() else {
-        return true;
+/// The wait ends when the runner does, even while the request still runs; a request that
+/// fails leaves the runner to the limit.
+/// The safety rule skips or cuts short the wait, as the VM must go at once.
+async fn let_runner_end(
+    ssh: &Ssh,
+    vm: &Vm,
+    session: &mut RunnerSession,
+    shutdown: &mut watch::Receiver<Stop>,
+) -> bool {
+    let end = session.end.take();
+    let request = async {
+        match end {
+            Some(EndRequest::CloseInput(input)) => drop(input),
+            Some(EndRequest::Script(script)) => drop(ssh.run_script(vm, script).await),
+            None => {}
+        }
+        std::future::pending::<std::convert::Infallible>().await
     };
-    if *shutdown.borrow() == Stop::Safety {
-        return true;
-    }
-    // The end of the session's input asks the runner to stop.
-    drop(input);
+    let ended = async {
+        tokio::select! {
+            status = session.child.wait() => status,
+            never = request => match never {},
+        }
+    };
     tokio::select! {
         biased;
         () = tearing_down(shutdown) => true,
-        ended = tokio::time::timeout(JOB_END_LIMIT, session.child.wait()) => ended.is_ok(),
+        ended = tokio::time::timeout(JOB_END_LIMIT, ended) => ended.is_ok(),
     }
 }
 
@@ -1989,10 +2007,30 @@ pub(crate) mod tests {
     /// A runner's end at a stop, with local processes in place of the guest's `ssh`.
     #[cfg(unix)]
     mod stop {
-        use crate::runner::{JOB_END_LIMIT, RunnerSession, Stop, let_runner_end, raise};
+        use crate::provider::{Arch, GuestOs, Vm};
+        use crate::runner::{JOB_END_LIMIT, Stop, let_runner_end, raise};
+        use crate::ssh::{EndRequest, RunnerSession, Ssh};
         use googletest::prelude::*;
+        use std::net::{IpAddr, Ipv4Addr};
+        use std::path::PathBuf;
         use std::time::Duration;
         use tokio::sync::watch;
+
+        /// Lets the runner of `session` end, with a guest that closing the input asks.
+        async fn let_end(
+            session: &mut RunnerSession,
+            shutdown: &mut watch::Receiver<Stop>,
+        ) -> bool {
+            let ssh = Ssh {
+                key: PathBuf::new(),
+            };
+            let vm = Vm {
+                address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                os: GuestOs::Linux,
+                arch: Arch::X64,
+            };
+            let_runner_end(&ssh, &vm, session, shutdown).await
+        }
 
         /// Returns a session whose `ssh` is the local `script`, with its input open.
         fn local_session(script: &str) -> RunnerSession {
@@ -2003,7 +2041,10 @@ pub(crate) mod tests {
                 .spawn()
                 .unwrap();
             let input = child.stdin.take();
-            RunnerSession { child, input }
+            RunnerSession {
+                child,
+                end: input.map(EndRequest::CloseInput),
+            }
         }
 
         /// An interrupt closes the session's input, and the wait ends once the runner ended.
@@ -2012,7 +2053,7 @@ pub(crate) mod tests {
             let mut session = local_session("cat > /dev/null");
             let (_stop, mut shutdown) = watch::channel(Stop::Interrupt);
 
-            assert!(let_runner_end(&mut session, &mut shutdown).await);
+            assert!(let_end(&mut session, &mut shutdown).await);
             assert!(session.child.try_wait().unwrap().is_some());
         }
 
@@ -2023,7 +2064,7 @@ pub(crate) mod tests {
             let (_stop, mut shutdown) = watch::channel(Stop::Interrupt);
             let started = tokio::time::Instant::now();
 
-            assert!(!let_runner_end(&mut session, &mut shutdown).await);
+            assert!(!let_end(&mut session, &mut shutdown).await);
             assert_that!(started.elapsed(), eq(JOB_END_LIMIT));
         }
 
@@ -2038,8 +2079,7 @@ pub(crate) mod tests {
                 raise(&stop, Stop::Safety);
             };
 
-            let (ended, ()) =
-                tokio::join!(let_runner_end(&mut session, &mut shutdown), safety_later);
+            let (ended, ()) = tokio::join!(let_end(&mut session, &mut shutdown), safety_later);
 
             assert!(ended);
             assert_that!(started.elapsed(), eq(Duration::from_secs(5)));

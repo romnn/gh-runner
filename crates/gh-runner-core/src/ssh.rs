@@ -56,8 +56,17 @@ pub enum SshError {
 pub(crate) struct RunnerSession {
     /// The `ssh` process, which ends when the runner does.
     pub(crate) child: Child,
-    /// The session's open input on a guest that ends its runner's job once the input ends.
-    pub(crate) input: Option<ChildStdin>,
+    /// How gh-runner asks the runner to end its job, until it asked.
+    pub(crate) end: Option<EndRequest>,
+}
+
+/// How gh-runner asks a runner to end its job.
+#[derive(Debug)]
+pub(crate) enum EndRequest {
+    /// Closing the session's input, which the guest waits for.
+    CloseInput(ChildStdin),
+    /// Running this script in the guest, in a session of its own.
+    Script(&'static str),
 }
 
 /// Runs `ssh` and `scp` against guests with gh-runner's key.
@@ -225,12 +234,12 @@ impl Ssh {
     ///
     /// The session's input carries secrets, such as the runner's config, so they never appear
     /// in a host process's arguments.
-    /// When `start` is stoppable, the input stays open in the returned session, and dropping
-    /// it asks the runner to end its job.
+    /// When closing the input asks the runner to end its job, the input stays open in the
+    /// returned session.
     pub(crate) async fn start_runner(
         &self,
         vm: &Vm,
-        start: &RunnerStart,
+        start: RunnerStart,
         log: std::fs::File,
     ) -> Result<RunnerSession, SshError> {
         let spawn_error = |source| SshError::Spawn {
@@ -251,11 +260,11 @@ impl Ssh {
                 .await
                 .map_err(spawn_error)?;
         }
-        Ok(RunnerSession {
-            child,
-            // Dropping the input sends the end of input that the guest waits for.
-            input: input.filter(|_| start.stoppable),
-        })
+        let end = match start.stop_script {
+            Some(script) => Some(EndRequest::Script(script)),
+            None => input.map(EndRequest::CloseInput),
+        };
+        Ok(RunnerSession { child, end })
     }
 
     /// Returns an `ssh` command that runs `remote_command` in the guest.
