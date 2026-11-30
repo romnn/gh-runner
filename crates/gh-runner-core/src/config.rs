@@ -837,11 +837,18 @@ fn absolute_tart_home(path: &Path, home: String) -> Result<String, ConfigError> 
 }
 
 /// Derives `<name>-<cpus>c-<memory in whole GiB>g` in lowercase, where the name defaults to the
-/// last path part of the image without its tag.
+/// last path part of the image without its tag and without the prefix `gh-runner-`.
+///
+/// The prefix stands in for the path `gh-runner/` of the incus recipes' images, as a tart VM
+/// name cannot hold a `/`.
 fn label_text(name: Option<&str>, image: &str, cpus: NonZeroU32, memory: Size) -> String {
     let name = name.unwrap_or_else(|| {
         let last_part = image.rsplit('/').next().unwrap_or(image);
-        last_part.split(':').next().unwrap_or(last_part)
+        let untagged = last_part.split(':').next().unwrap_or(last_part);
+        untagged
+            .strip_prefix("gh-runner-")
+            .filter(|rest| !rest.is_empty())
+            .unwrap_or(untagged)
     });
     format!("{name}-{cpus}c-{}g", memory.whole_gib()).to_lowercase()
 }
@@ -860,7 +867,7 @@ fn checked_label(label: String) -> Result<Label, String> {
 mod tests {
     use super::{
         Config, ConfigError, ConfigFiles, HostResources, Label, ProviderKind, RepositoryName,
-        RepositoryPattern, Size, Sources, candidates,
+        RepositoryPattern, Size, Sources, candidates, label_text,
     };
     use googletest::prelude::*;
     use indoc::indoc;
@@ -990,6 +997,18 @@ mod tests {
         "#})
         .unwrap();
         assert_eq!(config.runners[0].label.as_str(), "macos-sequoia-base-4c-8g");
+    }
+
+    /// The prefix `gh-runner-` of the tart recipe's VM goes, like the path `gh-runner/` of the
+    /// incus recipes' images.
+    #[test]
+    fn default_name_strips_the_gh_runner_prefix() {
+        let memory: Size = "8GiB".parse().unwrap();
+        let label = |image| label_text(None, image, NonZeroU32::new(4).unwrap(), memory);
+        assert_eq!(label("gh-runner-macos-sequoia"), "macos-sequoia-4c-8g");
+        assert_eq!(label("gh-runner/ubuntu22"), "ubuntu22-4c-8g");
+        assert_eq!(label("gh-runner-"), "gh-runner--4c-8g");
+        assert_eq!(label("my-gh-runner-image"), "my-gh-runner-image-4c-8g");
     }
 
     /// Unset budgets default to the host's CPUs and memory, and unset locations to the

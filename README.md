@@ -205,7 +205,8 @@ provider = "incus"
 # The base image each VM boots from, by its incus alias or tart VM name.
 image = "gh-runner/ubuntu22"
 
-# The first part of the label; default: the image name without path and tag.
+# The first part of the label; default: the image name without path, tag and the
+# prefix gh-runner-.
 name = "ubuntu22"
 
 # CPUs and memory of each VM. Together with the name they make the label

@@ -44,7 +44,8 @@ cpus = 16
 memory = "32GiB"
 ```
 
-Jobs request it as `ubuntu24-16c-32g`: the label takes the image name without path and tag.
+Jobs request it as `ubuntu24-16c-32g`: the label takes the image name without path, tag and the
+prefix `gh-runner-`.
 
 ## Start from a recipe
 
