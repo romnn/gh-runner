@@ -457,8 +457,12 @@ async fn delete_leftovers(context: &Context, pending: &mut Vec<String>) -> Resul
 /// No runner task may run meanwhile, as it owns its VM's record.
 async fn delete_vms(context: &Context, pending: &mut Vec<String>, show_progress: &impl Fn()) {
     for vm in context.records.vms() {
-        if runner::delete_vm(context, &vm, &mut None).await == VmDeletion::Pending {
-            pending.push(vm.name);
+        match runner::delete_vm(context, &vm).await {
+            VmDeletion::Gone => {}
+            VmDeletion::Pending => pending.push(vm.name),
+            VmDeletion::Failed(reason) => context
+                .reporter
+                .vm_eprint(&vm.name, format!("deleting the VM failed: {reason}")),
         }
         show_progress();
     }
@@ -1774,10 +1778,10 @@ mod tests {
 
         let reason = Err(UpError::StaleListing);
         state.drain(&reason);
-        assert_eq!(
-            crate::runner::delete_vm(&context, &vm, &mut None).await,
-            VmDeletion::Failed
-        );
+        assert!(matches!(
+            crate::runner::delete_vm(&context, &vm).await,
+            VmDeletion::Failed(_)
+        ));
         let result = report_leftovers(&context, &[], reason);
 
         let messages = context.reporter.snapshot(Instant::now()).messages;

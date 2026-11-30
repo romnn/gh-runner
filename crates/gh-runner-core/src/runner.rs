@@ -331,6 +331,7 @@ pub(crate) async fn run(
 ///
 /// Each try at the VM is followed by one at the runner's registration, if one is recorded,
 /// so a 404 for the registration of a deleted VM drops its record.
+/// A failure is reported once for each new reason.
 /// A failed try at the VM is followed by the next one [`DELETION_RETRY_INTERVAL`] later,
 /// which cuts short a registration deletion that still waits, as for a GitHub rate limit;
 /// the registration's record stays for a later try.
@@ -344,14 +345,30 @@ async fn remove(
     events: &mpsc::UnboundedSender<Event>,
     shutdown: &mut watch::Receiver<Stop>,
 ) {
-    let mut last_failure = None;
+    let mut reported = None;
     loop {
         // A try that starts once a shutdown began is the last.
         let last = *shutdown.borrow() != Stop::None;
-        if delete_vm(context, record, &mut last_failure).await != VmDeletion::Failed {
+        let VmDeletion::Failed(reason) = delete_vm(context, record).await else {
             notify(&context.reporter, events, Event::VmGone { id });
             until_shutdown(shutdown, resolve_recorded(context, &record.name)).await;
             return;
+        };
+        // A reason an earlier try reported already is not repeated.
+        if reported.as_ref() != Some(&reason) {
+            let retry = if last {
+                String::new()
+            } else {
+                format!(
+                    "; trying again every {} seconds",
+                    DELETION_RETRY_INTERVAL.as_secs()
+                )
+            };
+            context.reporter.vm_eprint(
+                &record.name,
+                format!("deleting the VM failed: {reason}{retry}"),
+            );
+            reported = Some(reason);
         }
         if last {
             return;
@@ -843,7 +860,7 @@ pub(crate) fn notify(reporter: &Reporter, events: &mpsc::UnboundedSender<Event>,
 }
 
 /// What [`delete_vm`] did.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum VmDeletion {
     /// The VM is deleted, or absent while its launch can no longer create it, and its record
     /// is gone.
@@ -851,8 +868,9 @@ pub(crate) enum VmDeletion {
     /// The VM is absent, but its launch may still create it, so its record stays for a later
     /// deletion.
     Pending,
-    /// The deletion failed, so the VM may still be there, and its record stays.
-    Failed,
+    /// The deletion failed for the reason it carries, so the VM may still be there, and its
+    /// record stays.
+    Failed(String),
 }
 
 /// Deletes a VM and says what it did.
@@ -862,14 +880,8 @@ pub(crate) enum VmDeletion {
 /// more than [`LAUNCH_SETTLE_TIME`] ago.
 /// The record of an absent VM whose launch may still create it stays, so a later deletion
 /// finds the VM once it appears.
-/// A failure is reported unless `last_failure`, the message of the previous try's failure at
-/// the same VM, is the same, so a deletion that keeps failing for one reason says so once;
-/// `last_failure` is updated for the next try.
-pub(crate) async fn delete_vm(
-    context: &Context,
-    vm: &VmRecord,
-    last_failure: &mut Option<String>,
-) -> VmDeletion {
+/// A failure is left to the caller to report, which knows whether another try follows.
+pub(crate) async fn delete_vm(context: &Context, vm: &VmRecord) -> VmDeletion {
     let VmRecord {
         name,
         provider,
@@ -882,14 +894,7 @@ pub(crate) async fn delete_vm(
     let launch_age = launching_since.map(|at| unix_now().saturating_sub(at));
     let settle_secs = LAUNCH_SETTLE_TIME.as_secs();
     match (destroyed, launch_age) {
-        (Err(err), _) => {
-            let message = format!("deleting the VM failed: {}", error_chain(err.as_ref()));
-            if last_failure.as_ref() != Some(&message) {
-                reporter.vm_eprint(name, &message);
-                *last_failure = Some(message);
-            }
-            return VmDeletion::Failed;
-        }
+        (Err(err), _) => return VmDeletion::Failed(error_chain(err.as_ref())),
         (Ok(Destroyed::Absent), Some(launch_age)) if launch_age <= settle_secs => {
             reporter.vm_print(
                 name,
@@ -1083,7 +1088,7 @@ pub(crate) mod tests {
         Arch, BoxFuture, Destroyed, GuestOs, LaunchError, Provider, ProviderError, Vm, VmSpec,
     };
     use crate::records::{Records, RegistrationRecord, VmRecord};
-    use crate::report::{Message, Reporter};
+    use crate::report::{Level, Message, Reporter};
     use crate::selection::Selection;
     use crate::ssh::Ssh;
     use crate::status::Phase;
@@ -1494,6 +1499,16 @@ pub(crate) mod tests {
         // The shutdown gave the VM one more try, and no try reported it gone.
         assert_that!(*destroyed.lock(), len(eq(3)));
         assert!(!reported_gone(&mut received));
+        // The three tries failed for one reason, which was reported once.
+        let mut messages = context.reporter.snapshot(Instant::now()).messages;
+        messages.retain(|message| message.level == Level::Error);
+        assert_that!(
+            messages,
+            elements_are![matches_pattern!(Message {
+                text: eq("deleting the VM failed: the VM is stuck; trying again every 30 seconds"),
+                ..
+            })]
+        );
         // From the shutdown on, the registration is `up`'s to delete, so the task left it.
         assert_that!(context.records.registrations(), len(eq(1)));
         let reloaded = Records::load(directory.path()).unwrap();
@@ -1532,10 +1547,7 @@ pub(crate) mod tests {
         context.records.add_vm(record.clone()).unwrap();
 
         // No VM is there now, but the record stays on disk.
-        assert_eq!(
-            delete_vm(&context, &record, &mut None).await,
-            VmDeletion::Pending
-        );
+        assert_eq!(delete_vm(&context, &record).await, VmDeletion::Pending);
         assert_that!(
             Records::load(directory.path()).unwrap().vms(),
             elements_are![eq(&record)]
@@ -1543,10 +1555,7 @@ pub(crate) mod tests {
 
         // The launch creates the VM after all, and the next deletion finds and deletes it.
         existing.lock().push(record.name.clone());
-        assert_eq!(
-            delete_vm(&context, &record, &mut None).await,
-            VmDeletion::Gone
-        );
+        assert_eq!(delete_vm(&context, &record).await, VmDeletion::Gone);
         assert_that!(*existing.lock(), is_empty());
         assert_that!(context.records.vms(), is_empty());
     }
@@ -1566,10 +1575,7 @@ pub(crate) mod tests {
         let settled = launching(LAUNCH_SETTLE_TIME.as_secs() + 60);
         for record in [&returned, &settled] {
             context.records.add_vm(record.clone()).unwrap();
-            assert_eq!(
-                delete_vm(&context, record, &mut None).await,
-                VmDeletion::Gone
-            );
+            assert_eq!(delete_vm(&context, record).await, VmDeletion::Gone);
         }
 
         assert_that!(context.records.vms(), is_empty());
@@ -1581,44 +1587,6 @@ pub(crate) mod tests {
                 vm: some(eq("gh-runner-a")),
                 ..
             }))
-        );
-    }
-
-    /// Tries that fail for the same reason report it once, and the try that deletes the VM
-    /// reports that.
-    #[tokio::test]
-    async fn a_deletion_that_keeps_failing_reports_its_reason_once() {
-        let directory = tempfile::tempdir().unwrap();
-        let fail_destroy = Arc::new(AtomicBool::new(true));
-        let provider = FakeProvider {
-            existing: Arc::new(Mutex::new(vec!["gh-runner-a".to_owned()])),
-            fail_destroy: Arc::clone(&fail_destroy),
-            ..FakeProvider::default()
-        };
-        let context = context(provider, unused_github(), directory.path());
-        let record = launching(60);
-
-        let mut last_failure = None;
-        for _ in 0..3 {
-            assert_eq!(
-                delete_vm(&context, &record, &mut last_failure).await,
-                VmDeletion::Failed
-            );
-        }
-        fail_destroy.store(false, Ordering::Relaxed);
-        assert_eq!(
-            delete_vm(&context, &record, &mut last_failure).await,
-            VmDeletion::Gone
-        );
-
-        let messages = context.reporter.snapshot(Instant::now()).messages;
-        let texts: Vec<&str> = messages
-            .iter()
-            .map(|message| message.text.as_str())
-            .collect();
-        assert_eq!(
-            texts,
-            ["deleting the VM failed: the VM is stuck", "VM deleted"]
         );
     }
 

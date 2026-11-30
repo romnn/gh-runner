@@ -77,11 +77,8 @@ pub enum IncusError {
     },
     /// The instance is still being created, as by an `incus init` whose client gave up while
     /// the server went on.
-    #[error("incus is still creating instance {name}; gh-runner deletes it once incus is done")]
-    Creating {
-        /// The instance's name.
-        name: String,
-    },
+    #[error("incus is still creating the instance")]
+    Creating,
     /// The instance vanished after it was created.
     #[error("instance {name} disappeared")]
     Missing {
@@ -148,10 +145,7 @@ impl Provider for Incus {
                 Err(IncusError::Failed { stderr, .. })
                     if stderr.contains(r#"busy running a "create" operation"#) =>
                 {
-                    Err(IncusError::Creating {
-                        name: name.to_owned(),
-                    }
-                    .into())
+                    Err(IncusError::Creating.into())
                 }
                 Err(err) => Err(err.into()),
             }
