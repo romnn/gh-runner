@@ -9,7 +9,7 @@
 
 use crate::config::{Config, RepositoryName, RunnerKind, Size};
 use crate::demand::{RepositoryDemand, Route};
-use crate::github::Repository;
+use crate::github::{ListedRepository, Repository};
 use crate::runner;
 use crate::scope::Held;
 use crate::status::{JobEnd, Phase, PhaseChange, VmStatus};
@@ -125,17 +125,28 @@ impl Admission {
         admitted
     }
 
-    /// Decides from `demand`, a read of its repository, whether an unconfirmed runner still has
-    /// a job to take, right before it registers.
+    /// Decides from `demand`, a read of its repository, and `row`, the repository as GitHub
+    /// described it at the end of that read, whether an unconfirmed runner may register now.
     ///
+    /// The row must still describe the repository the runner was admitted for, by its id and
+    /// its name, as one the runner's kind in `config` may serve: administered by the `gh`
+    /// login, and private, or public with the kind's consent.
+    /// Without a row, as when it could not be read, the runner is refused.
     /// Confirmed runners come first: the runner may register only while its route has more
     /// queued jobs than confirmed runners without a job.
     /// A confirmed runner is registering from then on.
     /// A refused runner leaves, so it is removing from then on and no longer covers a job when
     /// the same read answers the next question.
-    pub(crate) fn confirm(&mut self, id: RunnerId, demand: &RepositoryDemand) -> bool {
+    pub(crate) fn confirm(
+        &mut self,
+        id: RunnerId,
+        demand: &RepositoryDemand,
+        row: Option<&ListedRepository>,
+        config: &Config,
+    ) -> bool {
         let Some(Reservation {
             route,
+            repository,
             phase: Phase::Launching | Phase::Confirming,
             ..
         }) = self.reservations.get(&id)
@@ -145,10 +156,15 @@ impl Admission {
         if route.repository != demand.repository.id {
             return false;
         }
+        let unchanged = row.is_some_and(|row| {
+            row.id == route.repository
+                && row.full_name.eq_ignore_ascii_case(repository)
+                && row.is_eligible_for(config.kind(route.label.as_str()))
+        });
         let confirmed_without_job = self.count(route, |phase| {
             matches!(phase, Phase::Registering | Phase::Waiting)
         });
-        let confirmed = demand.queued(&route.label) > confirmed_without_job;
+        let confirmed = unchanged && demand.queued(&route.label) > confirmed_without_job;
         let next = if confirmed {
             Phase::Registering
         } else {
@@ -305,7 +321,7 @@ mod tests {
     use super::{Admission, Admitted, RunnerId};
     use crate::config::{Config, HostResources, RunnerKind};
     use crate::demand::{Job, RepositoryDemand};
-    use crate::github::{Repository, RepositoryId};
+    use crate::github::{ListedRepository, Permissions, Repository, RepositoryId};
     use crate::status::Phase;
     use googletest::prelude::*;
     use std::num::NonZeroU32;
@@ -374,6 +390,22 @@ mod tests {
         RepositoryDemand::new(repository, &jobs, &labels)
     }
 
+    /// The repository of `demand` as GitHub describes it: private and administered by the `gh`
+    /// login.
+    fn row_of(demand: &RepositoryDemand) -> ListedRepository {
+        ListedRepository {
+            id: demand.repository.id,
+            full_name: demand.repository.name.clone(),
+            visibility: "private".to_owned(),
+            permissions: Permissions { admin: true },
+        }
+    }
+
+    /// Confirms runner `id` from `demand` and the unchanged row of its repository.
+    fn confirm(admission: &mut Admission, id: RunnerId, demand: &RepositoryDemand) -> bool {
+        admission.confirm(id, demand, Some(&row_of(demand)), &config())
+    }
+
     fn admit(admission: &mut Admission, demand: &RepositoryDemand) -> Vec<Admitted> {
         let kinds = kinds();
         admission.admit(demand, &kinds.iter().collect::<Vec<_>>(), "host")
@@ -408,7 +440,7 @@ mod tests {
         assert_that!(admit(&mut admission, &queued), is_empty());
 
         // A registered runner waiting for its job still covers it.
-        assert!(admission.confirm(first.id, &queued));
+        assert!(confirm(&mut admission, first.id, &queued));
         assert_that!(admit(&mut admission, &queued), is_empty());
     }
 
@@ -503,14 +535,45 @@ mod tests {
 
         // A read of another repository decides nothing for these runners.
         let other = demand_of(2, &[("small-4c-8g", "2026-11-28T03:00:01Z")]);
-        assert!(!admission.confirm(first.id, &other));
+        assert!(!confirm(&mut admission, first.id, &other));
 
         // One job was taken elsewhere while both VMs booted.
         let one_left = demand(&[("small-4c-8g", "2026-11-28T03:00:01Z")]);
-        assert!(admission.confirm(first.id, &one_left));
-        assert!(!admission.confirm(second.id, &one_left));
+        assert!(confirm(&mut admission, first.id, &one_left));
+        assert!(!confirm(&mut admission, second.id, &one_left));
         // Confirming twice does not register twice.
-        assert!(!admission.confirm(first.id, &one_left));
+        assert!(!confirm(&mut admission, first.id, &one_left));
+    }
+
+    /// A runner is refused at confirmation, and leaves, unless the row read with the demand
+    /// still describes its repository as one its kind may serve.
+    #[test]
+    fn confirm_rechecks_the_repository() {
+        let queued = demand(&[("small-4c-8g", "2026-11-28T03:00:00Z")]);
+        let refused = |row: Option<ListedRepository>| {
+            let mut admission = admission();
+            let [runner] = admit(&mut admission, &queued).try_into().unwrap();
+            let confirmed = admission.confirm(runner.id, &queued, row.as_ref(), &config());
+            !confirmed && phase(&admission, runner.id) == Some(Phase::Removing)
+        };
+
+        // The unchanged row confirms the runner.
+        assert!(!refused(Some(row_of(&queued))));
+        // A new repository under the old name, a renamed one, one that turned public without
+        // the kind's consent, one the login no longer administers, and a row that could not
+        // be read
+        let changes: [fn(&mut ListedRepository); 4] = [
+            |row| row.id = RepositoryId(2),
+            |row| row.full_name = "o/renamed".parse().unwrap(),
+            |row| row.visibility = "public".to_owned(),
+            |row| row.permissions.admin = false,
+        ];
+        for change in changes {
+            let mut row = row_of(&queued);
+            change(&mut row);
+            assert!(refused(Some(row)));
+        }
+        assert!(refused(None));
     }
 
     /// Returns the phase of runner `id`'s reservation.
@@ -527,7 +590,7 @@ mod tests {
         let queued = demand(&vec![("small-4c-8g", "2026-11-28T03:00:00Z"); jobs]);
         let runners = admit(admission, &queued);
         for runner in &runners {
-            assert!(admission.confirm(runner.id, &queued));
+            assert!(confirm(admission, runner.id, &queued));
             admission.set_phase(runner.id, Phase::Waiting);
         }
         runners
@@ -595,7 +658,7 @@ mod tests {
                 ("small-4c-8g", "2026-11-28T03:00:01Z"),
             ]);
             let [waiting, confirming] = admit(&mut admission, &two_jobs).try_into().unwrap();
-            assert!(admission.confirm(waiting.id, &two_jobs));
+            assert!(confirm(&mut admission, waiting.id, &two_jobs));
             admission.set_phase(waiting.id, Phase::Waiting);
             admission.set_phase(confirming.id, Phase::Confirming);
             (admission, waiting, confirming)
@@ -603,14 +666,14 @@ mod tests {
 
         // The refused runner leaves, so the waiting one stays for the job.
         let (mut admission, waiting, confirming) = setup();
-        assert!(!admission.confirm(confirming.id, &one_job));
+        assert!(!confirm(&mut admission, confirming.id, &one_job));
         assert_eq!(phase(&admission, confirming.id), Some(Phase::Removing));
         assert!(!admission.may_retire(waiting.id, &one_job));
 
         // The waiting runner retires, so the confirming one registers for the job.
         let (mut admission, waiting, confirming) = setup();
         assert!(admission.may_retire(waiting.id, &one_job));
-        assert!(admission.confirm(confirming.id, &one_job));
+        assert!(confirm(&mut admission, confirming.id, &one_job));
         assert_eq!(phase(&admission, confirming.id), Some(Phase::Registering));
     }
 }

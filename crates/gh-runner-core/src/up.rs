@@ -5,7 +5,9 @@ use crate::admission::{Admission, RunnerId};
 use crate::config::{RepositoryName, Size};
 use crate::demand::{Job, RepositoryDemand};
 use crate::error_chain;
-use crate::github::{GitHub, GitHubError, Listing, PageCache, Repository, RepositoryId};
+use crate::github::{
+    GitHub, GitHubError, ListedRepository, Listing, PageCache, Repository, RepositoryId,
+};
 use crate::package::Packages;
 use crate::provider::BoxFuture;
 #[cfg(unix)]
@@ -626,6 +628,9 @@ struct JobsRead {
     /// When the read started; it answers the questions asked until then.
     started: Instant,
     jobs: Result<Vec<Job>, GitHubError>,
+    /// The repository as GitHub described it right after its jobs were read, fetched only when
+    /// a runner of it waited to register as the read started and the jobs were read.
+    row: Option<Result<ListedRepository, GitHubError>>,
     cache: PageCache,
 }
 
@@ -662,14 +667,7 @@ async fn discover(
                     let public: Vec<_> =
                         rows.iter().filter(|row| row.is_public()).cloned().collect();
                     if !public.is_empty() {
-                        runner::notify(
-                            &context.reporter,
-                            &events,
-                            Event::Checked {
-                                rows: public,
-                                reply: None,
-                            },
-                        );
+                        runner::notify(&context.reporter, &events, Event::Checked { rows: public });
                     }
                 })
                 .await
@@ -896,7 +894,7 @@ impl<'a> Admitter<'a> {
                     if wake.is_some() => {}
                 read = finish(&mut self.reading) => {
                     self.reading = None;
-                    self.demand_read(read);
+                    self.demand_read(read)?;
                 }
             }
         }
@@ -934,6 +932,7 @@ impl<'a> Admitter<'a> {
                 repository,
                 mut cache,
             } => {
+                let confirming = confirming(repository.id);
                 let read = Box::pin({
                     let repository = repository.clone();
                     async move {
@@ -941,10 +940,18 @@ impl<'a> Admitter<'a> {
                             .github
                             .active_jobs(&repository.name, &mut cache)
                             .await;
+                        // The row comes last, so a runner is confirmed with the freshest
+                        // description of its repository.
+                        let row = if confirming && jobs.is_ok() {
+                            Some(context.github.repository(&repository.name).await)
+                        } else {
+                            None
+                        };
                         JobsRead {
                             repository: repository.id,
                             started: now,
                             jobs,
+                            row,
                             cache,
                         }
                     }
@@ -987,13 +994,7 @@ impl<'a> Admitter<'a> {
                 }
                 self.questions.push(question);
             }
-            Event::Checked { rows, reply } => {
-                let checked = self.scope.check(&rows, false, &self.held());
-                if let Some(reply) = reply {
-                    answer(reply, checked.is_ok());
-                }
-                return checked;
-            }
+            Event::Checked { rows } => return self.scope.check(&rows, false, &self.held()),
             Event::Listed(listing) => return self.listed(&listing),
             report => self.runners.follow(report),
         }
@@ -1022,21 +1023,32 @@ impl<'a> Admitter<'a> {
     }
 
     /// Takes a finished demand read, which answers the questions about its repository asked
-    /// before it started.
+    /// before it started, and returns the safety rule's error when the repository's row stops
+    /// `up`.
     ///
     /// A complete read answers them and admits runners from the demand it read alone; a
     /// failed read denies them and admits nothing.
-    fn demand_read(&mut self, read: JobsRead) {
+    /// A runner that waits to register is answered only by a read that also fetched the
+    /// repository's row, or denied by a failed one.
+    fn demand_read(&mut self, read: JobsRead) -> Result<(), UpError> {
         let JobsRead {
             repository,
             started,
             jobs,
+            row,
             cache,
         } = read;
+        if let Some(Ok(row)) = &row {
+            self.scope
+                .check(std::slice::from_ref(row), false, &self.held())?;
+        }
+        let answers_confirms = row.is_some() || jobs.is_err();
         let answered: Vec<Question> = self
             .questions
             .extract_if(.., |question| {
-                question.repository == repository && question.asked <= started
+                question.repository == repository
+                    && question.asked <= started
+                    && (answers_confirms || matches!(question.kind, QuestionKind::MayRetire))
             })
             .collect();
         let demand = match self.scope.finish_read(repository, cache) {
@@ -1066,16 +1078,34 @@ impl<'a> Admitter<'a> {
             for question in answered {
                 answer(question.reply, false);
             }
-            return;
+            return Ok(());
         };
+        let row = match row {
+            Some(Ok(row)) => Some(row),
+            Some(Err(err)) => {
+                self.runners.context.reporter.eprint(format!(
+                    "reading {} to register its runners failed: {}",
+                    demand.repository.name,
+                    error_chain(&err)
+                ));
+                None
+            }
+            None => None,
+        };
+        let config = self.runners.context.selection.config();
         for question in answered {
             let value = match question.kind {
-                QuestionKind::Confirm => self.runners.admission.confirm(question.id, &demand),
+                QuestionKind::Confirm => {
+                    self.runners
+                        .admission
+                        .confirm(question.id, &demand, row.as_ref(), config)
+                }
                 QuestionKind::MayRetire => self.runners.admission.may_retire(question.id, &demand),
             };
             answer(question.reply, value);
         }
         self.spawn_admitted(&demand);
+        Ok(())
     }
 
     /// Starts a runner task for every runner the admission admits for `demand`.
@@ -1330,12 +1360,12 @@ mod tests {
 
         // A complete read with one queued job admits a runner, which launches.
         let started = now - Duration::from_secs(3);
-        state.demand_read(JobsRead {
-            repository: RepositoryId(1),
-            started,
-            jobs: Ok(vec![queued_job(&label)]),
-            cache: PageCache::default(),
-        });
+        state
+            .demand_read(JobsRead {
+                started,
+                ..one_job(&context)
+            })
+            .unwrap();
         state.runners.publish(Stage::Serving, state.scope.queue());
         let published = context.reporter.status();
         assert_eq!(published.stage, Stage::Serving);
@@ -1372,21 +1402,20 @@ mod tests {
             id,
             repository: RepositoryId(1),
             kind: QuestionKind::Confirm,
-            asked: Instant::now(),
+            asked: started,
             reply,
         });
         state.handle_event(ask).unwrap();
         assert_eq!(phase(&mut state), Phase::Confirming);
         assert_eq!(phase(&mut state).to_string(), "registering");
-        let demand = crate::demand::RepositoryDemand::new(
-            Repository {
-                id: RepositoryId(1),
-                name: "o/r".parse().unwrap(),
-            },
-            &[queued_job(&label)],
-            std::slice::from_ref(&label),
-        );
-        assert!(state.runners.admission.confirm(id, &demand));
+        // A read that also read the repository confirms the runner.
+        state
+            .demand_read(JobsRead {
+                started,
+                row: Some(Ok(listing(&[(1, "o/r")]).rows.remove(0))),
+                ..one_job(&context)
+            })
+            .unwrap();
         assert_eq!(phase(&mut state), Phase::Registering);
         for next in [Phase::Waiting, Phase::Running, Phase::Removing] {
             state.runners.follow(Event::Phase { id, phase: next });
@@ -1402,12 +1431,13 @@ mod tests {
         assert_eq!(state.runners.tasks.len(), 1);
 
         // A failed read keeps the earlier count and marks the total partial.
-        state.demand_read(JobsRead {
-            repository: RepositoryId(1),
-            started: now,
-            jobs: Err(crate::github::GitHubError::NoToken),
-            cache: PageCache::default(),
-        });
+        state
+            .demand_read(JobsRead {
+                started: now,
+                jobs: Err(crate::github::GitHubError::NoToken),
+                ..one_job(&context)
+            })
+            .unwrap();
         state.runners.publish(Stage::Serving, state.scope.queue());
         assert_that!(
             context.reporter.status().queue,
@@ -1514,12 +1544,15 @@ mod tests {
 
         // A read with one queued job starts a runner task, whose launch finds no capacity and
         // whose VM deletion then hangs.
-        state.demand_read(JobsRead {
-            repository: RepositoryId(1),
-            started: now,
-            jobs: Ok(vec![queued_job(&label)]),
-            cache: PageCache::default(),
-        });
+        state
+            .demand_read(JobsRead {
+                repository: RepositoryId(1),
+                started: now,
+                jobs: Ok(vec![queued_job(&label)]),
+                row: None,
+                cache: PageCache::default(),
+            })
+            .unwrap();
         let name = state.runners.admission.vms()[0].name.clone();
         // The runner holds a registration, as a runner that ran a job does while its VM is
         // deleted.
@@ -1823,12 +1856,15 @@ mod tests {
         );
         assert!(scope.apply(&listing(&[(1, "o/r")]), &[], now).unwrap());
         let mut state = Admitter::new(&context, &shutdown, events, scope);
-        state.demand_read(JobsRead {
-            repository: RepositoryId(1),
-            started: now,
-            jobs: Ok(vec![queued_job(&label)]),
-            cache: PageCache::default(),
-        });
+        state
+            .demand_read(JobsRead {
+                repository: RepositoryId(1),
+                started: now,
+                jobs: Ok(vec![queued_job(&label)]),
+                row: None,
+                cache: PageCache::default(),
+            })
+            .unwrap();
 
         // Stop once the launch has created the VM and hangs.
         let stop = async {
@@ -1870,7 +1906,7 @@ mod tests {
         let (events, received) = mpsc::unbounded_channel();
         let mut state = Admitter::new(&context, &shutdown, events.clone(), scope_of_o_r(&context));
         // A runner starts, finds no capacity, and its VM deletion then fails.
-        state.demand_read(one_job(&context));
+        state.demand_read(one_job(&context)).unwrap();
 
         // A complete listing without `o/r` comes once the deletion failed.
         let list = async {
@@ -1943,12 +1979,15 @@ mod tests {
         );
         assert_eq!(state.runners.admission.reserved_cpus(), 2);
         // It covers no job, so the same demand starts another runner.
-        state.demand_read(JobsRead {
-            repository: RepositoryId(1),
-            started: Instant::now(),
-            jobs: Ok(vec![queued_job(&label)]),
-            cache: PageCache::default(),
-        });
+        state
+            .demand_read(JobsRead {
+                repository: RepositoryId(1),
+                started: Instant::now(),
+                jobs: Ok(vec![queued_job(&label)]),
+                row: None,
+                cache: PageCache::default(),
+            })
+            .unwrap();
         assert_eq!(state.runners.admission.reserved_cpus(), 4);
     }
 
@@ -1978,6 +2017,7 @@ mod tests {
             jobs: Ok(vec![queued_job(
                 &context.selection.config().runners[0].label,
             )]),
+            row: None,
             cache: PageCache::default(),
         }
     }
@@ -2009,7 +2049,7 @@ mod tests {
         let (events, received) = mpsc::unbounded_channel();
         let mut state = Admitter::new(&context, &shutdown, events, scope_of_o_r(&context));
         // A runner starts, finds no capacity, and deletes its VM, then its registration.
-        state.demand_read(one_job(&context));
+        state.demand_read(one_job(&context)).unwrap();
         let name = state.runners.admission.vms()[0].name.clone();
         context
             .records
@@ -2072,19 +2112,14 @@ mod tests {
         let (events, received) = mpsc::unbounded_channel();
         let mut state = Admitter::new(&context, &shutdown, events.clone(), scope_of_o_r(&context));
         // A runner of `o/r` starts, finds no capacity, and its VM deletion hangs.
-        state.demand_read(one_job(&context));
+        state.demand_read(one_job(&context)).unwrap();
 
         let safety = async {
             entered.notified().await;
             // `o/public` turned public.
             let mut public = listing(&[(2, "o/public")]).rows;
             public[0].visibility = "public".to_owned();
-            events
-                .send(Event::Checked {
-                    rows: public,
-                    reply: None,
-                })
-                .unwrap();
+            events.send(Event::Checked { rows: public }).unwrap();
             // Its registration goes at once, while the drain waits for the hung VM.
             let deleted = tokio::time::timeout(Duration::from_secs(5), async {
                 while context.records.registration_count() > 0 {
@@ -2459,56 +2494,175 @@ mod tests {
         }
     }
 
-    /// A runner's check that shows a repository turned public under a kind without consent
-    /// stops serving with the safety rule's error, and the runner is refused at once.
+    /// Reserves a runner of `o/r` for one queued job, as a read of its demand would, without
+    /// starting its task, and returns its id.
+    fn reserve(state: &mut Admitter<'_>) -> RunnerId {
+        let label = state.runners.context.selection.config().runners[0]
+            .label
+            .clone();
+        let demand = crate::demand::RepositoryDemand::new(
+            Repository {
+                id: RepositoryId(1),
+                name: "o/r".parse().unwrap(),
+            },
+            &[queued_job(&label)],
+            std::slice::from_ref(&label),
+        );
+        let kinds = state.scope.kinds().to_vec();
+        let [admitted] = state
+            .runners
+            .admission
+            .admit(&demand, &kinds, "host")
+            .try_into()
+            .unwrap();
+        admitted.id
+    }
+
+    /// A read of a repository whose runner waits to register reads the repository too, last,
+    /// and the runner it confirms sends its registration request without any request of its
+    /// own before it.
     #[tokio::test]
-    async fn a_check_that_stops_up_refuses_the_runner() {
+    async fn a_confirmed_runner_sends_its_registration_next() {
+        // GitHub as the loop sees it: one queued job of the kind, and `o/r` private and
+        // administered.
+        let label = crate::runner::tests::config("small", 2, "2GiB").runners[0]
+            .label
+            .clone();
+        let row = r#"{"id": 1, "full_name": "o/r", "visibility": "private", "permissions": {"admin": true}}"#;
+        let jobs = format!(
+            r#"{{"jobs": [{{"id": 1, "status": "queued", "labels": ["{label}"], "created_at": "2026-11-28T03:00:00Z"}}]}}"#
+        );
+        let read: Arc<Mutex<Vec<String>>> = Arc::default();
+        let respond: test_server::Respond = Arc::new({
+            let read = Arc::clone(&read);
+            move |request| {
+                read.lock().push(request.path.clone());
+                let body = match request.path.split('&').next().unwrap_or_default() {
+                    "/repos/o/r" => row,
+                    "/repos/o/r/actions/runs?status=queued" => r#"{"workflow_runs": [{"id": 5}]}"#,
+                    path if path.starts_with("/repos/o/r/actions/runs?status=") => {
+                        r#"{"workflow_runs": []}"#
+                    }
+                    "/repos/o/r/actions/runs/5/jobs?filter=latest" => &jobs,
+                    path => panic!("unexpected request for {path}"),
+                };
+                Some(Reply::json(200, body))
+            }
+        });
+        let api = test_server::start(respond).await;
+        let github = GitHub::with_api(&api, "token".to_owned()).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let context = Arc::new(context(FakeProvider::default(), github, directory.path()));
+
+        // GitHub as the runner sees it, which records every request it gets.
+        let runner_directory = tempfile::tempdir().unwrap();
+        let sent: Arc<Mutex<Vec<String>>> = Arc::default();
+        let respond: test_server::Respond = Arc::new({
+            let sent = Arc::clone(&sent);
+            move |request| {
+                sent.lock()
+                    .push(format!("{} {}", request.method, request.path));
+                Some(Reply::json(
+                    201,
+                    r#"{"runner": {"id": 7, "name": "gh-runner-a"}, "encoded_jit_config": "abc"}"#,
+                ))
+            }
+        });
+        let api = test_server::start(respond).await;
+        let github = GitHub::with_api(&api, "token".to_owned()).unwrap();
+        let runner_context = Arc::new(crate::runner::tests::context(
+            FakeProvider::default(),
+            github,
+            runner_directory.path(),
+        ));
+
+        // `o/r` is served and was never read, so its read starts at once.
+        let now = Instant::now();
+        let mut scope = Scope::new(
+            context.selection.kinds().collect(),
+            None,
+            &context.reporter,
+            now,
+        );
+        assert!(scope.apply(&listing(&[(1, "o/r")]), &[], now).unwrap());
+        let shutdown = watch::Sender::new(false);
+        let (events, mut received) = mpsc::unbounded_channel();
+        let mut state = Admitter::new(&context, &shutdown, events.clone(), scope);
+        let id = reserve(&mut state);
+        // The runner asks before the loop serves, so the first read answers it.
+        let runner = tokio::spawn(async move {
+            crate::runner::tests::register_runner(&runner_context, id, &events).await
+        });
+        let ask = received.recv().await.unwrap();
+        state.handle_event(ask).unwrap();
+
+        let registered = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                stopped = state.serve(&mut received) => panic!("serving stopped: {stopped:?}"),
+                registered = runner => registered.unwrap(),
+            }
+        })
+        .await
+        .expect("the runner did not register");
+
+        // The read ended with the repository, and the runner's only request registered it.
+        assert_eq!(registered, Some(7));
+        let read = read.lock();
+        assert_eq!(read.last().map(String::as_str), Some("/repos/o/r"));
+        assert_eq!(
+            read.iter()
+                .filter(|path| path.as_str() == "/repos/o/r")
+                .count(),
+            1
+        );
+        assert_that!(
+            *sent.lock(),
+            elements_are![ends_with("/repos/o/r/actions/runners/generate-jitconfig")]
+        );
+        assert_that!(sent.lock()[0], starts_with("POST "));
+    }
+
+    /// A read whose row shows the repository turned public under a kind without consent stops
+    /// serving with the safety rule's error, and the runner that waits to register is not
+    /// confirmed.
+    #[tokio::test]
+    async fn a_repository_turned_public_is_refused_at_confirmation() {
         let directory = tempfile::tempdir().unwrap();
         let context = Arc::new(context(
             FakeProvider::default(),
             unused_github(),
             directory.path(),
         ));
-        let config = Config::parse(
-            "[[runners]]\nrepositories = [\"o/*\"]\nprovider = \"incus\"\nimage = \"i\"\n\
-             cpus = 2\nmemory = \"2GiB\"\n",
-            &HostResources {
-                cpus: NonZeroU32::new(4).unwrap(),
-                memory: "8GiB".parse().unwrap(),
-                tart_home: None,
-            },
-        )
-        .unwrap();
         let shutdown = watch::Sender::new(false);
-        let (events, mut received) = mpsc::unbounded_channel();
-        let now = Instant::now();
-        let mut scope = Scope::new(
-            config.runners.iter().collect(),
-            None,
-            &context.reporter,
-            now,
-        );
-        assert!(scope.apply(&listing(&[(1, "o/r")]), &[], now).unwrap());
-        let mut state = Admitter::new(&context, &shutdown, events.clone(), scope);
-        let mut public = listing(&[(1, "o/r")]).rows;
-        public[0].visibility = "public".to_owned();
-        let (reply, decision) = oneshot::channel();
-        events
-            .send(Event::Checked {
-                rows: public,
-                reply: Some(reply),
-            })
+        let (events, _events) = mpsc::unbounded_channel();
+        let mut state = Admitter::new(&context, &shutdown, events, scope_of_o_r(&context));
+        let id = reserve(&mut state);
+        let (reply, answer) = oneshot::channel();
+        state
+            .handle_event(Event::Ask(Question {
+                id,
+                repository: RepositoryId(1),
+                kind: QuestionKind::Confirm,
+                asked: Instant::now(),
+                reply,
+            }))
             .unwrap();
 
-        // Serving that goes on after the check fails the test instead of hanging it.
-        let stopped = tokio::time::timeout(Duration::from_secs(5), state.serve(&mut received))
-            .await
-            .expect("serving went on after the check");
+        // The read still finds the job queued, but `o/r` turned public.
+        let mut row = listing(&[(1, "o/r")]).rows.remove(0);
+        row.visibility = "public".to_owned();
+        let stopped = state.demand_read(JobsRead {
+            row: Some(Ok(row)),
+            ..one_job(&context)
+        });
 
-        assert_eq!(decision.await, Ok(false));
         assert_that!(
             stopped,
             err(matches_pattern!(UpError::PublicRepository { .. }))
         );
+        assert_eq!(state.runners.admission.vms()[0].phase, Phase::Confirming);
+        // The stop drops the question, which the runner reads as no.
+        drop(state.drain(&stopped));
+        assert!(!answer.await.unwrap_or(false));
     }
 }

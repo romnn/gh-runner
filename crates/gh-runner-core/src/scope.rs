@@ -152,7 +152,7 @@ impl<'a> Scope<'a> {
     }
 
     /// Applies the safety rule to `rows` from GitHub: a listing, complete when `complete`, or
-    /// the repository a runner checks before it registers.
+    /// the row of a repository whose runner waits to register, which a demand read fetched.
     ///
     /// A public row stops `up` when a kind without consent for its id serves it or names it
     /// in an exact pattern, or when a runner or registration record without consent holds
