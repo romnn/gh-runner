@@ -237,7 +237,8 @@ async fn pool(name: Option<&str>) -> Result<Pool, IncusError> {
 /// needs room for both, and [`SPARE_SPACE`] more, as they may share their space without
 /// showing it, as Btrfs subvolumes do.
 /// The check is an estimate from the archive's size, and skips what it cannot measure: an
-/// image incus does not list locally, and a daemon on another machine.
+/// image incus does not list locally, and a daemon on another machine or with its state
+/// elsewhere.
 async fn lacking_space(pool: &str, image: &str) -> Result<Option<String>, IncusError> {
     if read(&["remote", "get-default"]).await?.trim() != "local" {
         return Ok(None);
@@ -246,25 +247,33 @@ async fn lacking_space(pool: &str, image: &str) -> Result<Option<String>, IncusE
         return Ok(None);
     };
     let incus = Path::new(INCUS_DIRECTORY);
-    for path in [incus.join("storage-pools").join(pool), incus.join("images")] {
+    let paths = [incus.join("storage-pools").join(pool), incus.join("images")];
+    // Both directories exist only for a daemon with its state in `INCUS_DIRECTORY`.
+    let mut spaces = Vec::new();
+    for path in &paths {
         #[cfg(unix)]
-        let available = free_space(&path)?;
+        let available = free_space(path)?;
         // An incus daemon runs on Linux only, so none is local here.
         #[cfg(not(unix))]
         let available = None;
-        let missing =
-            available.and_then(|available| missing_space(image, image_size, &path, available));
-        if missing.is_some() {
-            return Ok(missing);
-        }
+        let Some(available) = available else {
+            return Ok(None);
+        };
+        spaces.push((path, available));
     }
-    Ok(None)
+    Ok(spaces
+        .into_iter()
+        .find_map(|(path, available)| missing_space(image, image_size, path, available)))
 }
 
 /// Returns the size of the archive of the local image `image`, an alias or a fingerprint or
 /// its prefix, with or without the remote `local:`, or `None` when incus lists no such image.
 async fn image_size(image: &str) -> Result<Option<u64>, IncusError> {
     let image = image.strip_prefix("local:").unwrap_or(image);
+    // An empty name stands for an image incus resolves itself.
+    if image.is_empty() {
+        return Ok(None);
+    }
     let command = ["image", "list", image, "--format", "json"];
     let images: Vec<Image> = parse(&command, &read(&command).await?)?;
     // The listing also has images whose aliases contain `image`.
