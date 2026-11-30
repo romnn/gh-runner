@@ -37,6 +37,9 @@ const IDLE_LIMIT: Duration = Duration::from_mins(10);
 /// The longest VM name: incus instance names are hostnames.
 const MAX_NAME_LEN: usize = 63;
 
+/// How long after a failed try at deleting its VM a runner task tries again.
+const DELETION_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+
 /// How long after a launch was requested it may still create its VM when nobody saw it
 /// return, as when `up` was killed or its drain deadline cancelled the launch.
 ///
@@ -97,8 +100,7 @@ pub(crate) enum Event {
         text: String,
         at: Instant,
     },
-    /// The runner's VM is deleted, which frees its reservation before the runner task has
-    /// resolved its registration.
+    /// The runner's VM is gone, or was never launched, which frees its reservation.
     VmGone { id: RunnerId },
     /// Repositories as GitHub described them just now, for the safety rule: a page of a
     /// listing, or the repository a runner is about to register in.
@@ -215,13 +217,16 @@ struct StartedJob {
     seen_at: Option<Instant>,
 }
 
-/// Runs one admitted runner from launch to cleanup, and returns whether no VM is there,
-/// which frees its reservation, as [`Event::VmGone`] did already when it was sent.
+/// Runs one admitted runner from launch to cleanup, and keeps its VM until the VM is gone.
 ///
-/// A shutdown never interrupts a launch, a registration request or the VM's deletion, whose
-/// results could appear after the cleanup looked for them; it ends every other step at once.
+/// It sends [`Event::VmGone`] once its VM is gone, or at once when it launched none, as when a
+/// shutdown came first or the VM's record could not be written.
+/// That event is the only release of the runner's reservation, so a VM whose deletion keeps
+/// failing keeps its reservation and its repository held.
+/// A shutdown never interrupts a launch, a registration request or a try at deleting the VM,
+/// whose results could appear after the cleanup looked for them; it ends every other step at
+/// once.
 /// A runner whose shutdown began before its launch launches nothing.
-/// The registration left at the end is then resolved by the shutdown's own cleanup.
 /// A task that `up` cancels at its drain deadline leaves its records to the cleanup after the
 /// drain and the next start.
 pub(crate) async fn run(
@@ -229,7 +234,7 @@ pub(crate) async fn run(
     admitted: Admitted,
     events: mpsc::UnboundedSender<Event>,
     mut shutdown: watch::Receiver<bool>,
-) -> bool {
+) {
     let Admitted {
         id,
         name,
@@ -249,17 +254,18 @@ pub(crate) async fn run(
     };
     // A shutdown that began before the record is written skips the launch and leaves no
     // record, so no cleanup has to delete a VM that was never created.
-    // The returned `true` frees the reservation.
     // A shutdown that begins after this check finds the launch under way: the drain lets it
     // end or cancels it at its deadline, and the record written below covers its VM, as
     // ADR 16 decides.
     if *shutdown.borrow() {
-        return true;
+        notify(reporter, &events, Event::VmGone { id });
+        return;
     }
     if let Err(err) = context.records.add_vm(record.clone()) {
         // Without a record the VM was never created.
         reporter.vm_eprint(&name, format!("not launched: {}", error_chain(&err)));
-        return true;
+        notify(reporter, &events, Event::VmGone { id });
+        return;
     }
 
     let provider = context.providers.get(kind.provider);
@@ -319,19 +325,51 @@ pub(crate) async fn run(
             phase: Phase::Removing,
         },
     );
-    // The VM goes first, so a 404 for its registration can then drop the record.
-    let vm_gone = delete_vm(context, &record).await != VmDeletion::Failed;
-    if vm_gone {
-        notify(reporter, &events, Event::VmGone { id });
+    remove(context, id, &record, &events, &mut shutdown).await;
+}
+
+/// Deletes the VM of the runner `id` until it is gone, then sends [`Event::VmGone`].
+///
+/// Each try at the VM is followed by one at the runner's registration, if one is recorded,
+/// so a 404 for the registration of a deleted VM drops its record.
+/// A failed try at the VM is followed by the next one [`DELETION_RETRY_INTERVAL`] later,
+/// which cuts short a registration deletion that still waits, as for a GitHub rate limit;
+/// the registration's record stays for a later try.
+/// From a shutdown on, `up` alone deletes registrations, so the shutdown cuts the task's
+/// deletion of its registration and its wait short, and the next try at the VM is the last.
+/// A VM the last try does not delete keeps its record for the cleanup after the drain.
+async fn remove(
+    context: &Context,
+    id: RunnerId,
+    record: &VmRecord,
+    events: &mpsc::UnboundedSender<Event>,
+    shutdown: &mut watch::Receiver<bool>,
+) {
+    loop {
+        // A try that starts once a shutdown began is the last.
+        let last = *shutdown.borrow();
+        if delete_vm(context, record).await != VmDeletion::Failed {
+            notify(&context.reporter, events, Event::VmGone { id });
+            until_shutdown(shutdown, resolve_recorded(context, &record.name)).await;
+            return;
+        }
+        if last {
+            return;
+        }
+        // The deadline starts at the failed try, so the registration cannot delay the next.
+        let retry_at = Instant::now() + DELETION_RETRY_INTERVAL;
+        let registration =
+            tokio::time::timeout_at(retry_at, resolve_recorded(context, &record.name));
+        until_shutdown(shutdown, registration).await;
+        until_shutdown(shutdown, tokio::time::sleep_until(retry_at)).await;
     }
-    if let Some(registration) = context.records.registration(&name) {
-        until_shutdown(
-            &mut shutdown,
-            resolve_registration(context, &registration, unix_now()),
-        )
-        .await;
+}
+
+/// Deletes the registration of the runner `name`, if one is recorded.
+async fn resolve_recorded(context: &Context, name: &str) {
+    if let Some(registration) = context.records.registration(name) {
+        resolve_registration(context, &registration, unix_now()).await;
     }
-    vm_gone
 }
 
 /// A runner whose VM runs.
@@ -984,8 +1022,9 @@ fn random_suffix() -> String {
 pub(crate) mod tests {
     use super::ServeError;
     use super::{
-        Context, Event, LAUNCH_SETTLE_TIME, MAX_NAME_LEN, Providers, REGISTRATION_EXPIRY_SECS,
-        Runner, VmDeletion, delete_vm, job_id, resolve_registration, run, runner_name, unix_now,
+        Context, DELETION_RETRY_INTERVAL, Event, LAUNCH_SETTLE_TIME, MAX_NAME_LEN, Providers,
+        REGISTRATION_EXPIRY_SECS, Runner, VmDeletion, delete_vm, job_id, resolve_registration, run,
+        runner_name, unix_now,
     };
     use crate::admission::{Admitted, RunnerId};
     use crate::config::{Config, HostResources, ProviderKind};
@@ -1006,7 +1045,8 @@ pub(crate) mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use tokio::sync::{mpsc, watch};
+    use std::time::Duration;
+    use tokio::sync::{Notify, mpsc, watch};
     use tokio::time::Instant;
 
     pub(crate) fn config(name: &str, cpus: u32, memory: &str) -> Config {
@@ -1087,8 +1127,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// A provider that never has capacity, records what it launches and destroys, and fails
-    /// to launch, to destroy, or never returns from either when told to.
+    /// A provider that never has capacity, records what it launches and destroys, takes its
+    /// time to destroy, and fails to launch, to destroy, or never returns from either when
+    /// told to.
     #[derive(Default)]
     pub(crate) struct FakeProvider {
         /// The names of the VMs that exist.
@@ -1097,6 +1138,8 @@ pub(crate) mod tests {
         pub(crate) destroyed: Arc<Mutex<Vec<String>>>,
         /// When set, `launch` fails with an error other than no capacity.
         pub(crate) fail_launch: bool,
+        /// How long each `destroy` takes.
+        pub(crate) destroy_time: Duration,
         /// While set, `destroy` fails.
         pub(crate) fail_destroy: Arc<AtomicBool>,
         /// When set, `destroy` notifies it and never returns.
@@ -1131,6 +1174,9 @@ pub(crate) mod tests {
         ) -> BoxFuture<'a, Result<Destroyed, ProviderError>> {
             Box::pin(async move {
                 self.destroyed.lock().push(name.to_owned());
+                if !self.destroy_time.is_zero() {
+                    tokio::time::sleep(self.destroy_time).await;
+                }
                 if let Some(entered) = &self.hang_destroy {
                     let entered = Arc::clone(entered);
                     entered.notify_one();
@@ -1184,18 +1230,128 @@ pub(crate) mod tests {
         GitHub::new("unused".to_owned()).unwrap()
     }
 
-    /// Runs one admitted runner of the context's only kind to its end, with a shutdown
-    /// already begun when `stopping` is set, and returns whether its VM is gone.
-    async fn run_runner(context: &Context, stopping: bool) -> bool {
-        let admitted = Admitted {
+    /// The runner `gh-runner-a` of `o/r`, of the context's only kind.
+    fn admitted(context: &Context) -> Admitted {
+        Admitted {
             id: RunnerId::default(),
             name: "gh-runner-a".to_owned(),
             repository: repository(),
             kind: context.selection.config().runners[0].clone(),
-        };
-        let (events, _events) = mpsc::unbounded_channel();
+        }
+    }
+
+    /// Runs one admitted runner of the context's only kind to its end, with a shutdown
+    /// already begun when `stopping` is set, and returns whether it reported its VM gone,
+    /// which frees its reservation.
+    async fn run_runner(context: &Context, stopping: bool) -> bool {
+        let (events, mut received) = mpsc::unbounded_channel();
         let (_shutdown, shutdown) = watch::channel(stopping);
-        run(context, admitted, events, shutdown).await
+        run(context, admitted(context), events, shutdown).await;
+        reported_gone(&mut received)
+    }
+
+    /// Returns whether the events `received` so far report a VM gone.
+    fn reported_gone(received: &mut mpsc::UnboundedReceiver<Event>) -> bool {
+        std::iter::from_fn(|| received.try_recv().ok())
+            .any(|event| matches!(event, Event::VmGone { .. }))
+    }
+
+    /// A runner whose VM record cannot be written launches nothing and reports its VM gone,
+    /// which frees its reservation.
+    #[tokio::test]
+    async fn a_failed_record_write_launches_nothing_and_frees_the_reservation() {
+        let directory = tempfile::tempdir().unwrap();
+        let provider = FakeProvider::default();
+        let launched = Arc::clone(&provider.launched);
+        let context = context(provider, unused_github(), directory.path());
+        // Without its directory, the records file cannot be written.
+        std::fs::remove_dir_all(directory.path()).unwrap();
+
+        assert!(run_runner(&context, false).await);
+        assert_that!(*launched.lock(), is_empty());
+        assert_that!(context.records.vms(), is_empty());
+    }
+
+    /// A VM whose deletion failed is tried again on its own deadline, 30 seconds after the
+    /// failed try ended, while the registration's deletion that try went on to still waits
+    /// for GitHub, and the try that deletes the VM frees the reservation at once.
+    #[tokio::test]
+    async fn a_failed_deletion_is_retried_on_its_own_deadline() {
+        let directory = tempfile::tempdir().unwrap();
+        // GitHub takes every connection and never answers, as when a request hangs.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        let accepted = Arc::new(Notify::new());
+        tokio::spawn({
+            let accepted = Arc::clone(&accepted);
+            async move {
+                let mut connections = Vec::new();
+                while let Ok((connection, _)) = listener.accept().await {
+                    connections.push(connection);
+                    accepted.notify_one();
+                }
+            }
+        });
+        let github = GitHub::with_api(&api, "token".to_owned()).unwrap();
+        // Each try at the VM takes a while, so a deadline started before the try would show.
+        let destroy_time = Duration::from_millis(200);
+        let fail_destroy = Arc::new(AtomicBool::new(true));
+        let provider = FakeProvider {
+            fail_destroy: Arc::clone(&fail_destroy),
+            destroy_time,
+            ..FakeProvider::default()
+        };
+        let context = context(provider, github, directory.path());
+        // The runner registered, so its removal also deletes its registration.
+        context
+            .records
+            .add_registration(registration(Some(7), 60))
+            .unwrap();
+
+        let (events, mut received) = mpsc::unbounded_channel();
+        let (_shutdown, shutdown) = watch::channel(false);
+        let recover = async {
+            // The failed try went on to delete the registration, which now waits for GitHub.
+            let reached = tokio::time::timeout(Duration::from_secs(5), accepted.notified()).await;
+            assert!(
+                reached.is_ok(),
+                "the failed try did not delete the registration"
+            );
+            fail_destroy.store(false, Ordering::Relaxed);
+            // Nothing needs real time from here on, so the clock may jump from one timer to
+            // the next.
+            tokio::time::pause();
+        };
+        let vm_gone = async {
+            let mut removing_since = None;
+            while let Some(event) = received.recv().await {
+                match event {
+                    // The first try at the VM starts right after this.
+                    Event::Phase {
+                        phase: Phase::Removing,
+                        ..
+                    } => removing_since = Some(Instant::now()),
+                    Event::VmGone { .. } => return removing_since.map(|since| since.elapsed()),
+                    _ => {}
+                }
+            }
+            None
+        };
+        let gone_after = tokio::select! {
+            () = run(&context, admitted(&context), events, shutdown) => None,
+            (gone_after, ()) = async { tokio::join!(vm_gone, recover) } => gone_after,
+        };
+
+        // The second try started 30 seconds after the first ended, and deleted the VM.
+        let expected = DELETION_RETRY_INTERVAL + 2 * destroy_time;
+        assert_that!(
+            gone_after,
+            some(all!(
+                ge(expected.saturating_sub(Duration::from_millis(50))),
+                lt(expected + Duration::from_secs(1))
+            ))
+        );
+        assert_that!(context.records.vms(), is_empty());
     }
 
     /// A launch without capacity deletes whatever the provider may have left, drops the
@@ -1252,17 +1408,42 @@ pub(crate) mod tests {
         assert_that!(context.records.vms(), is_empty());
     }
 
-    /// A VM that could not be deleted keeps its record and its reservation.
-    #[tokio::test]
+    /// A VM whose deletion keeps failing keeps its record and its reservation: its task tries
+    /// again until a shutdown, which gives it one more try, still followed by a try at the
+    /// registration, and leaves the VM's record to the cleanup after the drain.
+    #[tokio::test(start_paused = true)]
     async fn failed_deletion_keeps_the_record_and_the_reservation() {
         let directory = tempfile::tempdir().unwrap();
         let provider = FakeProvider {
             fail_destroy: Arc::new(AtomicBool::new(true)),
             ..FakeProvider::default()
         };
+        let destroyed = Arc::clone(&provider.destroyed);
         let context = context(provider, unused_github(), directory.path());
+        let (events, mut received) = mpsc::unbounded_channel();
+        let (stop, shutdown) = watch::channel(false);
+        // A shutdown begins once the second try failed, with a registration recorded that no
+        // try settled yet, and that is old enough to drop without asking GitHub.
+        let stop_later = async {
+            tokio::time::sleep(DELETION_RETRY_INTERVAL + Duration::from_secs(1)).await;
+            assert_that!(*destroyed.lock(), len(eq(2)));
+            context
+                .records
+                .add_registration(registration(None, REGISTRATION_EXPIRY_SECS + 60))
+                .unwrap();
+            stop.send_replace(true);
+        };
 
-        assert!(!run_runner(&context, false).await);
+        let ((), ()) = tokio::join!(
+            run(&context, admitted(&context), events, shutdown),
+            stop_later
+        );
+
+        // The shutdown gave the VM one more try, and no try reported it gone.
+        assert_that!(*destroyed.lock(), len(eq(3)));
+        assert!(!reported_gone(&mut received));
+        // From the shutdown on, the registration is `up`'s to delete, so the task left it.
+        assert_that!(context.records.registrations(), len(eq(1)));
         let reloaded = Records::load(directory.path()).unwrap();
         assert_that!(
             reloaded.vms(),

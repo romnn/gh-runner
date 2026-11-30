@@ -67,7 +67,9 @@ impl Counted {
     }
 }
 
-/// A repository a runner task or a registration record holds, for the safety rule.
+/// A repository a runner or a registration record holds, for the safety rule.
+///
+/// A runner holds its repository from its admission until its VM is gone.
 #[derive(Clone, Debug)]
 pub(crate) struct Held {
     pub(crate) repository: Repository,
@@ -77,7 +79,7 @@ pub(crate) struct Held {
 }
 
 impl Held {
-    /// The repository a runner task of the kind with `label` holds.
+    /// The repository a runner of the kind with `label` holds.
     pub(crate) fn task(config: &Config, repository: &Repository, label: &Label) -> Self {
         Self {
             repository: repository.clone(),
@@ -153,7 +155,7 @@ impl<'a> Scope<'a> {
     /// the repository a runner checks before it registers.
     ///
     /// A public row stops `up` when a kind without consent for its id serves it or names it
-    /// in an exact pattern, or when a runner task or registration record without consent holds
+    /// in an exact pattern, or when a runner or registration record without consent holds
     /// it, as `held` lists them.
     /// With a pinned repository, an exact pattern counts only for the row of its id, so a new
     /// repository under an old name of it does not stop `up`.
@@ -205,7 +207,7 @@ impl<'a> Scope<'a> {
         Ok(())
     }
 
-    /// Stops `up` while it holds runner tasks or registration records, as `holding` says, and
+    /// Stops `up` while it holds runners or registration records, as `holding` says, and
     /// no listing has completed for [`STALE_LISTING`].
     pub(crate) fn check_fresh(&self, now: Instant, holding: bool) -> Result<(), UpError> {
         if holding && now >= self.stale_at() {

@@ -217,8 +217,9 @@ pub enum Phase {
     Running,
     /// The runner leaves: its registration and its VM are being deleted.
     Removing,
-    /// The VM is still recorded once its runner ended: its deletion failed, or the drain
-    /// deadline of a stop cancelled its runner; the next start deletes it.
+    /// The VM is still recorded once its runner ended: its deletion failed, its runner task
+    /// failed, or the drain deadline of a stop cancelled its runner; the cleanup when `up`
+    /// stops deletes it, or else the next start.
     NotDeleted,
 }
 

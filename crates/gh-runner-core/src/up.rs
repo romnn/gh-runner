@@ -2,7 +2,7 @@
 //! their queued jobs until stopped.
 
 use crate::admission::{Admission, RunnerId};
-use crate::config::{Label, RepositoryName, Size};
+use crate::config::{RepositoryName, Size};
 use crate::demand::{Job, RepositoryDemand};
 use crate::error_chain;
 use crate::github::{GitHub, GitHubError, Listing, PageCache, Repository, RepositoryId};
@@ -18,9 +18,11 @@ use crate::selection::{Selection, SelectionError, Serving};
 use crate::ssh::{Ssh, SshError};
 use crate::status::{Phase, PhaseChange, Stage, Status, VmStatus, age};
 use std::collections::HashMap;
+use std::future::Future;
 use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{JoinError, JoinSet};
@@ -175,8 +177,9 @@ fn print_runner_kinds(selection: &Selection, reporter: &Reporter) {
 /// The safety rule of [`Scope::check`] stops it as an interrupt does, for example when a
 /// repository it serves turns public.
 /// A stop during the token lookup, the startup cleanup or the startup listing admits nothing.
-/// Runner tasks still running [`DRAIN_BUDGET`] after the stop began are cancelled; the cleanup
-/// after the drain deletes their VMs, and leaves their registrations to the next start.
+/// From the stop on, `up` alone deletes the runner registrations, alongside the drain.
+/// Runner tasks still running [`DRAIN_BUDGET`] after the stop began are cancelled, and the
+/// cleanup after the drain deletes their VMs and registrations too.
 /// The first interrupt only stops it, also after the safety rule stopped it, and the second
 /// exits the process at once and leaves the cleanup to the next start.
 ///
@@ -319,9 +322,10 @@ async fn run(
         context
             .reporter
             .detail("waiting for queued jobs; press Ctrl-C to stop");
-        let Stopped { reason, abandoned } = admit_until_shutdown(&context, shutdown, scope).await;
-        pending = clean_up_after_drain(&context, &abandoned).await;
-        reason
+        let admission = admit_until_shutdown(&context, shutdown, scope);
+        let stopped = clean_up_from_stop(&context, shutdown, admission).await;
+        pending = stopped.pending;
+        stopped.reason
     } else {
         Ok(())
     };
@@ -458,35 +462,73 @@ async fn delete_vms(context: &Context, pending: &mut Vec<String>, show_progress:
     }
 }
 
-/// Deletes the VMs and registrations left once every runner task has ended or was cancelled,
-/// both at once, within [`FINAL_CLEANUP_BUDGET`], and returns the names of the VMs it did not
-/// find whose launch may still create them.
+/// How `up` ended once it served: why it stopped, and the VMs the cleanup after the drain did
+/// not find whose launch may still create them.
+struct Stopped {
+    /// The safety rule's error, or `Ok` after an interrupt.
+    reason: Result<(), UpError>,
+    pending: Vec<String>,
+}
+
+/// Runs `admission`, the admission loop with its drain, and cleans up from the stop on.
 ///
-/// The VMs of the `abandoned` runners are deleted too, while their registrations stay, as
-/// [`resolve_registrations`] says.
-async fn clean_up_after_drain(context: &Context, abandoned: &[String]) -> Vec<String> {
+/// From the stop on, `up` alone deletes registrations, each in a loop of its own that this polls
+/// alongside the drain and through the cleanup after it.
+/// That cleanup also deletes every VM still recorded, those of cancelled runners included, and
+/// ends within [`FINAL_CLEANUP_BUDGET`], once nothing is left to try.
+async fn clean_up_from_stop(
+    context: &Context,
+    shutdown: &watch::Sender<bool>,
+    admission: impl Future<Output = Result<(), UpError>>,
+) -> Stopped {
+    // The loop of each registration `up` deletes, by the name of its runner
+    let mut settling = HashMap::new();
+    let mut stop = shutdown.subscribe();
+    // Once none is left, the drain stops looking; the cleanup after it looks again.
+    let mut swept = false;
+    tokio::pin!(admission);
+    let reason = loop {
+        tokio::select! {
+            reason = &mut admission => break reason,
+            more = async {
+                runner::stopping(&mut stop).await;
+                settle_next(context, &mut settling).await
+            }, if !swept => swept = !more,
+        }
+    };
+
     // Admission has ended, so a VM still recorded failed to delete or was abandoned.
-    let started = Instant::now();
+    let began = Instant::now();
     let show_progress = || {
         let left = context.records.registration_count();
         publish(
             context,
             Stage::CleaningUpRegistrations { left },
-            recorded_vms(context, Phase::NotDeleted, started),
+            recorded_vms(context, Phase::NotDeleted, began),
         );
     };
+    show_progress();
     let mut pending = Vec::new();
+    let registrations = async {
+        loop {
+            let more = settle_next(context, &mut settling).await;
+            show_progress();
+            if !more {
+                return;
+            }
+        }
+    };
     let cleanup = async {
         tokio::join!(
             delete_vms(context, &mut pending, &show_progress),
-            resolve_registrations(context, abandoned, &show_progress),
+            registrations
         )
     };
     // The caller reports what is left once the budget is spent.
     tokio::time::timeout(FINAL_CLEANUP_BUDGET, cleanup)
         .await
         .ok();
-    pending
+    Stopped { reason, pending }
 }
 
 /// Publishes the status of `stage`, a stage without admission, with `vms` as its VMs.
@@ -529,47 +571,52 @@ fn recorded_vms(context: &Context, phase: Phase, since: Instant) -> Vec<VmStatus
         .collect()
 }
 
-/// Tries to delete every remaining runner registration, except those of the `abandoned`
-/// runners, until all are resolved, calling `show_progress` after each attempt.
+/// Polls the registration loops in `settling`, by the names of their runners, until one of
+/// them ends, and returns whether any is left.
 ///
-/// The VM of an abandoned runner may still run, so its registration stays for the next start,
-/// which deletes the VM first.
-/// A registration whose VM is still recorded stays on a 404, and a later attempt drops it once
-/// the VM deletion running alongside removed the VM record.
-/// The caller bounds the attempts, including a request that waits for a rate limit to pass.
+/// Each poll first gives every registration recorded since a loop of its own, so one recorded
+/// during the drain is deleted too.
+async fn settle_next<'a>(
+    context: &'a Context,
+    settling: &mut HashMap<String, BoxFuture<'a, ()>>,
+) -> bool {
+    std::future::poll_fn(|cx| {
+        for registration in context.records.registrations() {
+            settling
+                .entry(registration.name)
+                .or_insert_with_key(|name| Box::pin(resolve_until_settled(context, name.clone())));
+        }
+        let looping = settling.len();
+        settling.retain(|_, settled| settled.as_mut().poll(cx).is_pending());
+        if settling.len() < looping || settling.is_empty() {
+            Poll::Ready(!settling.is_empty())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
+}
+
+/// Tries to delete the registration of the runner `name` until its record is gone, every
+/// [`REGISTRATION_RETRY_INTERVAL`].
+///
+/// A registration is tried also while its VM may still run: GitHub refuses one that runs a
+/// job, and one it deletes takes no new job.
+/// A registration whose VM is still recorded stays on a 404, and a later try drops it once the
+/// VM's deletion removed the VM record.
+/// The caller bounds the tries, including a request that waits for a rate limit to pass.
 /// A record whose request is cut short stays for the next start.
-async fn resolve_registrations(context: &Context, abandoned: &[String], show_progress: &impl Fn()) {
-    let eligible = || {
-        let mut registrations = context.records.registrations();
-        registrations.retain(|registration| !abandoned.contains(&registration.name));
-        registrations
-    };
+async fn resolve_until_settled(context: &Context, name: String) {
     loop {
-        let registrations = eligible();
-        if registrations.is_empty() {
+        let Some(registration) = context.records.registration(&name) else {
             return;
-        }
-        show_progress();
-        for registration in registrations {
-            runner::resolve_registration(context, &registration, runner::unix_now()).await;
-            show_progress();
-        }
-        if eligible().is_empty() {
+        };
+        runner::resolve_registration(context, &registration, runner::unix_now()).await;
+        if context.records.registration(&name).is_none() {
             return;
         }
         tokio::time::sleep(REGISTRATION_RETRY_INTERVAL).await;
     }
-}
-
-/// A runner task, or a VM whose deletion is retried, and the reservation it holds.
-struct Tracked {
-    id: RunnerId,
-    /// The name of its VM and VM record.
-    name: String,
-    /// The repository its runner is for.
-    repository: Repository,
-    /// The label of its runner's kind.
-    label: Label,
 }
 
 /// A finished demand read: the active jobs of a served repository, and the `ETag`s the read
@@ -644,21 +691,13 @@ async fn discover(
     }
 }
 
-/// How the admission loop ended.
-struct Stopped {
-    /// Why `up` stopped: the safety rule's error, or `Ok` after an interrupt.
-    reason: Result<(), UpError>,
-    /// The names of the runners whose tasks were cancelled at the drain deadline.
-    abandoned: Vec<String>,
-}
-
 /// Lists the repositories in the background and runs the admission loop of [`admit`] until a
 /// shutdown has stopped it.
 async fn admit_until_shutdown(
     context: &Arc<Context>,
     shutdown: &watch::Sender<bool>,
     scope: Scope<'_>,
-) -> Stopped {
+) -> Result<(), UpError> {
     let (events_sender, events) = mpsc::unbounded_channel();
     tokio::spawn(discover(
         Arc::clone(context),
@@ -673,14 +712,17 @@ async fn admit_until_shutdown(
 }
 
 /// The admission loop: takes each listing, reads the demand of one served repository at a
-/// time, starts runners, answers their questions, and retries deleting VMs, until a shutdown
-/// has stopped admission and every task ended or [`DRAIN_BUDGET`] is spent.
+/// time, starts runners and answers their questions, until a shutdown has stopped admission
+/// and every task ended or [`DRAIN_BUDGET`] is spent.
 ///
 /// A reservation is freed only when its VM is known to be gone.
 /// When the safety rule fails, the loop sets `shutdown` and returns its error once it stopped.
 /// The tasks still running at the drain deadline are cancelled, and their VM and registration
-/// records stay for the next start.
-async fn admit(mut state: Admitter<'_>, mut events: mpsc::UnboundedReceiver<Event>) -> Stopped {
+/// records stay for the cleanup after the drain.
+async fn admit(
+    mut state: Admitter<'_>,
+    mut events: mpsc::UnboundedReceiver<Event>,
+) -> Result<(), UpError> {
     let context = state.context;
     let mut shutdown_flag = state.shutdown.subscribe();
     while !(state.drain_deadline.is_some() && state.tasks.is_empty()) {
@@ -691,7 +733,7 @@ async fn admit(mut state: Admitter<'_>, mut events: mpsc::UnboundedReceiver<Even
         } else {
             state.start_read()
         };
-        let holding = !state.tracked.is_empty() || context.records.registration_count() > 0;
+        let holding = !state.admission.is_empty() || context.records.registration_count() > 0;
         tokio::select! {
             // A shutdown wins over anything that is ready at the same time, and the drain
             // deadline over the events still queued.
@@ -717,11 +759,8 @@ async fn admit(mut state: Admitter<'_>, mut events: mpsc::UnboundedReceiver<Even
         }
     }
 
-    let abandoned = state.abandon().await;
-    Stopped {
-        reason: state.stopped,
-        abandoned,
-    }
+    state.abandon().await;
+    state.stopped
 }
 
 /// What the admission loop keeps besides the channels it waits on.
@@ -731,10 +770,9 @@ struct Admitter<'a> {
     events: mpsc::UnboundedSender<Event>,
     admission: Admission,
     scope: Scope<'a>,
-    /// Each task returns whether no VM is there, which frees its reservation.
-    tasks: JoinSet<bool>,
-    tracked: HashMap<tokio::task::Id, Tracked>,
-    undeleted: Vec<Tracked>,
+    tasks: JoinSet<()>,
+    /// The reservation of each task still running.
+    tracked: HashMap<tokio::task::Id, RunnerId>,
     /// The runners' questions, each answered by the first read of its repository that starts
     /// after it was asked.
     questions: Vec<Question>,
@@ -762,7 +800,6 @@ impl<'a> Admitter<'a> {
             scope,
             tasks: JoinSet::new(),
             tracked: HashMap::new(),
-            undeleted: Vec::new(),
             questions: Vec::new(),
             reading: None,
             paused: false,
@@ -857,8 +894,6 @@ impl<'a> Admitter<'a> {
         for question in self.questions.drain(..) {
             answer(question.reply, false);
         }
-        // One last try for VMs that were not deleted yet.
-        self.retry_deletions();
     }
 
     fn handle_event(&mut self, event: Event) {
@@ -893,59 +928,53 @@ impl<'a> Admitter<'a> {
         }
     }
 
-    /// Takes the result of a task that ended: whether no VM is there, which frees its
-    /// reservation, or else its VM's deletion is retried.
+    /// Forgets a runner task that ended.
     ///
-    /// A task that failed counts as one whose VM may be there, and the retry finds out.
-    fn task_ended(&mut self, joined: Result<(tokio::task::Id, bool), JoinError>) {
-        let (task, vm_gone) = match joined {
-            Ok((task, vm_gone)) => (task, vm_gone),
+    /// A task that failed reports nothing more, so its runner keeps its reservation and its
+    /// repository held until `up` ends, and the cleanup after the drain deletes its VM.
+    /// The reservation counts as not deleted, so it no longer covers a queued job.
+    /// On a runtime with several threads, a phase the task reported just before it failed can
+    /// arrive after this and make it count as pending again, which the CLI's single-threaded
+    /// runtime rules out.
+    fn task_ended(&mut self, joined: Result<(tokio::task::Id, ()), JoinError>) {
+        match joined {
+            Ok((task, ())) => {
+                self.tracked.remove(&task);
+            }
             Err(err) => {
                 self.context
                     .reporter
                     .eprint(format!("a runner task failed: {err}"));
-                (err.id(), false)
+                if let Some(failed) = self.tracked.remove(&err.id()) {
+                    self.admission.set_phase(failed, Phase::NotDeleted);
+                }
             }
-        };
-        let Some(ended) = self.tracked.remove(&task) else {
-            return;
-        };
-        if vm_gone {
-            self.admission.release(ended.id);
-        } else if self.drain_deadline.is_none() {
-            self.undeleted.push(ended);
         }
     }
 
     /// Cancels the runner tasks still running once the loop ended, which only the drain
-    /// deadline leaves, and returns the names of their runners.
+    /// deadline leaves.
     ///
     /// A task that ended by then counts as ended, although the loop did not take its result.
-    async fn abandon(&mut self) -> Vec<String> {
+    async fn abandon(&mut self) {
         while let Some(joined) = self.tasks.try_join_next_with_id() {
             self.task_ended(joined);
         }
-        let abandoned: Vec<String> = self
-            .tracked
-            .values()
-            .map(|tracked| tracked.name.clone())
-            .collect();
-        if !abandoned.is_empty() {
-            let context = self.context;
-            context.reporter.eprint(format!(
-                "{} runner tasks did not finish within {}; deleting their VMs, and leaving their \
-                 registrations to the next start",
-                abandoned.len(),
-                age(DRAIN_BUDGET.as_secs())
-            ));
-            self.tasks.shutdown().await;
-            publish(
-                context,
-                Stage::Stopping,
-                recorded_vms(context, Phase::NotDeleted, Instant::now()),
-            );
+        if self.tasks.is_empty() {
+            return;
         }
-        abandoned
+        let context = self.context;
+        context.reporter.eprint(format!(
+            "{} runner tasks did not finish within {}; cancelling them",
+            self.tasks.len(),
+            age(DRAIN_BUDGET.as_secs())
+        ));
+        self.tasks.shutdown().await;
+        publish(
+            context,
+            Stage::Stopping,
+            recorded_vms(context, Phase::NotDeleted, Instant::now()),
+        );
     }
 
     /// Takes a listing: the safety rule checks it, and a complete one updates the served set.
@@ -970,7 +999,6 @@ impl<'a> Admitter<'a> {
                 }
             }
         }
-        self.retry_deletions();
     }
 
     /// Takes a finished demand read, which answers the questions about its repository asked
@@ -1037,48 +1065,23 @@ impl<'a> Admitter<'a> {
             .admission
             .admit(demand, self.scope.kinds(), &context.host)
         {
-            let tracked = Tracked {
-                id: admitted.id,
-                name: admitted.name.clone(),
-                repository: admitted.repository.clone(),
-                label: admitted.kind.label.clone(),
-            };
+            let id = admitted.id;
             let task = self.tasks.spawn({
                 let context = Arc::clone(context);
                 let events = self.events.clone();
                 let shutdown = self.shutdown.subscribe();
                 async move { runner::run(&context, admitted, events, shutdown).await }
             });
-            self.tracked.insert(task.id(), tracked);
+            self.tracked.insert(task.id(), id);
         }
     }
 
-    /// Starts another attempt to delete each VM that is left, which returns whether no VM is
-    /// there, as a runner task does.
-    fn retry_deletions(&mut self) {
-        for leftover in self.undeleted.drain(..) {
-            let task = self.tasks.spawn({
-                let context = Arc::clone(self.context);
-                let name = leftover.name.clone();
-                async move {
-                    match context.records.vms().into_iter().find(|vm| vm.name == name) {
-                        Some(vm) => runner::delete_vm(&context, &vm).await != VmDeletion::Failed,
-                        // Without a record no VM is left.
-                        None => true,
-                    }
-                }
-            });
-            self.tracked.insert(task.id(), leftover);
-        }
-    }
-
-    /// Returns the repositories that hold a runner task or a registration record, with the
-    /// consent the whole config gives them.
+    /// Returns the repositories that hold a runner whose VM may be there or a registration
+    /// record, with the consent the whole config gives them.
     fn held(&self) -> Vec<Held> {
         let config = self.context.selection.config();
-        self.tracked
-            .values()
-            .map(|task| Held::task(config, &task.repository, &task.label))
+        self.admission
+            .held(config)
             .chain(
                 self.context
                     .records
@@ -1168,7 +1171,7 @@ impl Signals {
 mod tests {
     use super::{
         Admitter, DRAIN_BUDGET, FINAL_CLEANUP_BUDGET, JobsRead, REGISTRATION_RETRY_INTERVAL,
-        Reading, STARTUP_CLEANUP_BUDGET, UpError, admit, clean_up_after_drain, clean_up_at_start,
+        Reading, STARTUP_CLEANUP_BUDGET, UpError, admit, clean_up_at_start, clean_up_from_stop,
         report_leftovers,
     };
     use crate::admission::RunnerId;
@@ -1184,14 +1187,14 @@ mod tests {
     use crate::runner::{
         Event, Question, QuestionKind, VmDeletion, resolve_registration, unix_now,
     };
-    use crate::scope::{Held, Scope};
+    use crate::scope::{Held, Next, Scope};
     use crate::status::{LabelQueue, Phase, Stage, VmStatus};
     use googletest::prelude::*;
     use parking_lot::Mutex;
     use std::num::NonZeroU32;
     use std::ops::ControlFlow;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
     use tokio::sync::{Notify, mpsc, oneshot, watch};
     use tokio::time::Instant;
@@ -1408,7 +1411,7 @@ mod tests {
             fail_destroy: Arc::new(AtomicBool::new(true)),
             ..FakeProvider::default()
         };
-        let context = context(provider, unused_github(), directory.path());
+        let context = Arc::new(context(provider, unused_github(), directory.path()));
         context
             .records
             .add_vm(VmRecord {
@@ -1434,7 +1437,9 @@ mod tests {
             })
             .unwrap();
 
-        clean_up_after_drain(&context, &[]).await;
+        // The admission ended at once after a stop.
+        let stopped = watch::Sender::new(true);
+        clean_up_from_stop(&context, &stopped, std::future::ready(Ok(()))).await;
 
         // The last status shows no registration left, and the VM that is.
         let published = context.reporter.status();
@@ -1466,7 +1471,7 @@ mod tests {
     }
 
     /// A runner task whose VM deletion never returns is cancelled at the drain deadline, and
-    /// its VM and registration records stay for the next start.
+    /// its VM and registration records stay for the cleanup after the drain.
     #[tokio::test(start_paused = true)]
     async fn a_hung_runner_task_is_abandoned_at_the_drain_deadline() {
         let directory = tempfile::tempdir().unwrap();
@@ -1497,7 +1502,7 @@ mod tests {
             jobs: Ok(vec![queued_job(&label)]),
             cache: PageCache::default(),
         });
-        let name = state.tracked.values().next().unwrap().name.clone();
+        let name = state.admission.vms()[0].name.clone();
         // The runner holds a registration, as a runner that ran a job does while its VM is
         // deleted.
         context
@@ -1511,23 +1516,19 @@ mod tests {
             shutdown.send_replace(true);
             Instant::now()
         };
-        let (stopped, stopped_at) = tokio::join!(admit(state, received), stop);
+        let (reason, stopped_at) = tokio::join!(admit(state, received), stop);
 
         // The loop ends at the deadline and cancels the task, which drops the hung call, so
         // only the provider and the test still hold `entered`.
         assert_eq!(stopped_at.elapsed(), DRAIN_BUDGET);
-        assert_that!(stopped.reason, ok(()));
-        assert_that!(stopped.abandoned, elements_are![eq(name.as_str())]);
+        assert_that!(reason, ok(()));
         assert_eq!(Arc::strong_count(&entered), 2);
         let messages = context.reporter.snapshot(Instant::now()).messages;
         assert_that!(
             messages,
             contains(field!(
                 Message.text,
-                eq(
-                    "1 runner tasks did not finish within 2m; deleting their VMs, and leaving \
-                    their registrations to the next start"
-                )
+                eq("1 runner tasks did not finish within 2m; cancelling them")
             ))
         );
         // The status shows the abandoned VM as not deleted.
@@ -1541,7 +1542,7 @@ mod tests {
                 ..
             })]
         );
-        // Both of its records are on disk for the next start.
+        // Both of its records are on disk for the cleanup after the drain.
         let reloaded = Records::load(directory.path()).unwrap();
         assert_that!(
             reloaded.vms(),
@@ -1554,7 +1555,7 @@ mod tests {
     }
 
     /// At the drain deadline, a task that ended before the loop took its result counts as
-    /// ended, so only the task still running is cancelled and named.
+    /// ended, so only the task still running is cancelled and counted.
     #[tokio::test]
     async fn a_task_that_ended_by_the_deadline_is_not_abandoned() {
         let directory = tempfile::tempdir().unwrap();
@@ -1563,7 +1564,6 @@ mod tests {
             unused_github(),
             directory.path(),
         ));
-        let label = context.selection.config().runners[0].label.clone();
         let shutdown = watch::Sender::new(false);
         let (events, _events) = mpsc::unbounded_channel();
         let scope = Scope::new(
@@ -1573,30 +1573,18 @@ mod tests {
             Instant::now(),
         );
         let mut state = Admitter::new(&context, &shutdown, events, scope);
-        let tracked = |name: &str| super::Tracked {
-            id: RunnerId::default(),
-            name: name.to_owned(),
-            repository: Repository {
-                id: RepositoryId(1),
-                name: "o/r".parse().unwrap(),
-            },
-            label: label.clone(),
-        };
-        let ended = state.tasks.spawn(async { false });
-        state.tracked.insert(ended.id(), tracked("gh-runner-ended"));
-        let running = state.tasks.spawn(std::future::pending::<bool>());
-        state
-            .tracked
-            .insert(running.id(), tracked("gh-runner-running"));
+        let ended = state.tasks.spawn(async {});
+        state.tracked.insert(ended.id(), RunnerId::default());
+        let running = state.tasks.spawn(std::future::pending::<()>());
+        state.tracked.insert(running.id(), RunnerId::default());
         // The first task ends, and its result waits in the join set.
         while !ended.is_finished() {
             tokio::task::yield_now().await;
         }
 
-        let abandoned = state.abandon().await;
+        state.abandon().await;
 
         // Only the running task was cancelled, and the message counts it alone.
-        assert_that!(abandoned, elements_are![eq("gh-runner-running")]);
         assert!(running.is_finished());
         let messages = context.reporter.snapshot(Instant::now()).messages;
         assert_that!(
@@ -1605,50 +1593,6 @@ mod tests {
                 Message.text,
                 starts_with("1 runner tasks did not finish")
             ))
-        );
-    }
-
-    /// The cleanup after the drain leaves the registration of an abandoned runner, whose VM
-    /// may still run, deletes the others, and ends once they are deleted.
-    #[tokio::test]
-    async fn the_final_cleanup_leaves_the_registrations_of_abandoned_runners() {
-        let directory = tempfile::tempdir().unwrap();
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let respond: test_server::Respond = Arc::new({
-            let requests = Arc::clone(&requests);
-            move |request| {
-                requests
-                    .lock()
-                    .push(format!("{} {}", request.method, request.path));
-                Some(Reply::json(204, ""))
-            }
-        });
-        let api = test_server::start(respond).await;
-        let github = GitHub::with_api(&api, "token".to_owned()).unwrap();
-        let context = context(FakeProvider::default(), github, directory.path());
-        for record in [
-            registration("gh-runner-abandoned", 8),
-            registration("gh-runner-earlier", 7),
-        ] {
-            context.records.add_registration(record).unwrap();
-        }
-
-        let started = Instant::now();
-        clean_up_after_drain(&context, &["gh-runner-abandoned".to_owned()]).await;
-
-        // Only the earlier runner's registration is deleted, without a wait to retry the
-        // abandoned one.
-        assert!(started.elapsed() < REGISTRATION_RETRY_INTERVAL);
-        assert_that!(
-            *requests.lock(),
-            elements_are![eq("DELETE /repositories/1/actions/runners/7")]
-        );
-        assert_that!(
-            Records::load(directory.path()).unwrap().registrations(),
-            elements_are![matches_pattern!(RegistrationRecord {
-                name: eq("gh-runner-abandoned"),
-                ..
-            })]
         );
     }
 
@@ -1867,36 +1811,69 @@ mod tests {
         let stop = async {
             entered.notified().await;
             shutdown.send_replace(true);
+            Instant::now()
         };
-        let (stopped, ()) = tokio::join!(admit(state, received), stop);
-        assert_that!(stopped.abandoned, len(eq(1)));
-        assert_that!(
-            Records::load(directory.path()).unwrap().vms(),
-            elements_are![field!(VmRecord.launching_since, some(anything()))]
-        );
+        let admission = async {
+            let reason = admit(state, received).await;
+            // The cancelled launch left a record that says it had not returned.
+            assert_that!(
+                Records::load(directory.path()).unwrap().vms(),
+                elements_are![field!(VmRecord.launching_since, some(anything()))]
+            );
+            reason
+        };
+        let (stopped, stopped_at) =
+            tokio::join!(clean_up_from_stop(&context, &shutdown, admission), stop);
 
-        let started = Instant::now();
-        let pending = clean_up_after_drain(&context, &stopped.abandoned).await;
-
-        // The VM and its record are gone, without waiting for the budget.
-        assert!(started.elapsed() < FINAL_CLEANUP_BUDGET);
-        assert_that!(pending, is_empty());
+        // The VM and its record are gone, without waiting for the final cleanup's budget.
+        assert!(stopped_at.elapsed() < DRAIN_BUDGET + FINAL_CLEANUP_BUDGET);
+        assert_that!(stopped.pending, is_empty());
         assert_that!(*existing.lock(), is_empty());
         assert_that!(context.records.vms(), is_empty());
     }
 
-    /// A runner whose VM's deletion failed holds its reservation until a retry finds no VM
-    /// there, which frees it, also when the record stays because it still says the launch
-    /// had not returned, as after a failed write of the records.
-    #[tokio::test]
-    async fn a_retried_deletion_that_finds_no_vm_frees_the_reservation() {
+    /// A runner whose VM's deletion failed keeps its reservation while its task tries again,
+    /// so its repository stays held: a complete listing without the repository stops `up`.
+    #[tokio::test(start_paused = true)]
+    async fn a_vm_whose_deletion_failed_keeps_its_repository_held() {
         let directory = tempfile::tempdir().unwrap();
-        let fail_destroy = Arc::new(AtomicBool::new(true));
         let provider = FakeProvider {
-            fail_destroy: Arc::clone(&fail_destroy),
+            fail_destroy: Arc::new(AtomicBool::new(true)),
             ..FakeProvider::default()
         };
+        let destroyed = Arc::clone(&provider.destroyed);
         let context = Arc::new(context(provider, unused_github(), directory.path()));
+        let shutdown = watch::Sender::new(false);
+        let (events, received) = mpsc::unbounded_channel();
+        let mut state = Admitter::new(&context, &shutdown, events.clone(), scope_of_o_r(&context));
+        // A runner starts, finds no capacity, and its VM deletion then fails.
+        state.demand_read(one_job(&context));
+
+        // A complete listing without `o/r` comes once the deletion failed.
+        let list = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_that!(*destroyed.lock(), len(eq(1)));
+            events.send(Event::Listed(listing(&[]))).unwrap();
+        };
+        let (reason, ()) = tokio::join!(admit(state, received), list);
+
+        // The runner still held `o/r`, so `up` stopped for it.
+        assert_that!(
+            reason,
+            err(matches_pattern!(UpError::IneligibleRepository { .. }))
+        );
+    }
+
+    /// A runner task that panics stops covering its queued job: its reservation stays, as
+    /// not deleted, since its VM may be there, and the same demand starts another runner.
+    #[tokio::test]
+    async fn a_panicked_runner_task_stops_covering_its_job() {
+        let directory = tempfile::tempdir().unwrap();
+        let context = Arc::new(context(
+            FakeProvider::default(),
+            unused_github(),
+            directory.path(),
+        ));
         let label = context.selection.config().runners[0].label.clone();
         let shutdown = watch::Sender::new(false);
         let (events, _events) = mpsc::unbounded_channel();
@@ -1909,31 +1886,262 @@ mod tests {
         );
         assert!(scope.apply(&listing(&[(1, "o/r")]), &[], now).unwrap());
         let mut state = Admitter::new(&context, &shutdown, events, scope);
+        // A runner is admitted for the queued job, and its task panics.
+        let demand = crate::demand::RepositoryDemand::new(
+            Repository {
+                id: RepositoryId(1),
+                name: "o/r".parse().unwrap(),
+            },
+            &[queued_job(&label)],
+            std::slice::from_ref(&label),
+        );
+        let [admitted] = state
+            .admission
+            .admit(&demand, state.scope.kinds(), &context.host)
+            .try_into()
+            .unwrap();
+        let task = state
+            .tasks
+            .spawn(async { panic!("the runner task failed") });
+        state.tracked.insert(task.id(), admitted.id);
+        let joined = state.tasks.join_next_with_id().await.unwrap();
+        state.task_ended(joined);
+
+        // Its VM may still be there, so it keeps its CPUs, and shows as not deleted.
+        state.publish();
+        assert_that!(
+            context.reporter.status().vms,
+            elements_are![matches_pattern!(VmStatus {
+                phase: eq(&Phase::NotDeleted),
+                ..
+            })]
+        );
+        assert_eq!(state.admission.reserved_cpus(), 2);
+        // It covers no job, so the same demand starts another runner.
         state.demand_read(JobsRead {
             repository: RepositoryId(1),
-            started: now,
+            started: Instant::now(),
             jobs: Ok(vec![queued_job(&label)]),
             cache: PageCache::default(),
         });
+        assert_eq!(state.admission.reserved_cpus(), 4);
+    }
 
-        // The runner task ends with its VM's deletion failed, so the reservation stays.
-        let joined = state.tasks.join_next_with_id().await.unwrap();
-        state.task_ended(joined);
-        assert_eq!(state.admission.reserved_cpus(), 2);
-        // The record on disk still says the launch had not returned.
-        let name = state.undeleted[0].name.clone();
-        context.records.remove_vm(&name).unwrap();
-        context.records.add_vm(launching_vm(&name)).unwrap();
+    /// Returns a scope serving `o/r`, which counts as read just now, so no demand read is due
+    /// during a test.
+    fn scope_of_o_r(context: &crate::runner::Context) -> Scope<'_> {
+        let now = Instant::now();
+        let mut scope = Scope::new(
+            context.selection.kinds().collect(),
+            None,
+            &context.reporter,
+            now,
+        );
+        assert!(scope.apply(&listing(&[(1, "o/r")]), &[], now).unwrap());
+        assert!(matches!(
+            scope.next_read(now, |_| false, None),
+            Next::Read { .. }
+        ));
+        scope
+    }
 
-        // The retry finds no VM, which frees the reservation, and keeps the record.
-        fail_destroy.store(false, Ordering::Relaxed);
-        state.retry_deletions();
-        let joined = state.tasks.join_next_with_id().await.unwrap();
-        state.task_ended(joined);
-        assert_eq!(state.admission.reserved_cpus(), 0);
+    /// A read of `o/r` with one queued job of the context's kind, which starts a runner.
+    fn one_job(context: &crate::runner::Context) -> JobsRead {
+        JobsRead {
+            repository: RepositoryId(1),
+            started: Instant::now(),
+            jobs: Ok(vec![queued_job(
+                &context.selection.config().runners[0].label,
+            )]),
+            cache: PageCache::default(),
+        }
+    }
+
+    /// A runner whose registration's deletion still waits for GitHub when a stop comes leaves
+    /// it to `up`, which deletes it at once, instead of waiting for the runner.
+    #[tokio::test]
+    async fn a_stop_deletes_the_registration_a_runner_waits_for() {
+        let directory = tempfile::tempdir().unwrap();
+        // GitHub never answers the runner's own request, and answers the next one.
+        let asked = Arc::new(Notify::new());
+        let first = Arc::new(AtomicBool::new(true));
+        let respond: test_server::Respond = Arc::new({
+            let asked = Arc::clone(&asked);
+            move |request| {
+                assert_eq!(request.path, "/repositories/1/actions/runners/8");
+                asked.notify_one();
+                if first.swap(false, Ordering::Relaxed) {
+                    Some(Reply::stalled())
+                } else {
+                    Some(Reply::json(204, ""))
+                }
+            }
+        });
+        let api = test_server::start(respond).await;
+        let github = GitHub::with_api(&api, "token".to_owned()).unwrap();
+        let context = Arc::new(context(FakeProvider::default(), github, directory.path()));
+        let shutdown = watch::Sender::new(false);
+        let (events, received) = mpsc::unbounded_channel();
+        let mut state = Admitter::new(&context, &shutdown, events, scope_of_o_r(&context));
+        // A runner starts, finds no capacity, and deletes its VM, then its registration.
+        state.demand_read(one_job(&context));
+        let name = state.admission.vms()[0].name.clone();
+        context
+            .records
+            .add_registration(registration(&name, 8))
+            .unwrap();
+
+        // Stop once the runner's own deletion of its registration waits for GitHub.
+        let stop = async {
+            asked.notified().await;
+            shutdown.send_replace(true);
+        };
+        let cleanup = clean_up_from_stop(&context, &shutdown, admit(state, received));
+        let cleaned = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(cleanup, stop)
+        })
+        .await;
+
+        // The stop and its cleanup did not wait for the runner, and left no registration.
+        assert!(
+            cleaned.is_ok(),
+            "the stop waited for the runner's registration"
+        );
+        assert_that!(context.records.registrations(), is_empty());
+    }
+
+    /// A stop for the safety rule deletes the registration in the repository that turned
+    /// public at once, while the drain still waits for an unrelated runner whose VM deletion
+    /// hangs.
+    #[tokio::test]
+    async fn a_safety_stop_deletes_a_registration_without_waiting_for_the_drain() {
+        let directory = tempfile::tempdir().unwrap();
+        let respond: test_server::Respond = Arc::new(|request| {
+            assert_eq!(request.path, "/repositories/2/actions/runners/9");
+            Some(Reply::json(204, ""))
+        });
+        let api = test_server::start(respond).await;
+        let github = GitHub::with_api(&api, "token".to_owned()).unwrap();
+        let entered = Arc::new(Notify::new());
+        let provider = FakeProvider {
+            hang_destroy: Some(Arc::clone(&entered)),
+            ..FakeProvider::default()
+        };
+        let context = Arc::new(context(provider, github, directory.path()));
+        // A registration in `o/public`, without consent, as an earlier run left it
+        context
+            .records
+            .add_registration(RegistrationRecord {
+                repository: Repository {
+                    id: RepositoryId(2),
+                    name: "o/public".parse().unwrap(),
+                },
+                name: "gh-runner-public".to_owned(),
+                runner_id: Some(9),
+                requested_at: 0,
+                label: None,
+                public_consent: false,
+            })
+            .unwrap();
+        let shutdown = watch::Sender::new(false);
+        let (events, received) = mpsc::unbounded_channel();
+        let mut state = Admitter::new(&context, &shutdown, events.clone(), scope_of_o_r(&context));
+        // A runner of `o/r` starts, finds no capacity, and its VM deletion hangs.
+        state.demand_read(one_job(&context));
+
+        let safety = async {
+            entered.notified().await;
+            // `o/public` turned public.
+            let mut public = listing(&[(2, "o/public")]).rows;
+            public[0].visibility = "public".to_owned();
+            events
+                .send(Event::Checked {
+                    rows: public,
+                    reply: None,
+                })
+                .unwrap();
+            // Its registration goes at once, while the drain waits for the hung VM.
+            let deleted = tokio::time::timeout(Duration::from_secs(5), async {
+                while context.records.registration_count() > 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+            assert!(deleted.is_ok(), "the registration waited for the drain");
+            // The rest needs no request, so the clock may jump to the drain deadline.
+            tokio::time::pause();
+        };
+        let cleanup = clean_up_from_stop(&context, &shutdown, admit(state, received));
+        let (stopped, ()) = tokio::join!(cleanup, safety);
+
         assert_that!(
-            Records::load(directory.path()).unwrap().vms(),
-            elements_are![field!(VmRecord.launching_since, some(anything()))]
+            stopped.reason,
+            err(matches_pattern!(UpError::PublicRepository { .. }))
+        );
+        assert_that!(context.records.registrations(), is_empty());
+    }
+
+    /// A registration whose deletion GitHub never answers does not hold up another one, which
+    /// GitHub refuses as busy at first and deletes on the next try.
+    #[tokio::test]
+    async fn a_stalled_registration_does_not_hold_up_another() {
+        let directory = tempfile::tempdir().unwrap();
+        let busy_tries = Arc::new(AtomicUsize::new(0));
+        let respond: test_server::Respond = Arc::new({
+            let busy_tries = Arc::clone(&busy_tries);
+            move |request| match request.path.as_str() {
+                "/repositories/1/actions/runners/7" => Some(Reply::stalled()),
+                path => {
+                    assert_eq!(path, "/repositories/1/actions/runners/8");
+                    if busy_tries.fetch_add(1, Ordering::Relaxed) == 0 {
+                        Some(Reply::json(
+                            422,
+                            r#"{"message": "Bad request - Runner gh-runner-busy is currently running a job and cannot be deleted."}"#,
+                        ))
+                    } else {
+                        Some(Reply::json(204, ""))
+                    }
+                }
+            }
+        });
+        let api = test_server::start(respond).await;
+        let github = GitHub::with_api(&api, "token".to_owned()).unwrap();
+        let context = Arc::new(context(FakeProvider::default(), github, directory.path()));
+        for record in [
+            registration("gh-runner-stalled", 7),
+            registration("gh-runner-busy", 8),
+        ] {
+            context.records.add_registration(record).unwrap();
+        }
+
+        // The cleanup after a stop whose admission ended at once
+        let stopped = watch::Sender::new(true);
+        let busy_deleted = async {
+            let waited = REGISTRATION_RETRY_INTERVAL + Duration::from_secs(5);
+            tokio::time::timeout(waited, async {
+                while context.records.registration("gh-runner-busy").is_some() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .is_ok()
+        };
+        let deleted = tokio::select! {
+            _ = clean_up_from_stop(&context, &stopped, std::future::ready(Ok(()))) => {
+                context.records.registration("gh-runner-busy").is_none()
+            }
+            deleted = busy_deleted => deleted,
+        };
+
+        // The busy registration's next try came while the stalled request still waited.
+        assert!(
+            deleted,
+            "the stalled request held up the busy registration's next try"
+        );
+        assert_eq!(busy_tries.load(Ordering::Relaxed), 2);
+        assert_that!(
+            context.records.registrations(),
+            elements_are![field!(RegistrationRecord.name, eq("gh-runner-stalled"))]
         );
     }
 

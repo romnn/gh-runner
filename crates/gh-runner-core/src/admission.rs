@@ -2,7 +2,8 @@
 //!
 //! [`Admission`] is the one owner of the budgets and of every runner's reservation.
 //! A runner reserves its CPUs, its memory and a slot on its route before its launch starts,
-//! and holds them until its VM is deleted.
+//! and holds them until its VM is gone.
+//! The reservations also name repositories the safety rule must check.
 //! Every decision comes from the complete read of one repository that just finished, and
 //! concerns that repository's routes only.
 
@@ -10,6 +11,7 @@ use crate::config::{Config, RepositoryName, RunnerKind, Size};
 use crate::demand::{RepositoryDemand, Route};
 use crate::github::Repository;
 use crate::runner;
+use crate::scope::Held;
 use crate::status::{JobEnd, Phase, PhaseChange, VmStatus};
 use std::collections::BTreeMap;
 use tokio::time::Instant;
@@ -20,7 +22,7 @@ use tokio::time::Instant;
 pub(crate) struct RunnerId(u64);
 
 /// A runner admission started, with its reservation already held.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) struct Admitted {
     pub(crate) id: RunnerId,
     /// The name of its VM and of its runner on GitHub.
@@ -213,9 +215,26 @@ impl Admission {
         }
     }
 
-    /// Returns a runner's reservation once its VM is deleted.
+    /// Frees a runner's reservation once its VM is gone.
     pub(crate) fn release(&mut self, id: RunnerId) {
         self.reservations.remove(&id);
+    }
+
+    /// Returns whether no reservation is held.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.reservations.is_empty()
+    }
+
+    /// Returns the repository of every reservation, with the consent `config` gives its kind,
+    /// for the safety rule.
+    pub(crate) fn held<'a>(&'a self, config: &'a Config) -> impl Iterator<Item = Held> + 'a {
+        self.reservations.values().map(|reservation| {
+            let repository = Repository {
+                id: reservation.route.repository,
+                name: reservation.repository.clone(),
+            };
+            Held::task(config, &repository, &reservation.route.label)
+        })
     }
 
     /// Returns the VMs of the reservations, oldest first, for the status.

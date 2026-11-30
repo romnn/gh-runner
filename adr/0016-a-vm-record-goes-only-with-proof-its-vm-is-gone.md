@@ -1,6 +1,6 @@
 # 16. A VM record goes only once its VM is deleted or can no longer appear
 
-**Status:** accepted · **Date:** 2026-11-29 · **Supersedes:** the cleanup after the drain and at the next start of [ADR 15](0015-a-stop-waits-a-bounded-time-for-its-runners.md)
+**Status:** accepted, its deletion of registrations after the drain superseded by [ADR 17](0017-a-runner-task-owns-its-vm-until-it-is-gone.md) · **Date:** 2026-11-29 · **Supersedes:** the cleanup after the drain and at the next start of [ADR 15](0015-a-stop-waits-a-bounded-time-for-its-runners.md)
 
 ## Context
 
