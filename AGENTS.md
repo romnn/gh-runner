@@ -24,6 +24,8 @@ Run checks through the taskfile, as CI does:
 - `task spellcheck` checks spelling, and `task lint:actions` checks the workflows.
 - `task lint:shell` checks the image recipes with ShellCheck.
 - `task format` formats the code.
+- `task docs` previews the documentation site in `docs/` (Hugo with the recto theme), and
+  `task docs:build` builds it as the pages workflow does.
 
 Tools come from `mise.toml`; install them with `mise install`.
 

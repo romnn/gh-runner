@@ -1,0 +1,235 @@
+/* gh-runner's landing page (layouts/home.html): a title, the install commands as plain rows, two
+   text links, and the dashboard as the page's one picture. */
+
+/* The title and links on the left, the install commands beside them where there is room. */
+.intro__header {
+  display: grid;
+  gap: 1.75rem 3rem;
+  align-items: start;
+  margin: 1.5rem 0 2.5rem;
+}
+
+/* The landing page is wider than the theme's, so the two columns fit beside the sidebar. */
+.landing.intro {
+  max-width: 68rem;
+}
+
+@media (min-width: 84rem) {
+  .intro__header {
+    grid-template-columns: minmax(0, 1fr) 29rem;
+  }
+
+}
+
+.intro__title {
+  margin: 0 0 0.75rem;
+  font-size: 2.75rem;
+  font-weight: 700;
+  line-height: 1.1;
+  letter-spacing: -0.03em;
+}
+
+.intro__lead {
+  max-width: 32rem;
+  margin: 0 0 1.25rem;
+  color: var(--muted);
+  font-size: 1.2rem;
+  line-height: 1.5;
+}
+
+.intro__hosts {
+  max-width: 32rem;
+  margin: -0.5rem 0 1.25rem;
+  color: var(--muted);
+  font-size: 0.95rem;
+}
+
+.intro__lead strong {
+  color: var(--body-color);
+  font-weight: 600;
+}
+
+/* Shell commands as plain rows with a copy button: the install commands, with a column naming
+   each way to install, and the one-line commands of the page (the `command` shortcode). */
+.commands {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  margin: 1rem 0;
+  border-top: 1px solid var(--gray-200);
+}
+
+.commands--labeled {
+  grid-template-columns: max-content minmax(0, 1fr) auto;
+}
+
+.command {
+  display: contents;
+}
+
+.command > * {
+  display: flex;
+  align-items: center;
+  min-height: 2.6rem;
+  border-bottom: 1px solid var(--gray-200);
+}
+
+.command__via {
+  padding-right: 1.25rem;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+/* `.prose` raises the specificity over the theme's inline code style. */
+.command code,
+.prose .command code {
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding: 0;
+  background: none;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: 0.875rem;
+}
+
+/* The copy button is part of its row: no box of its own, and the row's divider runs under it. */
+.command .icon-button {
+  justify-content: center;
+  border-style: solid;
+  border-width: 0 0 1px;
+  border-radius: 0;
+  background: none;
+  color: var(--muted);
+}
+
+.command .icon-button:hover {
+  color: var(--accent);
+}
+
+.command .icon {
+  width: 15px;
+  height: 15px;
+}
+
+.intro__install {
+  max-width: 34rem;
+  margin: 0;
+}
+
+/* A one-line command in the page's text is a code block without a header, the copy button at its
+   end, as the theme's multi-line blocks have it. */
+.prose .commands {
+  padding: 0 0.25rem 0 1rem;
+  border: 1px solid var(--gray-200);
+  border-radius: var(--radius);
+  background: var(--code-background);
+}
+
+.prose .command > * {
+  border-bottom: 0;
+}
+
+.prose .command .icon-button {
+  border: 0;
+}
+
+/* Beside the title, the first install row starts level with the tagline. */
+@media (min-width: 84rem) {
+  .intro__install {
+    margin-top: 3.8rem;
+  }
+}
+
+.intro__links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem 1.5rem;
+  margin: 0;
+  font-weight: 600;
+}
+
+.intro__links a::after {
+  content: " \2192";
+}
+
+.intro__shot {
+  margin: 0 0 3rem;
+}
+
+/* Below the dashboard, text and code share one measure; only the dashboard is wider. */
+.intro .prose {
+  max-width: 46rem;
+}
+
+.intro__shot img {
+  display: block;
+  width: 100%;
+  height: auto;
+  border: 1px solid var(--gray-200);
+  border-radius: var(--radius);
+}
+
+.intro__shot figcaption {
+  margin-top: 0.6rem;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+.intro__shot figcaption code {
+  padding: 0;
+  background: none;
+  color: inherit;
+  font-size: inherit;
+}
+
+/* The screenshot follows the page's color scheme: the system's, or the one picked in the theme. */
+.intro__shot--dark {
+  display: none !important;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .intro__shot--light {
+    display: none !important;
+  }
+
+  :root:not([data-theme="light"]) .intro__shot--dark {
+    display: block !important;
+  }
+}
+
+:root[data-theme="dark"] .intro__shot--light {
+  display: none !important;
+}
+
+:root[data-theme="dark"] .intro__shot--dark {
+  display: block !important;
+}
+
+@media (max-width: 40rem) {
+  /* A phone keeps the dashboard at a readable size, and it scrolls sideways. */
+  .intro__frame {
+    overflow-x: auto;
+    /* The fading right edge says that the picture goes on, sideways. */
+    mask-image: linear-gradient(to right, #000 85%, transparent);
+  }
+
+  .intro__shot img {
+    width: 760px;
+    max-width: none;
+  }
+
+  .intro__title {
+    font-size: 2.25rem;
+  }
+
+  .command__via {
+    display: none !important;
+  }
+
+  .commands--labeled {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .command code {
+    font-size: 0.8rem;
+  }
+}

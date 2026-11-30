@@ -1,0 +1,43 @@
+{{- /* gh-runner's landing page: what it is, how to install it, and what it looks like running,
+       in place of the theme's hero with its buttons. */ -}}
+{{- define "main" }}
+<div class="landing intro">
+  {{- with .Params.intro }}
+  <header class="intro__header">
+    <div class="intro__text">
+      <h1 class="intro__title">{{ $.Title }}</h1>
+      <p class="intro__lead">{{ $.RenderString .lead }}</p>
+      {{- with .hosts }}
+      <p class="intro__hosts">{{ $.RenderString . }}</p>
+      {{- end }}
+      <p class="intro__links">
+        {{- with site.GetPage "/docs" }}<a href="{{ .RelPermalink }}">Guides</a>{{ end }}
+        <a href="https://github.com/romnn/gh-runner">Source on GitHub</a>
+      </p>
+    </div>
+    <div class="commands commands--labeled intro__install">
+      {{- range .install }}
+      <div class="command">
+        <span class="command__via">{{ .via }}</span>
+        <code>{{ .command }}</code>
+        <button type="button" class="icon-button" data-copy="{{ .command }}" aria-label="Copy the {{ .via }} command">{{ partial "recto/icon.html" "copy" }}{{ partial "recto/icon.html" "check" }}</button>
+      </div>
+      {{- end }}
+    </div>
+  </header>
+  {{- with .screenshot }}
+  <figure class="intro__shot">
+    {{- /* A narrow screen scrolls the picture sideways inside this frame. */}}
+    <div class="intro__frame">
+      <img class="intro__shot--light" src="{{ .light | relURL }}" alt="{{ .alt }}" width="1930" height="815">
+      <img class="intro__shot--dark" src="{{ .dark | relURL }}" alt="{{ .alt }}" width="1930" height="815">
+    </div>
+    <figcaption>{{ $.RenderString .caption }}</figcaption>
+  </figure>
+  {{- end }}
+  {{- end }}
+  <div class="prose">
+    {{ .Content }}
+  </div>
+</div>
+{{- end }}

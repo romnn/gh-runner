@@ -12,6 +12,13 @@ ast-grep = "latest"
 "github:romnn/cooldown" = { version = "latest", minimum_release_age = "0" }
 "github:romnn/bumpversion" = { version = "latest", matching = "bumpversion", minimum_release_age = "0" }
 
+# Documentation site (docs/, Hugo with the recto theme).
+# - go: the theme is a Hugo module, so `hugo` shells out to `go` at build time.
+# - illumine: highlights the built pages' code blocks, and proxies `hugo server` to preview them.
+go = "latest"
+hugo = "latest"
+"github:romnn/illumine" = { version = "latest", minimum_release_age = "0" }
+
 # Cargo plugins
 "aqua:nextest-rs/nextest/cargo-nextest" = "latest"
 "github:romnn/cargo-feature-combinations" = { version = "latest", matching = "cargo-fc", minimum_release_age = "0" }

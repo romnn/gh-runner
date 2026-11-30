@@ -77,10 +77,11 @@ A provider backend starts and deletes the VMs, and an image recipe builds the ba
 | [`win25`](https://github.com/romnn/gh-runner/blob/main/crates/gh-runner/recipes/win25.sh)                 | Windows Server 2025 | [incus](https://linuxcontainers.org/incus/) | Linux             | [GitHub's runner images](https://github.com/actions/runner-images)               |
 | [`macos-sequoia`](https://github.com/romnn/gh-runner/blob/main/crates/gh-runner/recipes/macos-sequoia.sh) | macOS 15            | [tart](https://tart.run)                    | Apple Silicon Mac | [Cirrus Labs' runner image](https://github.com/cirruslabs/macos-image-templates) |
 
-Build one with `gh-runner image build <recipe>`, [or build your own image](https://github.com/romnn/gh-runner/blob/main/docs/images.md).
+Build one with `gh-runner image build <recipe>`, [or build your own image](https://romnn.github.io/gh-runner/docs/images/).
 
 - incus keeps built images in its image store, `/var/lib/incus/images`, and runs the VMs on its
-  default storage pool; `storage_pool` in the [config](#configuration) picks another pool.
+  default storage pool; `storage_pool` in the [config](#configuration) picks another pool, and a
+  [copy-on-write pool](https://romnn.github.io/gh-runner/docs/storage-pool/) starts them in seconds.
 - tart keeps them in `~/.tart`; `home` in the config, or `TART_HOME`, picks another directory.
 - The incus recipes build with [packer](https://developer.hashicorp.com/packer); `win25` also
   needs `xorriso`.
