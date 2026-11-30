@@ -151,11 +151,26 @@ fn up(
         reporter.print(format!("{name}: {location}"));
     }
 
+    let incus_runs = selection
+        .kinds()
+        .any(|kind| kind.provider == ProviderKind::Incus);
+    // An empty pool, like none, leaves the choice to incus.
+    let incus_pool = config
+        .location(ProviderKind::Incus)
+        .filter(|pool| !pool.is_empty())
+        .map(str::to_owned);
+
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .wrap_err("failed to start the async runtime")?;
     runtime.block_on(async {
+        if incus_runs && gh_runner_incus::pool_copies_images(incus_pool.as_deref()).await {
+            reporter.print(
+                "the incus storage pool uses the dir driver, which copies the whole image for every VM; \
+                 see https://romnn.github.io/gh-runner/docs/storage-pool/ for a copy-on-write pool",
+            );
+        }
         let providers = Providers {
             incus: Box::new(gh_runner_incus::Incus),
             tart: Box::new(gh_runner_tart::Tart::new(Arc::clone(&reporter))),

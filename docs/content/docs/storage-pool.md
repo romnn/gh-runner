@@ -22,7 +22,7 @@ copies the whole base image into a new disk before the VM boots:
 
 On a machine with an NVMe disk, one `ubuntu22` launch took about 5 minutes before the VM booted,
 and two at once about 15 minutes each, as they share the disk. Each running job also takes the
-image's full size on disk.
+image's full size on disk. `gh-runner up` says so at startup when its pool uses `dir`.
 
 ## A copy-on-write pool clones it
 

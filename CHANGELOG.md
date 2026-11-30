@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `gh-runner up` says at startup when its incus storage pool uses the `dir` driver, which copies
+  the whole image for every VM, and links to the page on copy-on-write pools.
 - `gh-runner up` no longer panics when its output can no longer be written, as when the `tee` it
   writes to exits at Ctrl-C, so the stop still deletes its VMs and runner registrations.
 - A runner's VM deletion that keeps failing for the same reason says so once, with the retry every

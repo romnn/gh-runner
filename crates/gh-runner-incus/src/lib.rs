@@ -153,6 +153,30 @@ impl Provider for Incus {
     }
 }
 
+/// Returns whether the VMs' disks go to a pool with the `dir` driver, which copies the whole
+/// image for every VM: the storage pool `pool`, or the default profile's root disk pool when
+/// `pool` is `None`, as gh-runner's images carry the `default` profile.
+///
+/// A pool that cannot be looked up counts as not `dir`, as this only decides a hint.
+pub async fn pool_copies_images(pool: Option<&str>) -> bool {
+    let pool = match pool {
+        Some(pool) => pool.to_owned(),
+        None => match read(&["profile", "device", "get", "default", "root", "pool"]).await {
+            Ok(pool) => pool.trim().to_owned(),
+            Err(_) => return false,
+        },
+    };
+    let command = ["storage", "list", "--format", "json"];
+    read(&command)
+        .await
+        .and_then(|json| parse::<Vec<Pool>>(&command, &json))
+        .is_ok_and(|pools| {
+            pools
+                .iter()
+                .any(|listed| listed.name == pool && listed.driver == "dir")
+        })
+}
+
 async fn launch(vm: &VmSpec) -> Result<Vm, IncusError> {
     let name = vm.name.as_str();
     let cpus = format!("limits.cpu={}", vm.cpus);
@@ -300,6 +324,13 @@ fn parse<T: serde::de::DeserializeOwned>(command: &[&str], json: &str) -> Result
         command: command.join(" "),
         source,
     })
+}
+
+/// A storage pool as `incus storage list --format json` describes it.
+#[derive(Debug, Deserialize)]
+struct Pool {
+    name: String,
+    driver: String,
 }
 
 /// An instance as `incus list --format json` describes it.
