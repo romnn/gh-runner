@@ -85,5 +85,5 @@ A registration that is left is reported, and the next start tries it again.
 - [ADR 16](0016-a-vm-record-goes-only-with-proof-its-vm-is-gone.md), whose `delete_vm` each try
   uses.
 - `run` and `remove` in `crates/gh-runner-core/src/runner.rs`, `Admission::held` in
-  `crates/gh-runner-core/src/admission.rs`, and `Admitter::task_ended`, `clean_up_from_stop`
+  `crates/gh-runner-core/src/admission.rs`, and `Runners::task_ended`, `clean_up_from_stop`
   and `resolve_until_settled` in `crates/gh-runner-core/src/up.rs`.

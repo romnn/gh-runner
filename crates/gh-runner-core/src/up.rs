@@ -16,7 +16,7 @@ use crate::runner::{self, Context, Event, Providers, Question, QuestionKind, VmD
 use crate::scope::{Counted, Held, Next, STALE_LISTING, Scope};
 use crate::selection::{Selection, SelectionError, Serving};
 use crate::ssh::{Ssh, SshError};
-use crate::status::{Phase, PhaseChange, Stage, Status, VmStatus, age};
+use crate::status::{LabelQueue, Phase, PhaseChange, Stage, Status, VmStatus, age};
 use std::collections::HashMap;
 use std::future::Future;
 use std::ops::ControlFlow;
@@ -712,67 +712,134 @@ async fn admit_until_shutdown(
 }
 
 /// The admission loop: takes each listing, reads the demand of one served repository at a
-/// time, starts runners and answers their questions, until a shutdown has stopped admission
-/// and every task ended or [`DRAIN_BUDGET`] is spent.
+/// time, starts runners and answers their questions, until a shutdown or the safety rule
+/// stops it, then drains until every task ended or [`DRAIN_BUDGET`] is spent.
 ///
 /// A reservation is freed only when its VM is known to be gone.
-/// When the safety rule fails, the loop sets `shutdown` and returns its error once it stopped.
+/// When the safety rule fails, the loop sets `shutdown` and returns its error once it drained.
 /// The tasks still running at the drain deadline are cancelled, and their VM and registration
 /// records stay for the cleanup after the drain.
 async fn admit(
     mut state: Admitter<'_>,
     mut events: mpsc::UnboundedReceiver<Event>,
 ) -> Result<(), UpError> {
-    let context = state.context;
-    let mut shutdown_flag = state.shutdown.subscribe();
-    while !(state.drain_deadline.is_some() && state.tasks.is_empty()) {
-        // Every change to what the status shows ends an iteration.
-        state.publish();
-        let wake = if state.drain_deadline.is_some() {
-            None
-        } else {
-            state.start_read()
-        };
-        let holding = !state.admission.is_empty() || context.records.registration_count() > 0;
+    let reason = state.serve(&mut events).await;
+    // The bound starts with the stop, before any output that could block.
+    let deadline = Instant::now() + DRAIN_BUDGET;
+    // No demand is read any more, so the status keeps the queue of the last reads.
+    let queue = state.scope.queue();
+    let mut runners = state.drain(&reason);
+    while !runners.tasks.is_empty() {
+        runners.publish(Stage::Stopping, queue.clone());
         tokio::select! {
-            // A shutdown wins over anything that is ready at the same time, and the drain
-            // deadline over the events still queued.
+            // The deadline wins over the events still queued.
             biased;
-            () = runner::stopping(&mut shutdown_flag), if state.drain_deadline.is_none() => {
-                state.begin_stopping();
+            () = tokio::time::sleep_until(deadline) => break,
+            Some(event) = events.recv() => runners.follow(event),
+            Some(joined) = runners.tasks.join_next_with_id() => runners.task_ended(joined),
+        }
+    }
+    runners.abandon().await;
+    reason
+}
+
+/// The runners admission started, which the admission loop follows while it serves and while
+/// it drains.
+struct Runners<'a> {
+    context: &'a Arc<Context>,
+    admission: Admission,
+    tasks: JoinSet<()>,
+    /// The reservation of each task still running.
+    tracked: HashMap<tokio::task::Id, RunnerId>,
+}
+
+impl Runners<'_> {
+    /// Publishes the status of `stage`: the reservations, `queue` as the served repositories'
+    /// demand, and the rate limit.
+    fn publish(&self, stage: Stage, queue: Vec<LabelQueue>) {
+        let context = self.context;
+        context.reporter.publish(Status {
+            stage,
+            host: context.host.clone(),
+            vms: self.admission.vms(),
+            reserved_cpus: self.admission.reserved_cpus(),
+            cpu_budget: u64::from(context.selection.config().cpu_budget.get()),
+            reserved_memory: self.admission.reserved_memory(),
+            memory_budget: context.selection.config().memory_budget,
+            queue,
+            rate_limit: context.github.rate_limit_status(),
+            skipped: context.selection.skipped().to_vec(),
+        });
+    }
+
+    /// Applies a runner's report to its reservation, and drops any other event, as a runner
+    /// reads a dropped reply as no.
+    fn follow(&mut self, event: Event) {
+        match event {
+            Event::Phase { id, phase } => self.admission.set_phase(id, phase),
+            Event::JobStarted { id, job, at } => self.admission.start_job(id, job, at),
+            Event::JobEnded { id, text, at } => self.admission.end_job(id, text, at),
+            Event::VmGone { id } => self.admission.release(id),
+            Event::Ask(_) | Event::Checked { .. } | Event::Listed(_) => {}
+        }
+    }
+
+    /// Forgets a runner task that ended.
+    ///
+    /// A task that failed reports nothing more, so its runner keeps its reservation and its
+    /// repository held until `up` ends, and the cleanup after the drain deletes its VM.
+    /// The reservation counts as not deleted, so it no longer covers a queued job.
+    /// On a runtime with several threads, a phase the task reported just before it failed can
+    /// arrive after this and make it count as pending again, which the CLI's single-threaded
+    /// runtime rules out.
+    fn task_ended(&mut self, joined: Result<(tokio::task::Id, ()), JoinError>) {
+        match joined {
+            Ok((task, ())) => {
+                self.tracked.remove(&task);
             }
-            () = tokio::time::sleep_until(state.drain_deadline.unwrap_or_else(Instant::now)),
-                if state.drain_deadline.is_some() => break,
-            Some(event) = events.recv() => state.handle_event(event),
-            Some(joined) = state.tasks.join_next_with_id() => state.task_ended(joined),
-            () = tokio::time::sleep_until(state.scope.stale_at()),
-                if state.drain_deadline.is_none() && holding => {
-                if let Err(err) = state.scope.check_fresh(Instant::now(), holding) {
-                    state.stop(err);
+            Err(err) => {
+                self.context
+                    .reporter
+                    .eprint(format!("a runner task failed: {err}"));
+                if let Some(failed) = self.tracked.remove(&err.id()) {
+                    self.admission.set_phase(failed, Phase::NotDeleted);
                 }
-            }
-            () = tokio::time::sleep_until(wake.unwrap_or_else(Instant::now)), if wake.is_some() => {}
-            read = finish(&mut state.reading) => {
-                state.reading = None;
-                state.demand_read(read);
             }
         }
     }
 
-    state.abandon().await;
-    state.stopped
+    /// Cancels the runner tasks still running once the drain ended, which only its deadline
+    /// leaves.
+    ///
+    /// A task that ended by then counts as ended, although the loop did not take its result.
+    async fn abandon(&mut self) {
+        while let Some(joined) = self.tasks.try_join_next_with_id() {
+            self.task_ended(joined);
+        }
+        if self.tasks.is_empty() {
+            return;
+        }
+        let context = self.context;
+        context.reporter.eprint(format!(
+            "{} runner tasks did not finish within {}; cancelling them",
+            self.tasks.len(),
+            age(DRAIN_BUDGET.as_secs())
+        ));
+        self.tasks.shutdown().await;
+        publish(
+            context,
+            Stage::Stopping,
+            recorded_vms(context, Phase::NotDeleted, Instant::now()),
+        );
+    }
 }
 
-/// What the admission loop keeps besides the channels it waits on.
+/// What the admission loop keeps while it serves, besides the channels it waits on.
 struct Admitter<'a> {
-    context: &'a Arc<Context>,
+    runners: Runners<'a>,
     shutdown: &'a watch::Sender<bool>,
     events: mpsc::UnboundedSender<Event>,
-    admission: Admission,
     scope: Scope<'a>,
-    tasks: JoinSet<()>,
-    /// The reservation of each task still running.
-    tracked: HashMap<tokio::task::Id, RunnerId>,
     /// The runners' questions, each answered by the first read of its repository that starts
     /// after it was asked.
     questions: Vec<Question>,
@@ -780,9 +847,6 @@ struct Admitter<'a> {
     reading: Option<Reading<'a>>,
     /// Whether demand reads pause for the rate limit.
     paused: bool,
-    /// Once stopping began, when the runner tasks still running are cancelled.
-    drain_deadline: Option<Instant>,
-    stopped: Result<(), UpError>,
 }
 
 impl<'a> Admitter<'a> {
@@ -793,41 +857,49 @@ impl<'a> Admitter<'a> {
         scope: Scope<'a>,
     ) -> Self {
         Self {
-            context,
+            runners: Runners {
+                context,
+                admission: Admission::new(context.selection.config()),
+                tasks: JoinSet::new(),
+                tracked: HashMap::new(),
+            },
             shutdown,
             events,
-            admission: Admission::new(context.selection.config()),
             scope,
-            tasks: JoinSet::new(),
-            tracked: HashMap::new(),
             questions: Vec::new(),
             reading: None,
             paused: false,
-            drain_deadline: None,
-            stopped: Ok(()),
         }
     }
 
-    /// Publishes the status of admission: its reservations, the served repositories' demand
-    /// and the rate limit.
-    fn publish(&self) {
-        let context = self.context;
-        context.reporter.publish(Status {
-            stage: if self.drain_deadline.is_some() {
-                Stage::Stopping
-            } else {
-                Stage::Serving
-            },
-            host: context.host.clone(),
-            vms: self.admission.vms(),
-            reserved_cpus: self.admission.reserved_cpus(),
-            cpu_budget: u64::from(context.selection.config().cpu_budget.get()),
-            reserved_memory: self.admission.reserved_memory(),
-            memory_budget: context.selection.config().memory_budget,
-            queue: self.scope.queue(),
-            rate_limit: context.github.rate_limit_status(),
-            skipped: context.selection.skipped().to_vec(),
-        });
+    /// Serves until a shutdown, or until the safety rule stops `up` with its error.
+    async fn serve(&mut self, events: &mut mpsc::UnboundedReceiver<Event>) -> Result<(), UpError> {
+        let mut shutdown_flag = self.shutdown.subscribe();
+        loop {
+            // Every change to what the status shows ends an iteration.
+            self.runners.publish(Stage::Serving, self.scope.queue());
+            let wake = self.start_read();
+            let holding = !self.runners.admission.is_empty()
+                || self.runners.context.records.registration_count() > 0;
+            tokio::select! {
+                // A shutdown wins over anything that is ready at the same time.
+                biased;
+                () = runner::stopping(&mut shutdown_flag) => return Ok(()),
+                Some(event) = events.recv() => self.handle_event(event)?,
+                Some(joined) = self.runners.tasks.join_next_with_id() => {
+                    self.runners.task_ended(joined);
+                }
+                () = tokio::time::sleep_until(self.scope.stale_at()), if holding => {
+                    self.scope.check_fresh(Instant::now(), holding)?;
+                }
+                () = tokio::time::sleep_until(wake.unwrap_or_else(Instant::now)),
+                    if wake.is_some() => {}
+                read = finish(&mut self.reading) => {
+                    self.reading = None;
+                    self.demand_read(read);
+                }
+            }
+        }
     }
 
     /// Starts the demand read [`Scope::next_read`] decides on while none is in flight, and
@@ -836,7 +908,7 @@ impl<'a> Admitter<'a> {
         if self.reading.is_some() {
             return None;
         }
-        let context: &'a Context = self.context;
+        let context: &'a Context = self.runners.context;
         let resumes = context.github.demand_resumes_at();
         if resumes.is_some() != self.paused {
             self.paused = resumes.is_some();
@@ -884,121 +956,69 @@ impl<'a> Admitter<'a> {
         }
     }
 
-    fn begin_stopping(&mut self) {
-        self.drain_deadline = Some(Instant::now() + DRAIN_BUDGET);
-        self.context.reporter.print(
+    /// Ends admission: reports `reason` when the safety rule stopped `up`, sets `shutdown`,
+    /// and returns the runners alone for the drain, which can then admit or confirm none.
+    fn drain(self, reason: &Result<(), UpError>) -> Runners<'a> {
+        let context = self.runners.context;
+        if let Err(err) = reason {
+            context.reporter.eprint(err.to_string());
+        }
+        self.shutdown.send_replace(true);
+        context.reporter.print(
             "stopping: deleting every VM and runner registration; a second Ctrl-C exits at once",
         );
-        // Dropping the read cancels its requests, which only read.
-        self.reading = None;
-        for question in self.questions.drain(..) {
-            answer(question.reply, false);
-        }
+        // The read and the questions drop with the admitter: dropping the read cancels its
+        // requests, which only read, and a runner reads a dropped reply as no.
+        self.runners
     }
 
-    fn handle_event(&mut self, event: Event) {
+    /// Handles `event`, and returns the safety rule's error when it stops `up`.
+    fn handle_event(&mut self, event: Event) -> Result<(), UpError> {
         match event {
-            Event::Ask(question)
-                if self.drain_deadline.is_some() || !self.scope.is_served(question.repository) =>
-            {
+            Event::Ask(question) if !self.scope.is_served(question.repository) => {
                 answer(question.reply, false);
             }
             Event::Ask(question) => {
                 // A runner that asks to register is ready and waits for its confirmation.
                 if matches!(question.kind, QuestionKind::Confirm) {
-                    self.admission.set_phase(question.id, Phase::Confirming);
+                    self.runners
+                        .admission
+                        .set_phase(question.id, Phase::Confirming);
                 }
                 self.questions.push(question);
             }
-            Event::Phase { id, phase } => self.admission.set_phase(id, phase),
-            Event::JobStarted { id, job, at } => self.admission.start_job(id, job, at),
-            Event::JobEnded { id, text, at } => self.admission.end_job(id, text, at),
-            Event::VmGone { id } => self.admission.release(id),
             Event::Checked { rows, reply } => {
-                if let Err(err) = self.scope.check(&rows, false, &self.held()) {
-                    self.stop(err);
-                }
-                // `stop` sets the shutdown flag at once, while stopping begins on the next turn of
-                // the loop.
+                let checked = self.scope.check(&rows, false, &self.held());
                 if let Some(reply) = reply {
-                    answer(reply, !*self.shutdown.borrow());
+                    answer(reply, checked.is_ok());
                 }
+                return checked;
             }
-            Event::Listed(listing) => self.listed(&listing),
+            Event::Listed(listing) => return self.listed(&listing),
+            report => self.runners.follow(report),
         }
-    }
-
-    /// Forgets a runner task that ended.
-    ///
-    /// A task that failed reports nothing more, so its runner keeps its reservation and its
-    /// repository held until `up` ends, and the cleanup after the drain deletes its VM.
-    /// The reservation counts as not deleted, so it no longer covers a queued job.
-    /// On a runtime with several threads, a phase the task reported just before it failed can
-    /// arrive after this and make it count as pending again, which the CLI's single-threaded
-    /// runtime rules out.
-    fn task_ended(&mut self, joined: Result<(tokio::task::Id, ()), JoinError>) {
-        match joined {
-            Ok((task, ())) => {
-                self.tracked.remove(&task);
-            }
-            Err(err) => {
-                self.context
-                    .reporter
-                    .eprint(format!("a runner task failed: {err}"));
-                if let Some(failed) = self.tracked.remove(&err.id()) {
-                    self.admission.set_phase(failed, Phase::NotDeleted);
-                }
-            }
-        }
-    }
-
-    /// Cancels the runner tasks still running once the loop ended, which only the drain
-    /// deadline leaves.
-    ///
-    /// A task that ended by then counts as ended, although the loop did not take its result.
-    async fn abandon(&mut self) {
-        while let Some(joined) = self.tasks.try_join_next_with_id() {
-            self.task_ended(joined);
-        }
-        if self.tasks.is_empty() {
-            return;
-        }
-        let context = self.context;
-        context.reporter.eprint(format!(
-            "{} runner tasks did not finish within {}; cancelling them",
-            self.tasks.len(),
-            age(DRAIN_BUDGET.as_secs())
-        ));
-        self.tasks.shutdown().await;
-        publish(
-            context,
-            Stage::Stopping,
-            recorded_vms(context, Phase::NotDeleted, Instant::now()),
-        );
+        Ok(())
     }
 
     /// Takes a listing: the safety rule checks it, and a complete one updates the served set.
     ///
     /// A change of the set drops the demand read in flight when its repository left or has
     /// another name now, and denies the questions of repositories that left.
-    fn listed(&mut self, listing: &Listing) {
-        match self.scope.apply(listing, &self.held(), Instant::now()) {
-            Err(err) => self.stop(err),
-            Ok(false) => {}
-            Ok(true) => {
-                if let Some(reading) = &self.reading
-                    && !self.scope.serves(&reading.repository)
-                {
-                    self.reading = None;
-                }
-                for question in self
-                    .questions
-                    .extract_if(.., |question| !self.scope.is_served(question.repository))
-                {
-                    answer(question.reply, false);
-                }
+    fn listed(&mut self, listing: &Listing) -> Result<(), UpError> {
+        if self.scope.apply(listing, &self.held(), Instant::now())? {
+            if let Some(reading) = &self.reading
+                && !self.scope.serves(&reading.repository)
+            {
+                self.reading = None;
+            }
+            for question in self
+                .questions
+                .extract_if(.., |question| !self.scope.is_served(question.repository))
+            {
+                answer(question.reply, false);
             }
         }
+        Ok(())
     }
 
     /// Takes a finished demand read, which answers the questions about its repository asked
@@ -1032,7 +1052,7 @@ impl<'a> Admitter<'a> {
                 }
                 Err(err) => {
                     if !std::mem::replace(&mut served.failing, true) {
-                        self.context.reporter.eprint(format!(
+                        self.runners.context.reporter.eprint(format!(
                             "reading the jobs of {} failed, starting nothing for it until it reads cleanly: {}",
                             served.repository.name,
                             error_chain(&err)
@@ -1050,8 +1070,8 @@ impl<'a> Admitter<'a> {
         };
         for question in answered {
             let value = match question.kind {
-                QuestionKind::Confirm => self.admission.confirm(question.id, &demand),
-                QuestionKind::MayRetire => self.admission.may_retire(question.id, &demand),
+                QuestionKind::Confirm => self.runners.admission.confirm(question.id, &demand),
+                QuestionKind::MayRetire => self.runners.admission.may_retire(question.id, &demand),
             };
             answer(question.reply, value);
         }
@@ -1060,46 +1080,39 @@ impl<'a> Admitter<'a> {
 
     /// Starts a runner task for every runner the admission admits for `demand`.
     fn spawn_admitted(&mut self, demand: &RepositoryDemand) {
-        let context = self.context;
+        let context = self.runners.context;
         for admitted in self
+            .runners
             .admission
             .admit(demand, self.scope.kinds(), &context.host)
         {
             let id = admitted.id;
-            let task = self.tasks.spawn({
+            let task = self.runners.tasks.spawn({
                 let context = Arc::clone(context);
                 let events = self.events.clone();
                 let shutdown = self.shutdown.subscribe();
                 async move { runner::run(&context, admitted, events, shutdown).await }
             });
-            self.tracked.insert(task.id(), id);
+            self.runners.tracked.insert(task.id(), id);
         }
     }
 
     /// Returns the repositories that hold a runner whose VM may be there or a registration
     /// record, with the consent the whole config gives them.
     fn held(&self) -> Vec<Held> {
-        let config = self.context.selection.config();
-        self.admission
+        let context = self.runners.context;
+        let config = context.selection.config();
+        self.runners
+            .admission
             .held(config)
             .chain(
-                self.context
+                context
                     .records
                     .registrations()
                     .iter()
                     .map(|registration| Held::record(config, registration)),
             )
             .collect()
-    }
-
-    /// Reports why `up` stops and sets `shutdown`; `up` returns the first such error once it
-    /// has cleaned up.
-    fn stop(&mut self, err: UpError) {
-        self.context.reporter.eprint(err.to_string());
-        if self.stopped.is_ok() {
-            self.stopped = Err(err);
-        }
-        self.shutdown.send_replace(true);
     }
 }
 
@@ -1267,13 +1280,17 @@ mod tests {
         });
 
         // `o/other` left and `o/third` joined; the read of `o/r` goes on.
-        state.listed(&listing(&[(1, "o/r"), (3, "o/third")]));
+        state
+            .listed(&listing(&[(1, "o/r"), (3, "o/third")]))
+            .unwrap();
         assert!(state.reading.is_some());
         assert!(state.questions.is_empty());
         assert_eq!(answer.await, Ok(false));
 
         // `o/r` was renamed, so its read is under an old name.
-        state.listed(&listing(&[(1, "o/renamed"), (3, "o/third")]));
+        state
+            .listed(&listing(&[(1, "o/renamed"), (3, "o/third")]))
+            .unwrap();
         assert!(state.reading.is_none());
     }
 
@@ -1319,7 +1336,7 @@ mod tests {
             jobs: Ok(vec![queued_job(&label)]),
             cache: PageCache::default(),
         });
-        state.publish();
+        state.runners.publish(Stage::Serving, state.scope.queue());
         let published = context.reporter.status();
         assert_eq!(published.stage, Stage::Serving);
         assert_eq!(
@@ -1346,18 +1363,19 @@ mod tests {
         // The runner's events and the confirmation move its row through the phases.
         let id = RunnerId::default();
         let phase = |state: &mut Admitter| {
-            state.publish();
+            state.runners.publish(Stage::Serving, state.scope.queue());
             context.reporter.status().vms[0].phase
         };
         // Asking to register shows the runner as registering.
         let (reply, _answer) = oneshot::channel();
-        state.handle_event(Event::Ask(Question {
+        let ask = Event::Ask(Question {
             id,
             repository: RepositoryId(1),
             kind: QuestionKind::Confirm,
             asked: Instant::now(),
             reply,
-        }));
+        });
+        state.handle_event(ask).unwrap();
         assert_eq!(phase(&mut state), Phase::Confirming);
         assert_eq!(phase(&mut state).to_string(), "registering");
         let demand = crate::demand::RepositoryDemand::new(
@@ -1368,20 +1386,20 @@ mod tests {
             &[queued_job(&label)],
             std::slice::from_ref(&label),
         );
-        assert!(state.admission.confirm(id, &demand));
+        assert!(state.runners.admission.confirm(id, &demand));
         assert_eq!(phase(&mut state), Phase::Registering);
         for next in [Phase::Waiting, Phase::Running, Phase::Removing] {
-            state.handle_event(Event::Phase { id, phase: next });
+            state.runners.follow(Event::Phase { id, phase: next });
             assert_eq!(phase(&mut state), next);
         }
 
         // The VM is gone: its row and its reservation leave, while its task still runs.
-        state.handle_event(Event::VmGone { id });
-        state.publish();
+        state.runners.follow(Event::VmGone { id });
+        state.runners.publish(Stage::Serving, state.scope.queue());
         let published = context.reporter.status();
         assert_that!(published.vms, is_empty());
         assert_eq!(published.reserved_cpus, 0);
-        assert_eq!(state.tasks.len(), 1);
+        assert_eq!(state.runners.tasks.len(), 1);
 
         // A failed read keeps the earlier count and marks the total partial.
         state.demand_read(JobsRead {
@@ -1390,7 +1408,7 @@ mod tests {
             jobs: Err(crate::github::GitHubError::NoToken),
             cache: PageCache::default(),
         });
-        state.publish();
+        state.runners.publish(Stage::Serving, state.scope.queue());
         assert_that!(
             context.reporter.status().queue,
             elements_are![matches_pattern!(LabelQueue {
@@ -1502,7 +1520,7 @@ mod tests {
             jobs: Ok(vec![queued_job(&label)]),
             cache: PageCache::default(),
         });
-        let name = state.admission.vms()[0].name.clone();
+        let name = state.runners.admission.vms()[0].name.clone();
         // The runner holds a registration, as a runner that ran a job does while its VM is
         // deleted.
         context
@@ -1573,16 +1591,22 @@ mod tests {
             Instant::now(),
         );
         let mut state = Admitter::new(&context, &shutdown, events, scope);
-        let ended = state.tasks.spawn(async {});
-        state.tracked.insert(ended.id(), RunnerId::default());
-        let running = state.tasks.spawn(std::future::pending::<()>());
-        state.tracked.insert(running.id(), RunnerId::default());
+        let ended = state.runners.tasks.spawn(async {});
+        state
+            .runners
+            .tracked
+            .insert(ended.id(), RunnerId::default());
+        let running = state.runners.tasks.spawn(std::future::pending::<()>());
+        state
+            .runners
+            .tracked
+            .insert(running.id(), RunnerId::default());
         // The first task ends, and its result waits in the join set.
         while !ended.is_finished() {
             tokio::task::yield_now().await;
         }
 
-        state.abandon().await;
+        state.runners.abandon().await;
 
         // Only the running task was cancelled, and the message counts it alone.
         assert!(running.is_finished());
@@ -1657,10 +1681,8 @@ mod tests {
             state.held(),
             elements_are![field!(Held.repository, eq(&record.repository))]
         );
-        state.listed(&listing(&[]));
-        assert!(*shutdown.borrow());
         assert_that!(
-            state.stopped,
+            state.listed(&listing(&[])),
             err(matches_pattern!(UpError::IneligibleRepository { .. }))
         );
     }
@@ -1690,14 +1712,15 @@ mod tests {
             &context.reporter,
             Instant::now(),
         );
-        let mut state = Admitter::new(&context, &shutdown, events, scope);
+        let state = Admitter::new(&context, &shutdown, events, scope);
 
-        state.stop(UpError::StaleListing);
+        let reason = Err(UpError::StaleListing);
+        state.drain(&reason);
         assert_eq!(
             crate::runner::delete_vm(&context, &vm).await,
             VmDeletion::Failed
         );
-        let result = report_leftovers(&context, &[], std::mem::replace(&mut state.stopped, Ok(())));
+        let result = report_leftovers(&context, &[], reason);
 
         let messages = context.reporter.snapshot(Instant::now()).messages;
         let reason = messages.iter().position(|message| {
@@ -1896,19 +1919,21 @@ mod tests {
             std::slice::from_ref(&label),
         );
         let [admitted] = state
+            .runners
             .admission
             .admit(&demand, state.scope.kinds(), &context.host)
             .try_into()
             .unwrap();
         let task = state
+            .runners
             .tasks
             .spawn(async { panic!("the runner task failed") });
-        state.tracked.insert(task.id(), admitted.id);
-        let joined = state.tasks.join_next_with_id().await.unwrap();
-        state.task_ended(joined);
+        state.runners.tracked.insert(task.id(), admitted.id);
+        let joined = state.runners.tasks.join_next_with_id().await.unwrap();
+        state.runners.task_ended(joined);
 
         // Its VM may still be there, so it keeps its CPUs, and shows as not deleted.
-        state.publish();
+        state.runners.publish(Stage::Serving, state.scope.queue());
         assert_that!(
             context.reporter.status().vms,
             elements_are![matches_pattern!(VmStatus {
@@ -1916,7 +1941,7 @@ mod tests {
                 ..
             })]
         );
-        assert_eq!(state.admission.reserved_cpus(), 2);
+        assert_eq!(state.runners.admission.reserved_cpus(), 2);
         // It covers no job, so the same demand starts another runner.
         state.demand_read(JobsRead {
             repository: RepositoryId(1),
@@ -1924,7 +1949,7 @@ mod tests {
             jobs: Ok(vec![queued_job(&label)]),
             cache: PageCache::default(),
         });
-        assert_eq!(state.admission.reserved_cpus(), 4);
+        assert_eq!(state.runners.admission.reserved_cpus(), 4);
     }
 
     /// Returns a scope serving `o/r`, which counts as read just now, so no demand read is due
@@ -1985,7 +2010,7 @@ mod tests {
         let mut state = Admitter::new(&context, &shutdown, events, scope_of_o_r(&context));
         // A runner starts, finds no capacity, and deletes its VM, then its registration.
         state.demand_read(one_job(&context));
-        let name = state.admission.vms()[0].name.clone();
+        let name = state.runners.admission.vms()[0].name.clone();
         context
             .records
             .add_registration(registration(&name, 8))
@@ -2435,7 +2460,7 @@ mod tests {
     }
 
     /// A runner's check that shows a repository turned public under a kind without consent
-    /// stops `up`, and the runner is refused at once.
+    /// stops serving with the safety rule's error, and the runner is refused at once.
     #[tokio::test]
     async fn a_check_that_stops_up_refuses_the_runner() {
         let directory = tempfile::tempdir().unwrap();
@@ -2455,7 +2480,7 @@ mod tests {
         )
         .unwrap();
         let shutdown = watch::Sender::new(false);
-        let (events, _events) = mpsc::unbounded_channel();
+        let (events, mut received) = mpsc::unbounded_channel();
         let now = Instant::now();
         let mut scope = Scope::new(
             config.runners.iter().collect(),
@@ -2464,17 +2489,26 @@ mod tests {
             now,
         );
         assert!(scope.apply(&listing(&[(1, "o/r")]), &[], now).unwrap());
-        let mut state = Admitter::new(&context, &shutdown, events, scope);
+        let mut state = Admitter::new(&context, &shutdown, events.clone(), scope);
         let mut public = listing(&[(1, "o/r")]).rows;
         public[0].visibility = "public".to_owned();
         let (reply, decision) = oneshot::channel();
+        events
+            .send(Event::Checked {
+                rows: public,
+                reply: Some(reply),
+            })
+            .unwrap();
 
-        state.handle_event(Event::Checked {
-            rows: public,
-            reply: Some(reply),
-        });
+        // Serving that goes on after the check fails the test instead of hanging it.
+        let stopped = tokio::time::timeout(Duration::from_secs(5), state.serve(&mut received))
+            .await
+            .expect("serving went on after the check");
 
         assert_eq!(decision.await, Ok(false));
-        assert!(*shutdown.borrow());
+        assert_that!(
+            stopped,
+            err(matches_pattern!(UpError::PublicRepository { .. }))
+        );
     }
 }

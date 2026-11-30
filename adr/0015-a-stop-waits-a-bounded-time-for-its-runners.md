@@ -48,7 +48,7 @@ both.
 - [ADR 12](0012-up-serves-its-status-to-a-viewer.md), which decides how signals stop `up`.
 - [ADR 13](0013-runners-serve-public-repositories-only-by-id.md), whose safety rule stops `up` as
   an interrupt does.
-- `admit`, `Admitter::abandon`, `resolve_registrations` and `delete_leftovers` in
+- `admit`, `Runners::abandon`, `resolve_registrations` and `delete_leftovers` in
   `crates/gh-runner-core/src/up.rs`.
 - [Issue #20](https://github.com/romnn/gh-runner/issues/20), the bound for the startup cleanup and
   the VMs a cancelled creation leaves.
