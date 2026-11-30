@@ -6,13 +6,13 @@ use crate::error_chain;
 use crate::github::{
     Deletion, GitHub, GitHubError, JitConfig, ListedRepository, Listing, Repository, RepositoryId,
 };
-use crate::guest::{self, EndRequest, GuestError};
+use crate::guest::{self, GuestError};
 use crate::package::{PackageError, Packages};
 use crate::provider::{BoxFuture, Destroyed, LaunchError, Provider, Vm, VmSpec};
 use crate::records::{Records, RecordsError, RegistrationRecord, VmRecord};
 use crate::report::Reporter;
 use crate::selection::Selection;
-use crate::ssh::RunnerSession;
+use crate::ssh::{EndRequest, RunnerSession};
 use crate::ssh::{Ssh, SshError};
 use crate::status::{Phase, age};
 use std::future::Future;
@@ -830,23 +830,29 @@ async fn tearing_down(shutdown: &mut watch::Receiver<Stop>) {
 /// A runner that ends its job reports that it ended, so GitHub neither keeps the job running
 /// nor refuses to delete the registration of a runner it still counts busy.
 /// A runner without a job ends too.
-/// A request that fails leaves the runner to the limit, and the safety rule skips or cuts
-/// short the wait, as the VM must go at once.
+/// The wait ends when the runner does, even while the request still runs; a request that
+/// fails leaves the runner to the limit.
+/// The safety rule skips or cuts short the wait, as the VM must go at once.
 async fn let_runner_end(
     ssh: &Ssh,
     vm: &Vm,
     session: &mut RunnerSession,
     shutdown: &mut watch::Receiver<Stop>,
 ) -> bool {
-    if *shutdown.borrow() == Stop::Safety {
-        return true;
-    }
-    let ended = async {
-        match &session.end {
-            EndRequest::CloseInput => drop(session.input.take()),
-            EndRequest::Script(script) => drop(ssh.run_script(vm, script).await),
+    let end = session.end.take();
+    let request = async {
+        match end {
+            Some(EndRequest::CloseInput(input)) => drop(input),
+            Some(EndRequest::Script(script)) => drop(ssh.run_script(vm, script).await),
+            None => {}
         }
-        session.child.wait().await
+        std::future::pending::<std::convert::Infallible>().await
+    };
+    let ended = async {
+        tokio::select! {
+            status = session.child.wait() => status,
+            never = request => match never {},
+        }
     };
     tokio::select! {
         biased;
@@ -2001,10 +2007,9 @@ pub(crate) mod tests {
     /// A runner's end at a stop, with local processes in place of the guest's `ssh`.
     #[cfg(unix)]
     mod stop {
-        use crate::guest::EndRequest;
         use crate::provider::{Arch, GuestOs, Vm};
-        use crate::runner::{JOB_END_LIMIT, RunnerSession, Stop, let_runner_end, raise};
-        use crate::ssh::Ssh;
+        use crate::runner::{JOB_END_LIMIT, Stop, let_runner_end, raise};
+        use crate::ssh::{EndRequest, RunnerSession, Ssh};
         use googletest::prelude::*;
         use std::net::{IpAddr, Ipv4Addr};
         use std::path::PathBuf;
@@ -2035,8 +2040,7 @@ pub(crate) mod tests {
             let input = child.stdin.take();
             RunnerSession {
                 child,
-                input,
-                end: EndRequest::CloseInput,
+                end: input.map(EndRequest::CloseInput),
             }
         }
 

@@ -1,6 +1,6 @@
 //! SSH into guests through the system's `ssh` and `scp`, with gh-runner's own key.
 
-use crate::guest::{EndRequest, RunnerStart};
+use crate::guest::RunnerStart;
 use crate::provider::{GuestOs, Vm};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -56,10 +56,17 @@ pub enum SshError {
 pub(crate) struct RunnerSession {
     /// The `ssh` process, which ends when the runner does.
     pub(crate) child: Child,
-    /// The session's input, open while closing it asks the runner to end its job.
-    pub(crate) input: Option<ChildStdin>,
-    /// How gh-runner asks the runner to end its job.
-    pub(crate) end: EndRequest,
+    /// How gh-runner asks the runner to end its job, until it asked.
+    pub(crate) end: Option<EndRequest>,
+}
+
+/// How gh-runner asks a runner to end its job.
+#[derive(Debug)]
+pub(crate) enum EndRequest {
+    /// Closing the session's input, which the guest waits for.
+    CloseInput(ChildStdin),
+    /// Running this script in the guest, in a session of its own.
+    Script(&'static str),
 }
 
 /// Runs `ssh` and `scp` against guests with gh-runner's key.
@@ -227,8 +234,8 @@ impl Ssh {
     ///
     /// The session's input carries secrets, such as the runner's config, so they never appear
     /// in a host process's arguments.
-    /// When `start` asks the runner to end its job by closing the input, the input stays open
-    /// in the returned session.
+    /// When closing the input asks the runner to end its job, the input stays open in the
+    /// returned session.
     pub(crate) async fn start_runner(
         &self,
         vm: &Vm,
@@ -253,11 +260,11 @@ impl Ssh {
                 .await
                 .map_err(spawn_error)?;
         }
-        Ok(RunnerSession {
-            child,
-            input: input.filter(|_| start.end == EndRequest::CloseInput),
-            end: start.end,
-        })
+        let end = match start.stop_script {
+            Some(script) => Some(EndRequest::Script(script)),
+            None => input.map(EndRequest::CloseInput),
+        };
+        Ok(RunnerSession { child, end })
     }
 
     /// Returns an `ssh` command that runs `remote_command` in the guest.

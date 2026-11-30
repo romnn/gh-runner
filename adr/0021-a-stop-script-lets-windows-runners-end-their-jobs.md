@@ -20,26 +20,35 @@ The runner's listener on Windows ends its job on a console Ctrl-C, but in a test
 
 ## Decision
 
-The Windows start script turns Ctrl-C on, starts `run.cmd` with `Start-Process -NoNewWindow`, which
-keeps its output in the session's log, turns Ctrl-C off again, and waits for it.
-At a stop, the runner task runs a stop script over a second SSH session: it attaches to the
-listener's console and sends Ctrl-C, which the listener and `run.cmd` take and the session's shell
-ignores.
-The task then waits for the runner's session to end, at most 1 minute, as on Linux and macOS.
-Both scripts reach the console functions through a type that PowerShell compiles with `Add-Type`.
+The Windows start script reads its whole input, so it supervises the runner itself.
+It turns Ctrl-C on, starts `run.cmd` with `Start-Process -NoNewWindow`, which keeps its output in
+the session's log, and turns Ctrl-C off again for itself.
+It then waits for the runner, and looks every second for a stop marker, the file `stop-runner` in
+the guest user's home directory.
+Once the marker exists, it sends Ctrl-C to its console, which the listener and `run.cmd` take, and
+waits for them.
+It looks for the marker before it starts `run.cmd` too, and exits without starting it when the
+marker exists, so a stop that comes while it unpacks the runner is not lost.
+At a stop, the runner task creates the marker over a second SSH session, and waits for the
+runner's session to end, at most 1 minute, as on Linux and macOS; a runner that ends meanwhile
+ends the wait.
+The start script reaches the console functions through a type that PowerShell compiles with
+`Add-Type`.
 
 ## Consequences
 
 In a test, the job ended as cancelled 6 seconds after the stop, GitHub marked it failed and
 accepted the deletion of the registration, and `up` exited 13 seconds after the stop.
-A stop script that fails, or that finds no listener, as between the wrapper's restarts of it,
-leaves the runner to the minute's limit and the deletion of ADR 19.
+A marker that cannot be created leaves the runner to the minute's limit and the deletion of
+ADR 19.
 A job, which runs as the guest's administrator, can keep its runner from ending, and so meets the
 same fallback.
+A Windows image that forbids `Add-Type`, as PowerShell's constrained language mode does, cannot
+start runners.
 
 ## References
 
 - [ADR 19](0019-a-stop-lets-runners-end-their-jobs.md)
-- `runner_start` and `windows_stop_script` in `crates/gh-runner-core/src/guest.rs`
+- `runner_start` and `WINDOWS_STOP_SCRIPT` in `crates/gh-runner-core/src/guest.rs`
 - `let_runner_end` in `crates/gh-runner-core/src/runner.rs`
 - [Issue #41](https://github.com/romnn/gh-runner/issues/41)

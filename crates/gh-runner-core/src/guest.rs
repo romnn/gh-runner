@@ -33,20 +33,9 @@ pub(crate) struct RunnerStart {
     pub(crate) command: String,
     /// What gh-runner writes to the session's standard input first.
     pub(crate) input: String,
-    /// How gh-runner asks the runner to end its job.
-    pub(crate) end: EndRequest,
-}
-
-/// How gh-runner asks a runner to end its job.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum EndRequest {
-    /// Closing the session's standard input, which stays open after the input.
-    CloseInput,
-    /// Running this script in the guest's shell, in a session of its own.
-    ///
-    /// Windows guests read their whole start script from the input, and their SSH server
-    /// never passes the end of the input on.
-    Script(String),
+    /// The script whose run in the guest asks the runner to end its job, or `None` when
+    /// closing the session's input does, which then stays open after `input`.
+    pub(crate) stop_script: Option<&'static str>,
 }
 
 /// Returns how to start the runner in a guest: unpack `package` (a file in the home
@@ -58,8 +47,9 @@ pub(crate) enum EndRequest {
 /// On Linux and macOS, a supervisor in `bash` takes the config as the first line of its input
 /// and asks the runner to end its job, through the wrapper, once the input ends; see
 /// [`SUPERVISOR`].
-/// On Windows, the runner gets Ctrl-C, which its session starts with turned off, so that
-/// [`windows_stop_script`] can ask it to end its job.
+/// On Windows, the guest's SSH server never passes the end of the input on, so the start
+/// script reads the whole input and sends the runner Ctrl-C once [`WINDOWS_STOP_SCRIPT`]
+/// has run.
 /// On macOS the wrapper runs in the guest user's login shell, as macOS sets `PATH` and the
 /// variables of the image's tools, such as Homebrew's, only in the profiles a login shell
 /// reads.
@@ -93,9 +83,11 @@ pub(crate) fn runner_start(
         // PowerShell reading commands from standard input runs each complete statement as
         // it arrives, so the script is one script block, ended by a blank line, to stop at
         // the first error.
-        // The runner starts with Ctrl-C turned on, while this shell turns it off again, so
-        // only the runner and its wrapper take the stop script's Ctrl-C. PowerShell would
-        // otherwise stop the wrapper itself.
+        // The session starts with Ctrl-C turned off, which its processes inherit, so the
+        // runner starts with it turned on, and this shell turns it off again: the Ctrl-C it
+        // sends to its console then reaches only the runner and its wrapper.
+        // It looks for the stop marker before the start too, so a stop that comes while it
+        // unpacks the runner is not lost.
         // Windows PowerShell keeps a process's exit code only once its handle was read.
         GuestOs::Windows => {
             return Ok(RunnerStart {
@@ -104,6 +96,7 @@ pub(crate) fn runner_start(
                     & {{
                     $ErrorActionPreference = 'Stop'
                     $ProgressPreference = 'SilentlyContinue'
+                    $stop = Join-Path $PWD 'stop-runner'
                     New-Item -ItemType Directory -Force -Path actions-runner | Out-Null
                     Expand-Archive -Path '{package}' -DestinationPath actions-runner
                     Remove-Item '{package}'
@@ -112,16 +105,21 @@ pub(crate) fn runner_start(
                     Set-Content -Path job-started.ps1 -Value "[IO.File]::WriteAllText('$marker', [string]`$env:GITHUB_JOB)"
                     $env:ACTIONS_RUNNER_HOOK_JOB_STARTED = Join-Path $PWD 'job-started.ps1'
                     {CONSOLE_API}
+                    if (Test-Path $stop) {{ exit 0 }}
                     [void][GhRunner.Console]::SetConsoleCtrlHandler([IntPtr]::Zero, $false)
                     $runner = Start-Process cmd.exe -ArgumentList '/c', 'run.cmd', '--jitconfig', '{jit_config}' -NoNewWindow -PassThru
                     [void][GhRunner.Console]::SetConsoleCtrlHandler([IntPtr]::Zero, $true)
                     $null = $runner.Handle
+                    while (-not ($runner.WaitForExit(1000) -or (Test-Path $stop))) {{}}
+                    if (-not $runner.HasExited) {{
+                    [void][GhRunner.Console]::GenerateConsoleCtrlEvent(0, 0)
                     $runner.WaitForExit()
+                    }}
                     exit $runner.ExitCode
                     }}
 
                 "#},
-                end: EndRequest::Script(windows_stop_script()),
+                stop_script: Some(WINDOWS_STOP_SCRIPT),
             });
         }
     };
@@ -129,46 +127,26 @@ pub(crate) fn runner_start(
     Ok(RunnerStart {
         command: format!("bash -c '{supervisor}' gh-runner '{package}'"),
         input: format!("{jit_config}\n"),
-        end: EndRequest::CloseInput,
+        stop_script: None,
     })
 }
 
-/// The Windows console functions the start and stop scripts call, as the PowerShell type
+/// The Windows console functions the start script calls, as the PowerShell type
 /// `GhRunner.Console`.
 const CONSOLE_API: &str = r#"Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 namespace GhRunner {
     public static class Console {
-        [DllImport("kernel32.dll")] public static extern bool FreeConsole();
-        [DllImport("kernel32.dll")] public static extern bool AttachConsole(uint processId);
         [DllImport("kernel32.dll")] public static extern bool SetConsoleCtrlHandler(IntPtr handler, bool add);
         [DllImport("kernel32.dll")] public static extern bool GenerateConsoleCtrlEvent(uint ctrlEvent, uint processGroupId);
     }
 }
 '@"#;
 
-/// Returns the script that asks a Windows guest's runner to end its job: it sends Ctrl-C to
-/// the console that the runner's listener shares with its session, which the runner takes as
-/// such a request, and which the session's shell and the stop script ignore.
-///
-/// It asks nothing when no listener runs, as between the wrapper's restarts of it.
-fn windows_stop_script() -> String {
-    formatdoc! {r"
-        & {{
-        {CONSOLE_API}
-        $listener = Get-Process -Name Runner.Listener -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($listener) {{
-        [void][GhRunner.Console]::FreeConsole()
-        if ([GhRunner.Console]::AttachConsole($listener.Id)) {{
-        [void][GhRunner.Console]::SetConsoleCtrlHandler([IntPtr]::Zero, $true)
-        [void][GhRunner.Console]::GenerateConsoleCtrlEvent(0, 0)
-        }}
-        }}
-        }}
-
-    "}
-}
+/// The script that asks a Windows guest's runner to end its job: it creates the stop marker
+/// that the start script looks for.
+const WINDOWS_STOP_SCRIPT: &str = "New-Item -ItemType File -Force -Path stop-runner | Out-Null\n";
 
 /// The `bash` script that runs a runner on Linux and macOS guests, with the runner package's
 /// file name as its argument and `WRAPPER` replaced by the command that runs the wrapper.
@@ -245,7 +223,7 @@ pub(crate) fn job_id_script(os: GuestOs) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{EndRequest, GuestError, SUPERVISOR, runner_start};
+    use super::{GuestError, SUPERVISOR, WINDOWS_STOP_SCRIPT, runner_start};
     use crate::provider::GuestOs;
     use googletest::prelude::*;
 
@@ -268,10 +246,10 @@ mod tests {
             contains_substring(r#"./run.sh --jitconfig "$jit_config" < /dev/null &"#)
         );
         assert_that!(start.input, eq("abc+/=\n"));
-        assert_that!(start.end, eq(&EndRequest::CloseInput));
+        assert_that!(start.stop_script, none());
 
-        // Windows: the whole script on the input, and a stop script that sends the runner
-        // Ctrl-C
+        // Windows: the whole script on the input, and a stop script that creates the marker
+        // the start script looks for
         let start = runner_start(
             GuestOs::Windows,
             "actions-runner-win-x64-2.330.0.zip",
@@ -284,12 +262,12 @@ mod tests {
         );
         assert_that!(start.input, contains_substring("\n'@\n"));
         assert_that!(start.input, ends_with("}\n\n"));
+        assert_that!(start.stop_script, some(eq(WINDOWS_STOP_SCRIPT)));
         assert_that!(
-            start.end,
-            matches_pattern!(EndRequest::Script(contains_substring(
-                "GenerateConsoleCtrlEvent(0, 0)"
-            )))
+            start.input,
+            contains_substring("$stop = Join-Path $PWD 'stop-runner'")
         );
+        assert_that!(WINDOWS_STOP_SCRIPT, contains_substring("-Path stop-runner "));
     }
 
     /// The supervisor travels inside single quotes, so it may contain none.
