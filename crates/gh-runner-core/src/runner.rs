@@ -1453,7 +1453,9 @@ pub(crate) mod tests {
         assert_that!(
             messages,
             contains(matches_pattern!(Message {
-                text: eq("gh-runner-a: incus has no capacity now, as the test says so; retrying on a later poll"),
+                text: eq(
+                    "gh-runner-a: incus has no capacity now, as the test says so; retrying on a later poll"
+                ),
                 vm: none(),
                 ..
             }))

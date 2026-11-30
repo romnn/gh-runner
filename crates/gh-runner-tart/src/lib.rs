@@ -100,11 +100,11 @@ impl Provider for Tart {
     /// someone else.
     fn launch<'a>(&'a self, vm: &'a VmSpec) -> BoxFuture<'a, Result<Vm, LaunchError>> {
         Box::pin(async move {
-            let permit = Arc::clone(&self.permits)
-                .try_acquire_owned()
-                .map_err(|_| LaunchError::NoCapacity {
+            let permit = Arc::clone(&self.permits).try_acquire_owned().map_err(|_| {
+                LaunchError::NoCapacity {
                     reason: format!("tart already runs {MAX_VMS} VMs"),
-                })?;
+                }
+            })?;
             self.launch_with(vm, permit).await
         })
     }
