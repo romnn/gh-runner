@@ -3,6 +3,7 @@
 # evaluation ISO, installed without interaction with the VirtIO drivers and SSH for `Administrator`
 # with gh-runner's key, then provisioned with the actions/runner-images packer template of GitHub's
 # `windows-2025` runners.
+# The image keeps the ISO's patch level: the build installs no Windows updates.
 #
 # `gh-runner image build win25` runs it with these variables:
 #
@@ -11,8 +12,9 @@
 #   runner-images checkout.
 # - `GH_RUNNER_STORAGE_POOL`: the storage pool from `gh-runner.toml`, when it names one.
 #
-# The fresh install is kept as the image `gh-runner/win25-base`, so a provisioning failure, which
-# can come hours in, does not repeat the install; delete that image to install again.
+# The fresh install is kept as the image `gh-runner/win25-base-<build>`, named after the ISO's
+# Windows build, so a provisioning failure, which can come hours in, does not repeat the install.
+# A new ISO installs a new base; delete the base image to install from the same ISO again.
 # A failed build keeps the earlier images and leaves its VM `gh-runner-build-win25` for inspection;
 # the next build replaces the VM.
 # The evaluation license runs for 180 days from the install.
@@ -24,8 +26,10 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source-path=SCRIPTDIR source=incus.sh
 . "$here/incus.sh"
 
+# The Windows build of the evaluation ISO, January 2026's update.
+windows_build=26100.32230
 image=gh-runner/win25
-base_image=gh-runner/win25-base
+base_image=gh-runner/win25-base-$windows_build
 vm=gh-runner-build-win25
 user=Administrator
 key=$GH_RUNNER_KEY
@@ -35,18 +39,27 @@ work=$GH_RUNNER_WORK
 runner_images_tag=win25/20261101.318
 # Every runner's system disk has this size: Windows does not grow its partition onto a larger disk.
 disk=256GiB
-windows_iso_url='https://go.microsoft.com/fwlink/?linkid=2293312&clcid=0x409&culture=en-us&country=us'
+# The ISO itself, not the evaluation center's link to it, which moves on to newer ISOs.
+windows_iso_url=https://software-static.download.prss.microsoft.com/dbazure/998969d5-f34g-4e03-ac9d-1f9786c66749/26100.32230.260111-0550.lt_release_svc_refresh_SERVER_EVAL_x64FRE_en-us.iso
+windows_iso_sha256=7b052573ba7894c9924e3e87ba732ccd354d18cb75a883efa9b900ea125bfd51
 # Fedora's VirtIO driver ISO as qemus/virtiso republishes it, trimmed to the drivers:
 # fedorapeople.org answers scripted downloads with a bot challenge.
 virtio_iso_url=https://github.com/qemus/virtiso/releases/download/v0.1.302-1/virtio-win-0.1.302.iso
 virtio_iso_sha256=202eb6c418c2df17cca35bd95fcbf3b770a5bfb17455f4c9a9652a5591a57ac7
 
-# Downloads a URL to a file unless the file is there; an interrupted download resumes.
+# Downloads a URL to a file unless the file is there, and checks the file's SHA-256 checksum; an
+# interrupted download resumes.
 download() {
-  local url=$1 file=$2
-  [[ -f "$file" ]] && return 0
-  curl -fL -C - -o "$file.partial" "$url"
-  mv "$file.partial" "$file"
+  local url=$1 file=$2 sha256=$3
+  if [[ ! -f "$file" ]]; then
+    curl -fL -C - -o "$file.partial" "$url"
+    mv "$file.partial" "$file"
+  fi
+  if ! echo "$sha256  $file" | sha256sum -c --quiet; then
+    rm "$file"
+    echo "$file has an unexpected checksum; the next build downloads it again" >&2
+    exit 1
+  fi
 }
 
 # The ISO's UEFI loader boots from it only on a key press, which OVMF also reads from the serial
@@ -65,13 +78,9 @@ press_any_key() {
 install() {
   local isos=$work/iso staging=$work/setup medium=$work/setup.iso
   mkdir -p "$isos"
-  download "$windows_iso_url" "$isos/winserver2025-eval.iso"
-  download "$virtio_iso_url" "$isos/virtio-win.iso"
-  if ! echo "$virtio_iso_sha256  $isos/virtio-win.iso" | sha256sum -c --quiet; then
-    rm "$isos/virtio-win.iso"
-    echo "the VirtIO driver ISO has an unexpected checksum; the next build downloads it again" >&2
-    exit 1
-  fi
+  local windows_iso=$isos/winserver2025-eval-$windows_build.iso
+  download "$windows_iso_url" "$windows_iso" "$windows_iso_sha256"
+  download "$virtio_iso_url" "$isos/virtio-win.iso" "$virtio_iso_sha256"
 
   # The setup medium: the answer file, the first-logon script, the key it authorizes, and the
   # VirtIO storage and network drivers.
@@ -114,7 +123,7 @@ install() {
   # QEMU opens them before it drops to an unprivileged user that cannot lock them; they are
   # read-only anyway.
   local media=(
-    -drive "file=$isos/winserver2025-eval.iso,media=cdrom,if=none,id=install,readonly=on,file.locking=off"
+    -drive "file=$windows_iso,media=cdrom,if=none,id=install,readonly=on,file.locking=off"
     -device "ide-cd,drive=install,bus=ide.0,bootindex=9"
     -drive "file=$medium,media=cdrom,if=none,id=setup,readonly=on,file.locking=off"
     -device "ide-cd,drive=setup,bus=ide.1"
@@ -151,6 +160,11 @@ provision() {
   patch --quiet --fuzz=0 -o "$templates/build.windows-2025.pkr.hcl" \
     "$images/images/windows/templates/build.windows-2025.pkr.hcl" \
     "$here/win25/build.windows-2025.pkr.hcl.patch"
+  # The template's tests check the Windows updates its update steps install, which the patch
+  # leaves out.
+  local tests=images/windows/scripts/tests/WindowsFeatures.Tests.ps1
+  git -C "$images" checkout -q -- "$tests"
+  patch --quiet --fuzz=0 "$images/$tests" "$here/win25/WindowsFeatures.Tests.ps1.patch"
 
   # The template's first steps fail on a VM it has already run on, so every build starts from a
   # new one.
@@ -159,6 +173,12 @@ provision() {
     -c limits.cpu="$cpus" -c limits.memory="$memory" -c security.secureboot=false
   incus start "$vm"
   wait_for_ssh 15
+  # Windows Update goes off before the template runs, for the reasons `win25/settle.ps1` gives.
+  # PowerShell runs a script it reads from standard input line by line and misses multi-line
+  # statements, so the script goes as one command, encoded as Base64 of its UTF-16 text.
+  local settle
+  settle=$(iconv -f UTF-8 -t UTF-16LE "$here/win25/settle.ps1" | base64 -w0)
+  vm_ssh "powershell -NoProfile -NonInteractive -EncodedCommand $settle"
   # The template creates an install user with this password and runs its elevated steps as it;
   # packer reads it from the environment, which keeps it out of process arguments.
   # The template keeps its temporary files on Azure's resource disk, `D:`, which this VM lacks.
@@ -175,7 +195,7 @@ provision() {
   delete_vm
 }
 
-require incus packer patch git curl ssh xorriso script sha256sum
+require incus packer patch git curl ssh xorriso script sha256sum iconv base64
 # The install media reach QEMU through `raw.qemu`, which incus splits like a shell command line and
 # QEMU splits again at commas.
 case "$work" in

@@ -109,6 +109,14 @@ impl Recipe {
                     path: "win25/build.windows-2025.pkr.hcl.patch",
                     contents: include_str!("../recipes/win25/build.windows-2025.pkr.hcl.patch"),
                 },
+                RecipeFile {
+                    path: "win25/WindowsFeatures.Tests.ps1.patch",
+                    contents: include_str!("../recipes/win25/WindowsFeatures.Tests.ps1.patch"),
+                },
+                RecipeFile {
+                    path: "win25/settle.ps1",
+                    contents: include_str!("../recipes/win25/settle.ps1"),
+                },
             ],
             Self::MacosSequoia => &[],
         }
@@ -450,7 +458,7 @@ mod tests {
     fn incus_lists_the_final_aliases_only() -> eyre::Result<()> {
         let json = r#"[
             {"aliases": [{"name": "gh-runner/ubuntu22-new", "description": ""}], "size": 1, "uploaded_at": "2026-11-28T19:00:00Z"},
-            {"aliases": [{"name": "gh-runner/win25-base", "description": ""}], "size": 2, "uploaded_at": "2026-11-27T10:00:00Z"},
+            {"aliases": [{"name": "gh-runner/win25-base-26100.32230", "description": ""}], "size": 2, "uploaded_at": "2026-11-27T10:00:00Z"},
             {"aliases": [{"name": "other/ubuntu22", "description": ""}], "size": 3, "uploaded_at": "2026-11-26T10:00:00Z"},
             {"aliases": [], "size": 4, "uploaded_at": "2026-11-25T10:00:00Z"},
             {"aliases": [{"name": "gh-runner/ubuntu22", "description": ""}], "size": 27943643188, "uploaded_at": "2026-11-28T19:15:26.879621148Z"}
