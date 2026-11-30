@@ -25,8 +25,9 @@ It turns Ctrl-C on, starts `run.cmd` with `Start-Process -NoNewWindow`, which ke
 the session's log, and turns Ctrl-C off again for itself.
 It then waits for the runner, and looks every second for a stop marker, the file `stop-runner` in
 the guest user's home directory.
-Once the marker exists, it sends Ctrl-C to its console, which the listener and `run.cmd` take, and
-waits for them.
+Once the marker exists, it sends Ctrl-C to its console every second until `run.cmd` exits; the
+listener and `run.cmd` take it, a listener that `run.cmd` starts again after a retryable error or
+an update gets it too, and the listener takes a repeated one as the same request.
 It looks for the marker before it starts `run.cmd` too, and exits without starting it when the
 marker exists, so a stop that comes while it unpacks the runner is not lost.
 At a stop, the runner task creates the marker over a second SSH session, and waits for the

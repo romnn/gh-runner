@@ -2017,7 +2017,10 @@ pub(crate) mod tests {
         use tokio::sync::watch;
 
         /// Lets the runner of `session` end, with a guest that closing the input asks.
-        async fn let_end(session: &mut RunnerSession, shutdown: &mut watch::Receiver<Stop>) -> bool {
+        async fn let_end(
+            session: &mut RunnerSession,
+            shutdown: &mut watch::Receiver<Stop>,
+        ) -> bool {
             let ssh = Ssh {
                 key: PathBuf::new(),
             };
@@ -2076,8 +2079,7 @@ pub(crate) mod tests {
                 raise(&stop, Stop::Safety);
             };
 
-            let (ended, ()) =
-                tokio::join!(let_end(&mut session, &mut shutdown), safety_later);
+            let (ended, ()) = tokio::join!(let_end(&mut session, &mut shutdown), safety_later);
 
             assert!(ended);
             assert_that!(started.elapsed(), eq(Duration::from_secs(5)));

@@ -86,7 +86,9 @@ pub(crate) fn runner_start(
         // The session starts with Ctrl-C turned off, which its processes inherit, so the
         // runner starts with it turned on, and this shell turns it off again: the Ctrl-C it
         // sends to its console then reaches only the runner and its wrapper.
-        // It looks for the stop marker before the start too, so a stop that comes while it
+        // Once the stop marker exists, it sends Ctrl-C every second, so that a listener the
+        // wrapper starts again gets it too, and the listener takes a repeated one as the same
+        // request. It looks for the marker before the start too, so a stop that comes while it
         // unpacks the runner is not lost.
         // Windows PowerShell keeps a process's exit code only once its handle was read.
         GuestOs::Windows => {
@@ -110,10 +112,8 @@ pub(crate) fn runner_start(
                     $runner = Start-Process cmd.exe -ArgumentList '/c', 'run.cmd', '--jitconfig', '{jit_config}' -NoNewWindow -PassThru
                     [void][GhRunner.Console]::SetConsoleCtrlHandler([IntPtr]::Zero, $true)
                     $null = $runner.Handle
-                    while (-not ($runner.WaitForExit(1000) -or (Test-Path $stop))) {{}}
-                    if (-not $runner.HasExited) {{
-                    [void][GhRunner.Console]::GenerateConsoleCtrlEvent(0, 0)
-                    $runner.WaitForExit()
+                    while (-not $runner.WaitForExit(1000)) {{
+                    if (Test-Path $stop) {{ [void][GhRunner.Console]::GenerateConsoleCtrlEvent(0, 0) }}
                     }}
                     exit $runner.ExitCode
                     }}
@@ -267,7 +267,10 @@ mod tests {
             start.input,
             contains_substring("$stop = Join-Path $PWD 'stop-runner'")
         );
-        assert_that!(WINDOWS_STOP_SCRIPT, contains_substring("-Path stop-runner "));
+        assert_that!(
+            WINDOWS_STOP_SCRIPT,
+            contains_substring("-Path stop-runner ")
+        );
     }
 
     /// The supervisor travels inside single quotes, so it may contain none.
