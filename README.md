@@ -188,6 +188,10 @@ cpu_budget = 48
 # Two 64 GiB VMs at once need "128GiB" here, as well as the CPUs above.
 memory_budget = "96GiB"
 
+# Seconds a VM ready to register waits while another machine's gh-runner has an idle
+# runner of its label that could take the job; default: 0, which registers at once.
+other_runners_grace_secs = 15
+
 [incus]
 # The storage pool that holds the VMs and their disks; default: incus's default pool.
 storage_pool = "gh-runner"

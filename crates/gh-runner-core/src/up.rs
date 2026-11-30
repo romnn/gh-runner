@@ -1,12 +1,13 @@
 //! `gh-runner up`: clean up leftovers, list the repositories to serve, then admit runners for
 //! their queued jobs until stopped.
 
-use crate::admission::{Admission, RunnerId};
+use crate::admission::{Admission, Confirmation, RunnerId};
 use crate::config::{RepositoryName, Size};
-use crate::demand::{Job, RepositoryDemand};
+use crate::demand::{self, Job, RepositoryDemand};
 use crate::error_chain;
 use crate::github::{
-    GitHub, GitHubError, ListedRepository, Listing, PageCache, Repository, RepositoryId,
+    GitHub, GitHubError, ListedRepository, ListedRunner, Listing, PageCache, Repository,
+    RepositoryId,
 };
 use crate::package::Packages;
 use crate::provider::BoxFuture;
@@ -635,6 +636,9 @@ struct JobsRead {
     /// The repository as GitHub described it right after its jobs were read, fetched only when
     /// a runner of it waited to register as the read started and the jobs were read.
     row: Option<Result<ListedRepository, GitHubError>>,
+    /// The repository's runners, read before its row when a runner of it waited to register
+    /// and the config lets it wait for other machines' idle runners.
+    runners: Option<Result<Vec<ListedRunner>, GitHubError>>,
     cache: PageCache,
 }
 
@@ -642,6 +646,27 @@ struct JobsRead {
 struct Reading<'a> {
     repository: Repository,
     read: BoxFuture<'a, JobsRead>,
+}
+
+/// Returns the labels of other machines' idle runners in `runners`, a repository's runner
+/// list, if it was read.
+///
+/// A list that could not be read shows no other machine's runner, so the runners that wait to
+/// register do so as without the setting.
+fn idle_peers(
+    context: &Context,
+    runners: Option<Result<Vec<ListedRunner>, GitHubError>>,
+) -> Vec<String> {
+    let Some(Ok(runners)) = runners else {
+        return Vec::new();
+    };
+    let own = context
+        .records
+        .registrations()
+        .into_iter()
+        .map(|registration| registration.name)
+        .collect();
+    demand::idle_peer_labels(&runners, &own)
 }
 
 /// Awaits the demand read in `reading`, or forever while there is none.
@@ -937,6 +962,7 @@ impl<'a> Admitter<'a> {
                 mut cache,
             } => {
                 let confirming = confirming(repository.id);
+                let peers = confirming && context.selection.config().other_runners_grace.is_some();
                 let read = Box::pin({
                     let repository = repository.clone();
                     async move {
@@ -944,6 +970,11 @@ impl<'a> Admitter<'a> {
                             .github
                             .active_jobs(&repository.name, &mut cache)
                             .await;
+                        let runners = if peers && jobs.is_ok() {
+                            Some(context.github.demand_runners(repository.id).await)
+                        } else {
+                            None
+                        };
                         // The row comes last, so a runner is confirmed with the freshest
                         // description of its repository.
                         let row = if confirming && jobs.is_ok() {
@@ -956,6 +987,7 @@ impl<'a> Admitter<'a> {
                             started: now,
                             jobs,
                             row,
+                            runners,
                             cache,
                         }
                     }
@@ -1053,6 +1085,7 @@ impl<'a> Admitter<'a> {
             started,
             jobs,
             row,
+            runners,
             cache,
         } = read;
         if let Some(Ok(row)) = &row {
@@ -1118,13 +1151,27 @@ impl<'a> Admitter<'a> {
             }
             None => None,
         };
-        let config = self.runners.context.selection.config();
+        let context = self.runners.context;
+        let config = context.selection.config();
+        let idle_peers = idle_peers(context, runners);
         for question in answered {
             let value = match question.kind {
                 QuestionKind::Confirm => {
-                    self.runners
-                        .admission
-                        .confirm(question.id, &demand, row.as_ref(), config)
+                    match self.runners.admission.confirm(
+                        question.id,
+                        &demand,
+                        row.as_ref(),
+                        &idle_peers,
+                        config,
+                    ) {
+                        Confirmation::Register => true,
+                        Confirmation::Leave => false,
+                        // Asked again, so the next read answers it.
+                        Confirmation::Wait => {
+                            self.questions.push(question);
+                            continue;
+                        }
+                    }
                 }
                 QuestionKind::MayRetire => self.runners.admission.may_retire(question.id, &demand),
             };
@@ -1579,6 +1626,7 @@ mod tests {
                 started: now,
                 jobs: Ok(vec![queued_job(&label)]),
                 row: None,
+                runners: None,
                 cache: PageCache::default(),
             })
             .unwrap();
@@ -1891,6 +1939,7 @@ mod tests {
                 started: now,
                 jobs: Ok(vec![queued_job(&label)]),
                 row: None,
+                runners: None,
                 cache: PageCache::default(),
             })
             .unwrap();
@@ -2014,6 +2063,7 @@ mod tests {
                 started: Instant::now(),
                 jobs: Ok(vec![queued_job(&label)]),
                 row: None,
+                runners: None,
                 cache: PageCache::default(),
             })
             .unwrap();
@@ -2047,6 +2097,7 @@ mod tests {
                 &context.selection.config().runners[0].label,
             )]),
             row: None,
+            runners: None,
             cache: PageCache::default(),
         }
     }
@@ -2678,6 +2729,73 @@ mod tests {
                 eq("POST /repos/o/r/actions/runners/generate-jitconfig"),
             ]
         );
+    }
+
+    /// A runner that waits to register while another machine's idle runner could take its job
+    /// is asked again by the next read, which reads the runners before the repository, and
+    /// registers once its grace has passed although that runner never took the job.
+    #[tokio::test]
+    async fn a_runner_waits_for_another_machines_runner_until_its_grace_passes() {
+        let directory = tempfile::tempdir().unwrap();
+        let sent: Arc<Mutex<Vec<String>>> = Arc::default();
+        let respond: test_server::Respond = Arc::new({
+            let sent = Arc::clone(&sent);
+            move |request| {
+                sent.lock().push(request.path.clone());
+                match request.path.as_str() {
+                    "/repos/o/r" => Some(Reply::json(200, PRIVATE_O_R)),
+                    path if path.starts_with("/repositories/1/actions/runners") => {
+                        Some(Reply::json(
+                            200,
+                            r#"{"runners": [{"id": 9, "name": "gh-runner-b-small-2c-2g-x", "status": "online", "busy": false, "labels": [{"name": "small-2c-2g"}]}]}"#,
+                        ))
+                    }
+                    _ => demand_reply(request, 1),
+                }
+            }
+        });
+        let api = test_server::start(respond).await;
+        let github = GitHub::with_api(&api, "token".to_owned()).unwrap();
+        let base = context(FakeProvider::default(), github, directory.path());
+        let config = Config {
+            // Between the end of the first read, which spaces its seven requests 250 ms apart,
+            // and the second, which starts 5 seconds after the first.
+            other_runners_grace: Some(Duration::from_secs(4)),
+            ..crate::runner::tests::config("small", 2, "2GiB")
+        };
+        let context = Arc::new(crate::runner::Context {
+            selection: crate::selection::Selection::new(config, &[], None, |_| true).unwrap(),
+            ..base
+        });
+
+        let confirmed = serve_runners(&context, 1, 1, |ids, events| async move {
+            let (reply, answer) = oneshot::channel();
+            events
+                .send(Event::Ask(Question {
+                    id: ids[0],
+                    repository: RepositoryId(1),
+                    kind: QuestionKind::Confirm,
+                    asked: Instant::now(),
+                    reply,
+                }))
+                .unwrap();
+            answer.await
+        })
+        .await;
+
+        // The first read held the runner back and the second, past the grace, confirmed it.
+        assert_eq!(confirmed, Ok(true));
+        let sent = sent.lock();
+        let runner_reads: Vec<usize> = sent
+            .iter()
+            .enumerate()
+            .filter(|(_, path)| path.starts_with("/repositories/1/actions/runners"))
+            .map(|(index, _)| index)
+            .collect();
+        assert_that!(runner_reads, len(eq(2)));
+        for index in runner_reads {
+            assert_eq!(sent[index + 1], "/repos/o/r");
+        }
     }
 
     /// A read whose last request, for the repository, starts a rate-limit backoff answers

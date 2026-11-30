@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `other_runners_grace_secs` lets a VM that is ready to register wait, for up to that many seconds,
+  while another machine's gh-runner has an idle runner online that could take its job, so machines
+  that serve the same repositories no longer all register a runner for one job.
 - `gh-runner up` says at startup when its incus storage pool uses the `dir` driver, which copies
   the whole image for every VM, and links to the page on copy-on-write pools.
 - `gh-runner up` no longer panics when its output can no longer be written, as when the `tee` it

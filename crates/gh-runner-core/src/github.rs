@@ -293,13 +293,29 @@ struct JobsPage {
 
 #[derive(Deserialize)]
 struct RunnersPage {
-    runners: Vec<Runner>,
+    runners: Vec<ListedRunner>,
+}
+
+/// A self-hosted runner as a repository's runner list describes it.
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct ListedRunner {
+    id: u64,
+    pub(crate) name: String,
+    /// `online` or `offline`.
+    pub(crate) status: String,
+    pub(crate) busy: bool,
+    pub(crate) labels: Vec<RunnerLabel>,
+}
+
+/// A label of a [`ListedRunner`].
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct RunnerLabel {
+    pub(crate) name: String,
 }
 
 #[derive(Deserialize)]
 struct Runner {
     id: u64,
-    name: String,
 }
 
 #[derive(Deserialize)]
@@ -463,7 +479,7 @@ impl GitHub {
         name: &str,
     ) -> Result<Option<u64>, GitHubError> {
         Ok(self
-            .runners(repository)
+            .runners(repository, Pace::Lifecycle)
             .await?
             .into_iter()
             .find(|runner| runner.name == name)
@@ -559,13 +575,23 @@ impl GitHub {
         }
     }
 
-    async fn runners(&self, repository: RepositoryId) -> Result<Vec<Runner>, GitHubError> {
+    /// Returns the self-hosted runners of `repository`, as a demand read.
+    pub(crate) async fn demand_runners(
+        &self,
+        repository: RepositoryId,
+    ) -> Result<Vec<ListedRunner>, GitHubError> {
+        self.runners(repository, Pace::Demand).await
+    }
+
+    async fn runners(
+        &self,
+        repository: RepositoryId,
+        pace: Pace,
+    ) -> Result<Vec<ListedRunner>, GitHubError> {
         let RepositoryId(repository) = repository;
         let url = first_page_url(&format!("/repositories/{repository}/actions/runners"));
-        self.get_all(&url, Pace::Lifecycle, None, |page: RunnersPage| {
-            page.runners
-        })
-        .await
+        self.get_all(&url, pace, None, |page: RunnersPage| page.runners)
+            .await
     }
 
     async fn get<T: DeserializeOwned>(&self, path: &str, pace: Pace) -> Result<T, GitHubError> {
