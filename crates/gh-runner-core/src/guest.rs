@@ -124,6 +124,8 @@ pub(crate) fn runner_start(
 /// It exits with the wrapper's status.
 ///
 /// It travels inside single quotes, so it contains none.
+/// It stops at the first error only while it sets up: the reader's `read` fails at the end of
+/// input, which must still send the TERM.
 /// Job control (`set -m`) keeps its background jobs from starting with SIGINT ignored, which
 /// `bash` would otherwise do and the wrapper then could not forward.
 const SUPERVISOR: &str = r##"
@@ -137,15 +139,14 @@ printf "#!/bin/sh\nprintf %%s \"\$GITHUB_JOB\" > \"%s/job-started\"\n" "$PWD" > 
 chmod +x job-started.sh
 export ACTIONS_RUNNER_HOOK_JOB_STARTED="$PWD/job-started.sh"
 export RUNNER_MANUALLY_TRAP_SIG=1
-set -m
+set +e -m
 WRAPPER < /dev/null &
 runner=$!
-{ cat > /dev/null; kill -TERM "$runner"; } &
+{ read -r _; kill -TERM "$runner"; } &
 reader=$!
-set +e
 wait "$runner"
 status=$?
-kill -- "-$reader" 2> /dev/null
+kill "$reader" 2> /dev/null
 exit "$status"
 "##;
 
@@ -335,7 +336,7 @@ mod tests {
             #!/bin/bash
             set -m
             trap 'kill -INT -$PID' INT TERM
-            sh -c 'trap "touch interrupted; exit 1" INT; touch started; while :; do sleep 0.05; done' &
+            sh -c 'trap "touch interrupted; exit 1" INT; touch started; sleep 30' &
             PID=$!
             wait $PID
             trap - INT TERM
@@ -345,11 +346,16 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut child = start_supervisor(directory.path(), GuestOs::Linux, run_sh);
         let runner = directory.path().join("actions-runner");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !runner.join("started").exists() {
             assert!(
                 child.try_wait().unwrap().is_none(),
                 "the supervisor exited early"
             );
+            if std::time::Instant::now() > deadline {
+                child.kill().unwrap();
+                panic!("the runner did not start");
+            }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
 

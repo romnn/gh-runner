@@ -2,8 +2,8 @@
 
 ## Unreleased
 
-- A stop of `gh-runner up` lets Linux and macOS runners end their jobs, within a minute, before it
-  deletes their VMs, so GitHub ends the jobs at once and accepts the deletion of their runners.
+- A stop of `gh-runner up` asks Linux and macOS runners to end their jobs, and waits up to a minute
+  before it deletes their VMs, so GitHub can end the jobs at once and delete their runners.
   A terminal's Ctrl-C no longer cuts off the runners' SSH sessions.
 - **Breaking:** a runner's default label drops the prefix `gh-runner-` of its image name, so the
   tart VM `gh-runner-macos-sequoia` gives the label `macos-sequoia-4c-8g`, like `ubuntu22-4c-8g`

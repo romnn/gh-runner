@@ -32,13 +32,17 @@ console control event.
 
 ## Consequences
 
-A stop with jobs running takes up to a minute longer, and their jobs end as failed at once rather
-than after 10 minutes, with their registrations deleted.
+A stop with jobs running takes up to a minute longer.
+A runner that ends in time reports its job's end, so GitHub ends the job as failed at once rather
+than after 10 minutes, and accepts the deletion of its registration.
 The supervisor holds the stop handle in its own memory, so a job cannot redirect it by changing a
 file.
 If `up` exits without closing the input, the session's end closes it, which also asks the runner
 to stop, while the VM still runs.
-A runner that does not end within the minute is deleted with its VM as before.
+A runner that does not end within the minute, or that loses its connection to GitHub, is deleted
+with its VM as before, and GitHub may keep its registration busy until it fails the job.
+A stop in the moment the upstream wrapper starts its runner, before the wrapper knows the runner's
+process, does not reach the runner, which then meets the same fallback.
 
 ## References
 
