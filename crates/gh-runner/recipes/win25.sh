@@ -12,9 +12,9 @@
 #   runner-images checkout.
 # - `GH_RUNNER_STORAGE_POOL`: the storage pool from `gh-runner.toml`, when it names one.
 #
-# The fresh install is kept as the image `gh-runner/win25-base`, so a provisioning failure, which
-# can come hours in, does not repeat the install; delete that image to install again, as from a
-# newer ISO.
+# The fresh install is kept as the image `gh-runner/win25-base-<build>`, named after the ISO's
+# Windows build, so a provisioning failure, which can come hours in, does not repeat the install.
+# A new ISO installs a new base; delete the base image to install from the same ISO again.
 # A failed build keeps the earlier images and leaves its VM `gh-runner-build-win25` for inspection;
 # the next build replaces the VM.
 # The evaluation license runs for 180 days from the install.
@@ -26,8 +26,10 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source-path=SCRIPTDIR source=incus.sh
 . "$here/incus.sh"
 
+# The Windows build of the evaluation ISO, January 2026's update.
+windows_build=26100.32230
 image=gh-runner/win25
-base_image=gh-runner/win25-base
+base_image=gh-runner/win25-base-$windows_build
 vm=gh-runner-build-win25
 user=Administrator
 key=$GH_RUNNER_KEY
@@ -37,9 +39,8 @@ work=$GH_RUNNER_WORK
 runner_images_tag=win25/20261101.318
 # Every runner's system disk has this size: Windows does not grow its partition onto a larger disk.
 disk=256GiB
-# The evaluation ISO of build 26100.32230, January 2026's update.
-# Microsoft replaces the ISO behind its link now and then, which the checksum then refuses.
-windows_iso_url='https://go.microsoft.com/fwlink/?linkid=2345730&clcid=0x409&culture=en-us&country=us'
+# The ISO itself, not the evaluation center's link to it, which moves on to newer ISOs.
+windows_iso_url=https://software-static.download.prss.microsoft.com/dbazure/998969d5-f34g-4e03-ac9d-1f9786c66749/26100.32230.260111-0550.lt_release_svc_refresh_SERVER_EVAL_x64FRE_en-us.iso
 windows_iso_sha256=7b052573ba7894c9924e3e87ba732ccd354d18cb75a883efa9b900ea125bfd51
 # Fedora's VirtIO driver ISO as qemus/virtiso republishes it, trimmed to the drivers:
 # fedorapeople.org answers scripted downloads with a bot challenge.
@@ -77,7 +78,7 @@ press_any_key() {
 install() {
   local isos=$work/iso staging=$work/setup medium=$work/setup.iso
   mkdir -p "$isos"
-  local windows_iso=$isos/winserver2025-eval-26100.32230.iso
+  local windows_iso=$isos/winserver2025-eval-$windows_build.iso
   download "$windows_iso_url" "$windows_iso" "$windows_iso_sha256"
   download "$virtio_iso_url" "$isos/virtio-win.iso" "$virtio_iso_sha256"
 

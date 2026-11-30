@@ -10,17 +10,12 @@ trap { [Console]::Error.WriteLine($_); exit 1 }
 $au = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'
 New-Item -Path $au -Force | Out-Null
 Set-ItemProperty -Path $au -Name NoAutoUpdate -Value 1 -Type DWord
-Set-ItemProperty -Path $au -Name AUOptions -Value 1 -Type DWord
 # Windows Update and its Update Orchestrator, disabled through the service manager, which a change
 # in the registry reaches only at the next restart: until then, Windows could start them again.
 foreach ($service in 'wuauserv', 'UsoSvc') {
   Set-Service -Name $service -StartupType Disabled
   Stop-Service -Name $service -Force
 }
-# Delivery Optimization, which downloads for both, refuses that change, so its setting goes into the
-# registry and takes effect at the template's first restart.
-Stop-Service -Name DoSvc -Force
-Set-ItemProperty -Path HKLM:\SYSTEM\CurrentControlSet\Services\DoSvc -Name Start -Value 4 -Type DWord
 
 # Servicing can still be finishing work from the first boot; it is idle once these processes have
 # been gone for a minute.
