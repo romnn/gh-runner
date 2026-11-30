@@ -10,14 +10,15 @@
 # - `GH_RUNNER_WORK`: the directory for the log of the build VM.
 # - `TART_HOME`: the tart home from `gh-runner.toml`, when it names one.
 #
-# The image is a download of about 220 GB that unpacks to about 250 GB.
+# The image is a download of about 220 GB that unpacks to about 270 GB.
 # A failed build keeps the earlier VM and leaves its own VM `gh-runner-build-macos-sequoia` for
 # inspection; the next build replaces it.
 set -euo pipefail
 
 image=ghcr.io/cirruslabs/macos-runner:sequoia
 vm=gh-runner-macos-sequoia
-# The VM is prepared under this name and renamed when it is done, so `vm` only names a finished one.
+# The VM is prepared under this name and cloned to `vm` when it is done, so `vm` only names a
+# finished one.
 build=gh-runner-build-macos-sequoia
 key=$GH_RUNNER_KEY
 log=$GH_RUNNER_WORK/tart-run.log
@@ -43,16 +44,12 @@ ssh_options=(-F none -o IdentitiesOnly=yes -o ForwardAgent=no -o ClearAllForward
 
 # Prints the SSH login methods the build VM offers.
 # The server lists them in its answer to the client's first request, which carries no credentials.
+# ssh ends each line of its debug output with a carriage return.
 login_methods() {
   ssh "${ssh_options[@]}" -v -o PubkeyAuthentication=no "admin@$address" exit 2>&1 |
-    sed -n 's/^debug1: Authentications that can continue: //p' | sed -n 1p || true
+    sed -n 's/^debug1: Authentications that can continue: //p' | sed -n 1p | tr -d '\r' || true
 }
 
-# A build that failed while switching names left the earlier VM aside; it becomes the configured VM
-# again before anything else.
-if ! tart get "$vm" >/dev/null 2>&1 && tart get "$vm-earlier" >/dev/null 2>&1; then
-  tart rename "$vm-earlier" "$vm"
-fi
 delete_vm "$build"
 # Cloning a remote image pulls it first.
 tart clone "$image" "$build"
@@ -78,7 +75,7 @@ done
 # `sshd_config.d` at its top, where `000-` sorts first.
 # launchd starts sshd anew for every connection, so the change applies at once.
 tart exec -i "$build" sh -c 'mkdir -p ~/.ssh && chmod 700 ~/.ssh &&
-  cat >>~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys' <"$key.pub"
+  cat >~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys' <"$key.pub"
 tart exec "$build" sudo sh -c 'printf "%s\n" "PasswordAuthentication no" \
   "KbdInteractiveAuthentication no" >/etc/ssh/sshd_config.d/000-gh-runner.conf'
 
@@ -103,17 +100,7 @@ fi
 tart stop "$build"
 wait "$run" || true
 trap - EXIT
-# tart renames only to a free name, so the earlier VM moves aside for the moment of the switch.
-if tart get "$vm" >/dev/null 2>&1; then
-  delete_vm "$vm-earlier"
-  tart rename "$vm" "$vm-earlier"
-  if ! tart rename "$build" "$vm"; then
-    tart rename "$vm-earlier" "$vm"
-    echo "failed to rename $build to $vm, which is the earlier VM again" >&2
-    exit 1
-  fi
-  tart delete "$vm-earlier"
-else
-  tart rename "$build" "$vm"
-fi
+# A clone on APFS shares the disk's blocks, and `--overwrite` replaces the earlier VM in one step.
+tart clone --overwrite "$build" "$vm"
+tart delete "$build"
 echo "built the tart VM $vm"
