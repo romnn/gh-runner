@@ -724,10 +724,11 @@ async fn admit(
     mut events: mpsc::UnboundedReceiver<Event>,
 ) -> Result<(), UpError> {
     let reason = state.serve(&mut events).await;
+    // The bound starts with the stop, before any output that could block.
+    let deadline = Instant::now() + DRAIN_BUDGET;
     // No demand is read any more, so the status keeps the queue of the last reads.
     let queue = state.scope.queue();
     let mut runners = state.drain(&reason);
-    let deadline = Instant::now() + DRAIN_BUDGET;
     while !runners.tasks.is_empty() {
         runners.publish(Stage::Stopping, queue.clone());
         tokio::select! {
@@ -2459,7 +2460,7 @@ mod tests {
     }
 
     /// A runner's check that shows a repository turned public under a kind without consent
-    /// stops `up`, and the runner is refused at once.
+    /// stops serving with the safety rule's error, and the runner is refused at once.
     #[tokio::test]
     async fn a_check_that_stops_up_refuses_the_runner() {
         let directory = tempfile::tempdir().unwrap();
@@ -2479,7 +2480,7 @@ mod tests {
         )
         .unwrap();
         let shutdown = watch::Sender::new(false);
-        let (events, _events) = mpsc::unbounded_channel();
+        let (events, mut received) = mpsc::unbounded_channel();
         let now = Instant::now();
         let mut scope = Scope::new(
             config.runners.iter().collect(),
@@ -2488,15 +2489,21 @@ mod tests {
             now,
         );
         assert!(scope.apply(&listing(&[(1, "o/r")]), &[], now).unwrap());
-        let mut state = Admitter::new(&context, &shutdown, events, scope);
+        let mut state = Admitter::new(&context, &shutdown, events.clone(), scope);
         let mut public = listing(&[(1, "o/r")]).rows;
         public[0].visibility = "public".to_owned();
         let (reply, decision) = oneshot::channel();
+        events
+            .send(Event::Checked {
+                rows: public,
+                reply: Some(reply),
+            })
+            .unwrap();
 
-        let stopped = state.handle_event(Event::Checked {
-            rows: public,
-            reply: Some(reply),
-        });
+        // Serving that goes on after the check fails the test instead of hanging it.
+        let stopped = tokio::time::timeout(Duration::from_secs(5), state.serve(&mut received))
+            .await
+            .expect("serving went on after the check");
 
         assert_eq!(decision.await, Ok(false));
         assert_that!(
