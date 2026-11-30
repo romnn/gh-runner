@@ -109,6 +109,14 @@ impl Recipe {
                     path: "win25/build.windows-2025.pkr.hcl.patch",
                     contents: include_str!("../recipes/win25/build.windows-2025.pkr.hcl.patch"),
                 },
+                RecipeFile {
+                    path: "win25/WindowsFeatures.Tests.ps1.patch",
+                    contents: include_str!("../recipes/win25/WindowsFeatures.Tests.ps1.patch"),
+                },
+                RecipeFile {
+                    path: "win25/settle.ps1",
+                    contents: include_str!("../recipes/win25/settle.ps1"),
+                },
             ],
             Self::MacosSequoia => &[],
         }
