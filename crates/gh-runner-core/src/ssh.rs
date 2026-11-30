@@ -1,6 +1,6 @@
 //! SSH into guests through the system's `ssh` and `scp`, with gh-runner's own key.
 
-use crate::guest::RunnerStart;
+use crate::guest::{EndRequest, RunnerStart};
 use crate::provider::{GuestOs, Vm};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -56,8 +56,10 @@ pub enum SshError {
 pub(crate) struct RunnerSession {
     /// The `ssh` process, which ends when the runner does.
     pub(crate) child: Child,
-    /// The session's open input on a guest that ends its runner's job once the input ends.
+    /// The session's input, open while closing it asks the runner to end its job.
     pub(crate) input: Option<ChildStdin>,
+    /// How gh-runner asks the runner to end its job.
+    pub(crate) end: EndRequest,
 }
 
 /// Runs `ssh` and `scp` against guests with gh-runner's key.
@@ -225,12 +227,12 @@ impl Ssh {
     ///
     /// The session's input carries secrets, such as the runner's config, so they never appear
     /// in a host process's arguments.
-    /// When `start` is stoppable, the input stays open in the returned session, and dropping
-    /// it asks the runner to end its job.
+    /// When `start` asks the runner to end its job by closing the input, the input stays open
+    /// in the returned session.
     pub(crate) async fn start_runner(
         &self,
         vm: &Vm,
-        start: &RunnerStart,
+        start: RunnerStart,
         log: std::fs::File,
     ) -> Result<RunnerSession, SshError> {
         let spawn_error = |source| SshError::Spawn {
@@ -253,8 +255,8 @@ impl Ssh {
         }
         Ok(RunnerSession {
             child,
-            // Dropping the input sends the end of input that the guest waits for.
-            input: input.filter(|_| start.stoppable),
+            input: input.filter(|_| start.end == EndRequest::CloseInput),
+            end: start.end,
         })
     }
 

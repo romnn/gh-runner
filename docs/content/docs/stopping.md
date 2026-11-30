@@ -18,11 +18,11 @@ The first Ctrl-C, or SIGTERM, stops `up`:
 2. It deletes the runner registrations from GitHub. A waiting runner can still pick up a job in the
    moment before its registration is gone. GitHub refuses to delete the registration of a runner
    that runs a job; gh-runner tries again every few seconds until the runner's VM is gone.
-3. It asks every Linux and macOS runner to end its job, and waits up to a minute for it. A runner
-   asked to stop cancels its job, which GitHub marks failed, and reports that it ended, so GitHub
-   accepts the deletion of its registration.
-4. It deletes every runner's VM. On Windows, and for a runner that did not end within the minute,
-   the job loses its runner, and GitHub marks it failed after about 10 minutes.
+3. It asks every runner to end its job, and waits up to a minute for it. A runner asked to stop
+   cancels its job, which GitHub marks failed, and reports that it ended, so GitHub accepts the
+   deletion of its registration.
+4. It deletes every runner's VM. For a runner that did not end within the minute, the job loses
+   its runner, and GitHub marks it failed after about 10 minutes.
 5. Runners get two minutes from the stop to finish deleting their VMs. After that, `up` spends at
    most one more minute deleting the VMs and registrations left.
 
