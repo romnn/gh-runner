@@ -62,6 +62,10 @@ pub enum GitHubError {
     /// registrations and cleanup keep.
     #[error("the GitHub rate limit is down to its reserve until it resets")]
     RateLimitReserve,
+    /// A request of a demand read was not sent during a rate-limit backoff, as what the read
+    /// counted so far would age while it waited.
+    #[error("a demand read was not sent during a GitHub rate-limit backoff")]
+    DemandBackoff,
     /// GitHub answered with an error status.
     #[error("GitHub answered {status} for {path}: {message}")]
     Status {
@@ -234,8 +238,8 @@ struct CachedPage {
 /// How a GET is paced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Pace {
-    /// A demand read, which waits [`POLL_SPACING`] first and is not sent while the rate limit
-    /// is down to [`RATE_LIMIT_RESERVE`].
+    /// A demand read, which waits [`POLL_SPACING`] first and is not sent during a rate-limit
+    /// backoff or while the rate limit is down to [`RATE_LIMIT_RESERVE`].
     Demand,
     /// A listing page, which waits [`POLL_SPACING`] first.
     Discovery,
@@ -372,12 +376,13 @@ impl GitHub {
         })
     }
 
-    /// Returns `repository` as GitHub describes it now.
+    /// Returns `repository` as GitHub describes it now, paced as the demand read it is part
+    /// of, so it is not sent while the rate limit is down to its reserve.
     pub(crate) async fn repository(
         &self,
         repository: &RepositoryName,
     ) -> Result<ListedRepository, GitHubError> {
-        self.get(&format!("/repos/{repository}"), Pace::Lifecycle)
+        self.get(&format!("/repos/{repository}"), Pace::Demand)
             .await
     }
 
@@ -720,18 +725,22 @@ impl GitHub {
     }
 
     /// Waits [`POLL_SPACING`] for a polling request, then until any rate-limit backoff has
-    /// passed.
+    /// passed, except for a demand read, which never waits.
     ///
     /// # Errors
     ///
-    /// Returns [`GitHubError::RateLimitReserve`] for a demand read while the rate limit is down
-    /// to its reserve, so a read that started above it does not spend it.
+    /// Returns [`GitHubError::DemandBackoff`] for a demand read during a backoff, and
+    /// [`GitHubError::RateLimitReserve`] for one while the rate limit is down to its reserve,
+    /// so a read that started above it does not spend it.
     async fn gate(&self, pace: Pace) -> Result<(), GitHubError> {
         if pace != Pace::Lifecycle {
             tokio::time::sleep(POLL_SPACING).await;
         }
-        self.wait_for_backoff().await;
-        if pace == Pace::Demand && self.demand_resumes_at().is_some() {
+        if pace != Pace::Demand {
+            self.wait_for_backoff().await;
+        } else if self.backing_off() {
+            return Err(GitHubError::DemandBackoff);
+        } else if self.demand_resumes_at().is_some() {
             return Err(GitHubError::RateLimitReserve);
         }
         Ok(())
@@ -1088,6 +1097,12 @@ mod tests {
             github.gate(Pace::Demand).await,
             err(matches_pattern!(GitHubError::RateLimitReserve))
         );
+        // The repository a demand read checks for a runner that waits to register is part of
+        // the read.
+        assert_that!(
+            github.repository(&"o/r".parse().unwrap()).await,
+            err(matches_pattern!(GitHubError::RateLimitReserve))
+        );
         assert_that!(github.gate(Pace::Discovery).await, ok(anything()));
     }
 
@@ -1148,8 +1163,7 @@ mod tests {
                 Some(Reply {
                     status,
                     headers: headers.into_iter().map(str::to_owned).collect(),
-                    body: body.to_owned(),
-                    stalled: false,
+                    ..Reply::json(status, body)
                 })
             }
         });
@@ -1214,8 +1228,7 @@ mod tests {
                 Some(Reply {
                     status,
                     headers: headers.into_iter().map(str::to_owned).collect(),
-                    body: body.to_owned(),
-                    stalled: false,
+                    ..Reply::json(status, body)
                 })
             }
         });

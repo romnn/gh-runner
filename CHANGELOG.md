@@ -22,6 +22,10 @@
   the public-repository check meanwhile, so `up` stops when that repository goes out of sight,
   or turns public while the runner's kind does not list its id; from the start of a stop, `up`
   deletes the runner registrations, those of runners it cancels included.
+- A runner of `gh-runner up` registers right after one read of its repository's jobs and of the
+  repository itself confirms it, with no request in between, and a read that would have to wait
+  for a GitHub rate limit, or during which one begins, is dropped and made again later, so no
+  runner is confirmed or allowed to retire from a job count that such a wait made old.
 
 ## v0.1.0
 

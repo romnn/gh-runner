@@ -1,7 +1,7 @@
 //! One runner's life: launch its VM, register it, run its job, and delete everything again.
 
 use crate::admission::{Admitted, RunnerId};
-use crate::config::{Label, ProviderKind, RepositoryName, RunnerKind};
+use crate::config::{Label, ProviderKind, RunnerKind};
 use crate::error_chain;
 use crate::github::{
     Deletion, GitHub, GitHubError, JitConfig, ListedRepository, Listing, Repository, RepositoryId,
@@ -102,13 +102,9 @@ pub(crate) enum Event {
     },
     /// The runner's VM is gone, or was never launched, which frees its reservation.
     VmGone { id: RunnerId },
-    /// Repositories as GitHub described them just now, for the safety rule: a page of a
-    /// listing, or the repository a runner is about to register in.
-    Checked {
-        rows: Vec<ListedRepository>,
-        /// Answered once the loop applied the rule: whether the runner may still register.
-        reply: Option<oneshot::Sender<bool>>,
-    },
+    /// Repositories as GitHub described them just now on a page of a listing, for the safety
+    /// rule.
+    Checked { rows: Vec<ListedRepository> },
     /// A listing of the repositories the `gh` login can see.
     Listed(Listing),
 }
@@ -147,10 +143,6 @@ enum ServeError {
     Records(#[from] RecordsError),
     #[error(transparent)]
     Guest(#[from] GuestError),
-    #[error(
-        "not registering, because {repository} is no longer the private repository it was served as"
-    )]
-    Ineligible { repository: RepositoryName },
     #[error("failed to write the runner log {path}")]
     Log {
         path: PathBuf,
@@ -407,11 +399,6 @@ impl Runner<'_> {
         };
         let package_name = package_name?;
 
-        if !self.ask(QuestionKind::Confirm).await {
-            context.reporter.vm_print(name, "no queued job left for it");
-            return Ok(());
-        }
-
         let Some(jit_config) = self.register(shutdown).await? else {
             return Ok(());
         };
@@ -493,13 +480,16 @@ impl Runner<'_> {
         }
     }
 
-    /// Registers the runner, or returns `None` when a shutdown came before the request was
-    /// sent.
+    /// Registers the runner once the admission loop confirms it, or returns `None` when the
+    /// loop refuses or a shutdown came before the request was sent.
     ///
-    /// Right before, GitHub must still describe the repository by its id and name as private
-    /// and administered by the `gh` login, and private or public with the consent of the
-    /// runner's kind.
-    /// The loop applies the safety rule to the answer, and the request waits for its decision.
+    /// The loop confirms it from one read of its repository that started after it asked: a
+    /// queued job is left for it, and GitHub still describes the repository by its id and name
+    /// as one its kind may serve, a description the loop also applied the safety rule to.
+    /// No other request comes between the confirmation and the registration request, so no
+    /// later read can find the job gone before the request is sent.
+    /// The request does not wait for a rate-limit backoff, so during one the runner asks again
+    /// instead, and the next read follows the backoff.
     /// The registration record is saved before the request is sent.
     /// Once sent, the request settles even during a shutdown, as its runner could appear after
     /// the cleanup looked.
@@ -515,33 +505,12 @@ impl Runner<'_> {
             ..
         } = self;
         let label = &kind.label;
-        // The check waits for a rate-limit backoff, which a shutdown ends.
-        // The request goes without waiting after the check, so a backoff that began during the
-        // check is waited for and the check repeated.
         loop {
-            let Some(listed) =
-                until_shutdown(shutdown, context.github.repository(&repository.name))
-                    .await
-                    .transpose()?
-            else {
-                return Ok(None);
-            };
-            let unchanged = listed.id == repository.id
-                && listed.full_name.eq_ignore_ascii_case(&repository.name)
-                && listed.is_eligible_for(Some(kind));
-            // The loop applies the safety rule to the answer before the request goes, as
-            // another kind may still serve or hold a repository that turned public.
-            let (reply, decision) = oneshot::channel();
-            self.notify(Event::Checked {
-                rows: vec![listed],
-                reply: Some(reply),
-            });
-            if !unchanged {
-                return Err(ServeError::Ineligible {
-                    repository: repository.name.clone(),
-                });
-            }
-            if !decision.await.unwrap_or(false) {
+            if !self.ask(QuestionKind::Confirm).await {
+                context.reporter.vm_print(
+                    name,
+                    "not registering: no queued job is left for it, or its repository changed",
+                );
                 return Ok(None);
             }
             if !context.github.backing_off() {
@@ -1029,7 +998,7 @@ pub(crate) mod tests {
     use crate::admission::{Admitted, RunnerId};
     use crate::config::{Config, HostResources, ProviderKind};
     use crate::github::test_server::{self, Reply};
-    use crate::github::{GitHub, Repository, RepositoryId};
+    use crate::github::{GitHub, GitHubError, Repository, RepositoryId};
     use crate::package::Packages;
     use crate::provider::{
         Arch, BoxFuture, Destroyed, GuestOs, LaunchError, Provider, ProviderError, Vm, VmSpec,
@@ -1547,8 +1516,8 @@ pub(crate) mod tests {
         register_deciding(respond, directory, shutting_down, true).await
     }
 
-    /// Registers as [`register`] does, while a stand-in for the loop answers the check before
-    /// registering with `decision`.
+    /// Registers as [`register`] does, while a stand-in for the loop answers each confirmation
+    /// with `decision`.
     async fn register_deciding(
         respond: test_server::Respond,
         directory: &Path,
@@ -1561,47 +1530,61 @@ pub(crate) mod tests {
         let (events, mut received) = mpsc::unbounded_channel();
         tokio::spawn(async move {
             while let Some(event) = received.recv().await {
-                if let Event::Checked {
-                    reply: Some(reply), ..
-                } = event
-                {
-                    let _ = reply.send(decision);
+                if let Event::Ask(question) = event {
+                    question.reply.send(decision).ok();
                 }
             }
         });
         let (_shutdown, mut shutdown) = watch::channel(shutting_down);
-        let runner_id = {
-            let kind = context.selection.config().runners[0].clone();
-            let repository = repository();
-            let runner = Runner {
-                context: &context,
-                id: RunnerId::default(),
-                name: "gh-runner-a",
-                repository: &repository,
-                kind: &kind,
-                vm: Vm {
-                    address: [127, 0, 0, 1].into(),
-                    os: GuestOs::Linux,
-                    arch: Arch::X64,
-                },
-                events: &events,
-            };
-            runner
-                .register(&mut shutdown)
-                .await
-                .map(|jit_config| jit_config.map(|jit_config| jit_config.runner_id))
-        };
+        let runner_id = register_as(&context, RunnerId::default(), &events, &mut shutdown).await;
         (context, runner_id)
     }
 
-    /// The answer to the check before registering: `o/r` with `id`, private and
-    /// administered.
-    fn repository_reply(id: u64) -> Reply {
+    /// Registers the runner `gh-runner-a` of `o/r`, of the context's only kind, as the runner
+    /// `id`, which asks the admission loop on `events`, and returns its id on GitHub.
+    async fn register_as(
+        context: &Context,
+        id: RunnerId,
+        events: &mpsc::UnboundedSender<Event>,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Result<Option<u64>, ServeError> {
+        let kind = context.selection.config().runners[0].clone();
+        let repository = repository();
+        let runner = Runner {
+            context,
+            id,
+            name: "gh-runner-a",
+            repository: &repository,
+            kind: &kind,
+            vm: Vm {
+                address: [127, 0, 0, 1].into(),
+                os: GuestOs::Linux,
+                arch: Arch::X64,
+            },
+            events,
+        };
+        let jit_config = runner.register(shutdown).await?;
+        Ok(jit_config.map(|jit_config| jit_config.runner_id))
+    }
+
+    /// Registers as [`register_as`] does, without a shutdown, for a test of the admission
+    /// loop, and returns the runner's id on GitHub if it registered.
+    pub(crate) async fn register_runner(
+        context: &Context,
+        id: RunnerId,
+        events: &mpsc::UnboundedSender<Event>,
+    ) -> Option<u64> {
+        let (_shutdown, mut shutdown) = watch::channel(false);
+        register_as(context, id, events, &mut shutdown)
+            .await
+            .unwrap()
+    }
+
+    /// GitHub's answer to a registration request: the runner `gh-runner-a` with the id 7.
+    fn registered_reply() -> Reply {
         Reply::json(
-            200,
-            &format!(
-                r#"{{"id": {id}, "full_name": "o/r", "visibility": "private", "permissions": {{"admin": true}}}}"#
-            ),
+            201,
+            r#"{"runner": {"id": 7, "name": "gh-runner-a"}, "encoded_jit_config": "abc"}"#,
         )
     }
 
@@ -1612,18 +1595,11 @@ pub(crate) mod tests {
         let directory = tempfile::tempdir().unwrap();
         let records_file = directory.path().join("records.json");
         let respond: test_server::Respond = Arc::new(move |request| {
-            if request.method == "GET" {
-                assert_eq!(request.path, "/repos/o/r");
-                return Some(repository_reply(1));
-            }
             assert_eq!(request.method, "POST");
             assert_that!(request.path, ends_with("/generate-jitconfig"));
             let saved = std::fs::read_to_string(&records_file).unwrap();
             assert_that!(saved, contains_substring("gh-runner-a"));
-            Some(Reply::json(
-                201,
-                r#"{"runner": {"id": 7, "name": "gh-runner-a"}, "encoded_jit_config": "abc"}"#,
-            ))
+            Some(registered_reply())
         });
 
         let (context, runner_id) = register(respond, directory.path(), false).await;
@@ -1635,19 +1611,16 @@ pub(crate) mod tests {
         );
     }
 
-    /// When the loop decides against registering after the check, as when another kind still
-    /// holds a repository that turned public, no record is left and no request is sent.
+    /// When the loop refuses the confirmation, as when no queued job is left or the repository
+    /// changed, no record is left and no request is sent.
     #[tokio::test]
-    async fn the_loops_refusal_stops_the_registration() {
+    async fn a_refused_confirmation_sends_no_request() {
         let directory = tempfile::tempdir().unwrap();
-        let posts = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(AtomicUsize::new(0));
         let respond: test_server::Respond = Arc::new({
-            let posts = Arc::clone(&posts);
-            move |request| {
-                if request.method == "GET" {
-                    return Some(repository_reply(1));
-                }
-                posts.fetch_add(1, Ordering::Relaxed);
+            let requests = Arc::clone(&requests);
+            move |_| {
+                requests.fetch_add(1, Ordering::Relaxed);
                 Some(Reply::json(500, "{}"))
             }
         });
@@ -1656,7 +1629,70 @@ pub(crate) mod tests {
 
         assert_eq!(runner_id.unwrap(), None);
         assert_that!(context.records.registrations(), is_empty());
-        assert_eq!(posts.load(Ordering::Relaxed), 0);
+        assert_eq!(requests.load(Ordering::Relaxed), 0);
+    }
+
+    /// A runner whose confirmation meets a rate-limit backoff asks again instead of sending its
+    /// request, and the read that answers then, which found no queued job left, keeps it from
+    /// registering.
+    #[tokio::test]
+    async fn a_confirmation_that_meets_a_backoff_is_asked_again() {
+        let directory = tempfile::tempdir().unwrap();
+        // GitHub limits the first request and answers every later one, which the runner must
+        // not send.
+        let requests = Arc::new(AtomicUsize::new(0));
+        let respond: test_server::Respond = Arc::new({
+            let requests = Arc::clone(&requests);
+            move |_| {
+                if requests.fetch_add(1, Ordering::Relaxed) == 0 {
+                    return Some(Reply {
+                        headers: vec!["retry-after: 60".to_owned()],
+                        ..Reply::json(429, r#"{"message": "slow down"}"#)
+                    });
+                }
+                Some(registered_reply())
+            }
+        });
+        let api = test_server::start(respond).await;
+        let github = GitHub::with_api(&api, "token".to_owned()).unwrap();
+        let context = context(FakeProvider::default(), github, directory.path());
+        let (events, mut received) = mpsc::unbounded_channel();
+        // A stand-in for the loop confirms the runner from a read with one queued job, as a
+        // rate limit begins, and refuses it from the next read, which finds none.
+        let decide = async {
+            let mut confirmations = 0;
+            while let Some(event) = received.recv().await {
+                let Event::Ask(question) = event else {
+                    continue;
+                };
+                confirmations += 1;
+                let confirmed = confirmations == 1;
+                if confirmed {
+                    let limited = context.github.repository(&repository().name).await;
+                    assert_that!(
+                        limited,
+                        err(matches_pattern!(GitHubError::RateLimited { .. }))
+                    );
+                }
+                question.reply.send(confirmed).unwrap();
+            }
+            confirmations
+        };
+        let register = async {
+            let (_shutdown, mut shutdown) = watch::channel(false);
+            let registered =
+                register_as(&context, RunnerId::default(), &events, &mut shutdown).await;
+            drop(events);
+            registered
+        };
+
+        let (registered, confirmations) = tokio::join!(register, decide);
+
+        // The runner asked twice and sent nothing after the first, limited request.
+        assert_eq!(registered.unwrap(), None);
+        assert_eq!(confirmations, 2);
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+        assert_that!(context.records.registrations(), is_empty());
     }
 
     /// A shutdown before the request is sent leaves no registration and sends nothing.
@@ -1677,25 +1713,6 @@ pub(crate) mod tests {
         assert_eq!(runner_id.unwrap(), None);
         assert_that!(context.records.registrations(), is_empty());
         assert_eq!(requests.load(Ordering::Relaxed), 0);
-    }
-
-    /// A repository that now has another id, as a new repository of the same name does, gets
-    /// no registration request.
-    #[tokio::test]
-    async fn a_replaced_repository_gets_no_registration() {
-        let directory = tempfile::tempdir().unwrap();
-        let respond: test_server::Respond = Arc::new(|request| {
-            assert_eq!(request.method, "GET");
-            Some(repository_reply(2))
-        });
-
-        let (context, runner_id) = register(respond, directory.path(), false).await;
-
-        assert_that!(
-            runner_id,
-            err(matches_pattern!(ServeError::Ineligible { .. }))
-        );
-        assert_that!(context.records.registrations(), is_empty());
     }
 
     /// Resolves the record `registration`, with the VM records `vms`, against a test server

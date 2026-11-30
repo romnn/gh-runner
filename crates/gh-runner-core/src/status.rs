@@ -207,7 +207,7 @@ pub enum Phase {
     /// The VM is launching or booting, and the runner package is copied into it.
     Launching,
     /// The VM is ready and its runner waits for a read of its repository to confirm that its
-    /// job is still queued; it shows as registering.
+    /// job is still queued and its repository still one it may serve; it shows as registering.
     Confirming,
     /// The runner is confirmed and registers, until its listener runs in the VM.
     Registering,
