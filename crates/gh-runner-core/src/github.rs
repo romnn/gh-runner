@@ -62,6 +62,10 @@ pub enum GitHubError {
     /// registrations and cleanup keep.
     #[error("the GitHub rate limit is down to its reserve until it resets")]
     RateLimitReserve,
+    /// A request of a demand read was not sent during a rate-limit backoff, as what the read
+    /// counted so far would age while it waited.
+    #[error("a demand read was not sent during a GitHub rate-limit backoff")]
+    DemandBackoff,
     /// GitHub answered with an error status.
     #[error("GitHub answered {status} for {path}: {message}")]
     Status {
@@ -234,8 +238,8 @@ struct CachedPage {
 /// How a GET is paced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Pace {
-    /// A demand read, which waits [`POLL_SPACING`] first and is not sent while the rate limit
-    /// is down to [`RATE_LIMIT_RESERVE`].
+    /// A demand read, which waits [`POLL_SPACING`] first and is not sent during a rate-limit
+    /// backoff or while the rate limit is down to [`RATE_LIMIT_RESERVE`].
     Demand,
     /// A listing page, which waits [`POLL_SPACING`] first.
     Discovery,
@@ -721,18 +725,22 @@ impl GitHub {
     }
 
     /// Waits [`POLL_SPACING`] for a polling request, then until any rate-limit backoff has
-    /// passed.
+    /// passed, except for a demand read, which never waits.
     ///
     /// # Errors
     ///
-    /// Returns [`GitHubError::RateLimitReserve`] for a demand read while the rate limit is down
-    /// to its reserve, so a read that started above it does not spend it.
+    /// Returns [`GitHubError::DemandBackoff`] for a demand read during a backoff, and
+    /// [`GitHubError::RateLimitReserve`] for one while the rate limit is down to its reserve,
+    /// so a read that started above it does not spend it.
     async fn gate(&self, pace: Pace) -> Result<(), GitHubError> {
         if pace != Pace::Lifecycle {
             tokio::time::sleep(POLL_SPACING).await;
         }
-        self.wait_for_backoff().await;
-        if pace == Pace::Demand && self.demand_resumes_at().is_some() {
+        if pace != Pace::Demand {
+            self.wait_for_backoff().await;
+        } else if self.backing_off() {
+            return Err(GitHubError::DemandBackoff);
+        } else if self.demand_resumes_at().is_some() {
             return Err(GitHubError::RateLimitReserve);
         }
         Ok(())
