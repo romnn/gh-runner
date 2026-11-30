@@ -166,12 +166,15 @@ pub async fn pool_copies_images(pool: Option<&str>) -> bool {
             Err(_) => return false,
         },
     };
-    let path = format!("/1.0/storage-pools/{pool}");
-    let command = ["query", path.as_str()];
+    let command = ["storage", "list", "--format", "json"];
     read(&command)
         .await
-        .and_then(|json| parse::<Pool>(&command, &json))
-        .is_ok_and(|pool| pool.driver == "dir")
+        .and_then(|json| parse::<Vec<Pool>>(&command, &json))
+        .is_ok_and(|pools| {
+            pools
+                .iter()
+                .any(|listed| listed.name == pool && listed.driver == "dir")
+        })
 }
 
 async fn launch(vm: &VmSpec) -> Result<Vm, IncusError> {
@@ -323,9 +326,10 @@ fn parse<T: serde::de::DeserializeOwned>(command: &[&str], json: &str) -> Result
     })
 }
 
-/// A storage pool as incus's API describes it.
+/// A storage pool as `incus storage list --format json` describes it.
 #[derive(Debug, Deserialize)]
 struct Pool {
+    name: String,
     driver: String,
 }
 
