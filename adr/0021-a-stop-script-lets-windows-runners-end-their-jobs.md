@@ -37,8 +37,8 @@ The start script reaches the console functions through a type that PowerShell co
 
 ## Consequences
 
-In a test, the job ended as cancelled 6 seconds after the stop, GitHub marked it failed and
-accepted the deletion of the registration, and `up` exited 13 seconds after the stop.
+In a test, the job ended as cancelled 4 seconds after the stop, GitHub marked it failed and
+accepted the deletion of the registration, and `up` exited 8 seconds after the stop.
 A marker that cannot be created leaves the runner to the minute's limit and the deletion of
 ADR 19.
 A job, which runs as the guest's administrator, can keep its runner from ending, and so meets the
