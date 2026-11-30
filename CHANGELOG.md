@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `gh-runner up` no longer panics when its output can no longer be written, as when the `tee` it
+  writes to exits at Ctrl-C, so the stop still deletes its VMs and runner registrations.
 - A stop of `gh-runner up` asks Linux and macOS runners to end their jobs, and waits up to a minute
   before it deletes their VMs, so GitHub can end the jobs at once and delete their runners.
   A terminal's Ctrl-C no longer cuts off the runners' SSH sessions.
