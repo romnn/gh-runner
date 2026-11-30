@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `gh-runner up` creates one VM at a time in an incus `dir` pool, and only while incus's
+  filesystems have room for the two copies of the image it writes and 10 GiB more, so launches no
+  longer fill the disk; a launch that does not fit says why and is retried later.
 - A stop of `gh-runner up` also asks Windows runners to end their jobs, and waits up to a minute
   before it deletes their VMs, so GitHub ends their jobs at once and deletes their runners.
 - `other_runners_grace_secs` lets a VM that is ready to register wait, for up to that many seconds,

@@ -102,7 +102,9 @@ impl Provider for Tart {
         Box::pin(async move {
             let permit = Arc::clone(&self.permits)
                 .try_acquire_owned()
-                .map_err(|_| LaunchError::NoCapacity)?;
+                .map_err(|_| LaunchError::NoCapacity {
+                    reason: format!("tart already runs {MAX_VMS} VMs"),
+                })?;
             self.launch_with(vm, permit).await
         })
     }
@@ -193,7 +195,9 @@ impl Tart {
                 let stderr = startup_output.await.unwrap_or_default();
                 // macOS refuses another VM while its limit runs elsewhere, too.
                 return Err(if stderr.contains("exceeds the system limit") {
-                    LaunchError::NoCapacity
+                    LaunchError::NoCapacity {
+                        reason: "macOS runs as many VMs as it allows".to_owned(),
+                    }
                 } else {
                     other(TartError::RunExited {
                         name: name.to_owned(),

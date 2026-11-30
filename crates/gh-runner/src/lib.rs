@@ -172,7 +172,7 @@ fn up(
             );
         }
         let providers = Providers {
-            incus: Box::new(gh_runner_incus::Incus),
+            incus: Box::new(gh_runner_incus::Incus::default()),
             tart: Box::new(gh_runner_tart::Tart::new(Arc::clone(&reporter))),
         };
         gh_runner_core::up(

@@ -111,8 +111,11 @@ pub enum Arch {
 #[derive(Debug, thiserror::Error)]
 pub enum LaunchError {
     /// The provider cannot run another VM right now; the core retries on a later poll.
-    #[error("the provider has no capacity for another VM")]
-    NoCapacity,
+    #[error("the provider has no capacity for another VM: {reason}")]
+    NoCapacity {
+        /// Why, as a clause such as "tart already runs two VMs".
+        reason: String,
+    },
     /// Any other failure.
     #[error(transparent)]
     Other(ProviderError),

@@ -11,6 +11,7 @@ use gh_runner_core::provider::{
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr};
+use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command;
@@ -31,9 +32,22 @@ const MARKER: &str = "user.gh-runner=1";
 /// How long a command that only reads may take.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The directory of a local incus daemon's state, where it unpacks images and keeps its `dir`
+/// pools.
+const INCUS_DIRECTORY: &str = "/var/lib/incus";
+
+/// The space a launch into a `dir` pool leaves free on each filesystem it writes to.
+const SPARE_SPACE: u64 = 10 * GIB;
+
+const GIB: u64 = 1024 * 1024 * 1024;
+
 /// Creates and deletes incus VMs.
 #[derive(Debug, Default)]
-pub struct Incus;
+pub struct Incus {
+    /// Held by a launch into a `dir` pool from its check of the free space until its VM runs,
+    /// so that one launch at a time copies an image.
+    copying: tokio::sync::Mutex<()>,
+}
 
 /// An incus call that failed.
 #[derive(Debug, thiserror::Error)]
@@ -91,6 +105,21 @@ pub enum IncusError {
         /// The instance's name.
         name: String,
     },
+    /// The storage pool is not among incus's pools.
+    #[error("incus has no storage pool {name}")]
+    NoPool {
+        /// The pool's name.
+        name: String,
+    },
+    /// The free space of a filesystem incus writes to could not be read.
+    #[error("failed to read the free space of {path}")]
+    Space {
+        /// The directory on the filesystem.
+        path: String,
+        /// The error.
+        #[source]
+        source: std::io::Error,
+    },
     /// The instance got no IPv4 address in time.
     #[error("instance {name} got no IPv4 address within {} minutes", ADDRESS_TIMEOUT.as_secs() / 60)]
     NoAddress {
@@ -108,11 +137,25 @@ pub enum IncusError {
 }
 
 impl Provider for Incus {
+    /// Creates and starts the VM, and returns once it has an address.
+    ///
+    /// A `dir` pool copies the whole image for every VM, so launches into one wait for each
+    /// other, and refuse with [`LaunchError::NoCapacity`] when a filesystem incus writes the
+    /// copies to lacks the space for them.
     fn launch<'a>(&'a self, vm: &'a VmSpec) -> BoxFuture<'a, Result<Vm, LaunchError>> {
         Box::pin(async move {
-            launch(vm)
-                .await
-                .map_err(|err| LaunchError::Other(Box::new(err)))
+            let other = |err| LaunchError::Other(Box::new(err));
+            let pool = pool(vm.location.as_deref()).await.map_err(other)?;
+            let _copying = if pool.driver == "dir" {
+                let copying = self.copying.lock().await;
+                if let Some(reason) = lacking_space(&pool.name, &vm.image).await.map_err(other)? {
+                    return Err(LaunchError::NoCapacity { reason });
+                }
+                Some(copying)
+            } else {
+                None
+            };
+            launch(vm).await.map_err(other)
         })
     }
 
@@ -154,27 +197,120 @@ impl Provider for Incus {
 }
 
 /// Returns whether the VMs' disks go to a pool with the `dir` driver, which copies the whole
-/// image for every VM: the storage pool `pool`, or the default profile's root disk pool when
-/// `pool` is `None`, as gh-runner's images carry the `default` profile.
+/// image for every VM; see [`pool`] for which pool.
 ///
 /// A pool that cannot be looked up counts as not `dir`, as this only decides a hint.
-pub async fn pool_copies_images(pool: Option<&str>) -> bool {
-    let pool = match pool {
-        Some(pool) => pool.to_owned(),
-        None => match read(&["profile", "device", "get", "default", "root", "pool"]).await {
-            Ok(pool) => pool.trim().to_owned(),
-            Err(_) => return false,
-        },
+pub async fn pool_copies_images(name: Option<&str>) -> bool {
+    pool(name).await.is_ok_and(|pool| pool.driver == "dir")
+}
+
+/// Returns the storage pool the VMs' disks go to: the pool `name`, or the default profile's
+/// root disk pool when `name` is `None` or empty, as gh-runner's images carry the `default`
+/// profile.
+async fn pool(name: Option<&str>) -> Result<Pool, IncusError> {
+    let name = match name.filter(|name| !name.is_empty()) {
+        Some(name) => name.to_owned(),
+        None => read(&["profile", "device", "get", "default", "root", "pool"])
+            .await?
+            .trim()
+            .to_owned(),
     };
     let command = ["storage", "list", "--format", "json"];
-    read(&command)
-        .await
-        .and_then(|json| parse::<Vec<Pool>>(&command, &json))
-        .is_ok_and(|pools| {
-            pools
-                .iter()
-                .any(|listed| listed.name == pool && listed.driver == "dir")
+    let pools: Vec<Pool> = parse(&command, &read(&command).await?)?;
+    pools
+        .into_iter()
+        .find(|listed| listed.name == name)
+        .ok_or(IncusError::NoPool { name })
+}
+
+/// Returns why the filesystems that a launch of `image` into the `dir` pool `pool` writes to
+/// lack the space it needs, or `None` when they have it.
+///
+/// It needs none it cannot measure: that of an image incus does not list locally, whose
+/// launch then fails on its own, and that of a daemon whose directories are elsewhere, such
+/// as a remote one.
+async fn lacking_space(pool: &str, image: &str) -> Result<Option<String>, IncusError> {
+    let command = ["image", "list", image, "--format", "json"];
+    let images: Vec<Image> = parse(&command, &read(&command).await?)?;
+    let Some(image_size) = images
+        .iter()
+        .find(|listed| listed.aliases.iter().any(|alias| alias.name == image))
+        .map(|listed| listed.size)
+    else {
+        return Ok(None);
+    };
+    let incus = Path::new(INCUS_DIRECTORY);
+    let pool_path = incus.join("storage-pools").join(pool);
+    let images_path = incus.join("images");
+    #[cfg(unix)]
+    let spaces = (free_space(&pool_path)?, free_space(&images_path)?);
+    // An incus daemon runs on Linux only, so none is local here.
+    #[cfg(not(unix))]
+    let spaces = (None, None);
+    let (Some(pool_space), Some(images_space)) = spaces else {
+        return Ok(None);
+    };
+    Ok(missing_space(
+        image,
+        image_size,
+        (&pool_path, pool_space),
+        (&images_path, images_space),
+    ))
+}
+
+/// The free space of a filesystem.
+#[derive(Clone, Copy, Debug)]
+struct Space {
+    /// The bytes that users other than root may still write.
+    available: u64,
+    /// The filesystem's id, the same for every directory on it.
+    filesystem: u64,
+}
+
+/// Returns why a launch of `image`, whose archive is `image_size` bytes, lacks space: incus
+/// unpacks the archive in `images`, then converts it into its VM's disk in `pool`, so each
+/// directory's filesystem needs about one copy, and [`SPARE_SPACE`] more, and a filesystem
+/// that holds both needs two.
+fn missing_space(
+    image: &str,
+    image_size: u64,
+    pool: (&Path, Space),
+    images: (&Path, Space),
+) -> Option<String> {
+    let needs = if pool.1.filesystem == images.1.filesystem {
+        vec![(pool, 2 * image_size)]
+    } else {
+        vec![(pool, image_size), (images, image_size)]
+    };
+    needs
+        .into_iter()
+        .find(|((_, space), copies)| space.available < copies + SPARE_SPACE)
+        .map(|((path, space), copies)| {
+            format!(
+                "the filesystem of {} has {} GiB free, and a VM of {image} needs {} GiB there, \
+                 and {} GiB to spare",
+                path.display(),
+                space.available / GIB,
+                copies.div_ceil(GIB),
+                SPARE_SPACE / GIB,
+            )
         })
+}
+
+/// Returns the free space of the filesystem of `path`, or `None` when `path` does not exist.
+#[cfg(unix)]
+fn free_space(path: &Path) -> Result<Option<Space>, IncusError> {
+    match rustix::fs::statvfs(path) {
+        Ok(stat) => Ok(Some(Space {
+            available: stat.f_bavail.saturating_mul(stat.f_frsize),
+            filesystem: stat.f_fsid,
+        })),
+        Err(rustix::io::Errno::NOENT) => Ok(None),
+        Err(err) => Err(IncusError::Space {
+            path: path.display().to_string(),
+            source: err.into(),
+        }),
+    }
 }
 
 async fn launch(vm: &VmSpec) -> Result<Vm, IncusError> {
@@ -326,6 +462,18 @@ fn parse<T: serde::de::DeserializeOwned>(command: &[&str], json: &str) -> Result
     })
 }
 
+/// An image as `incus image list --format json` describes it.
+#[derive(Debug, Deserialize)]
+struct Image {
+    size: u64,
+    aliases: Vec<Alias>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Alias {
+    name: String,
+}
+
 /// A storage pool as `incus storage list --format json` describes it.
 #[derive(Debug, Deserialize)]
 struct Pool {
@@ -440,10 +588,76 @@ fn lease_address(leases: &[Lease], nic: &Nic) -> Option<Ipv4Addr> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Incus, Instance, Lease, Nic, instance, lease_address, parse, read};
+    use super::{
+        GIB, Incus, Instance, Lease, Nic, SPARE_SPACE, Space, instance, lease_address,
+        missing_space, parse, read,
+    };
     use gh_runner_core::provider::{Arch, Destroyed, GuestOs, Provider as _, VmSpec};
     use std::net::{IpAddr, Ipv4Addr};
     use std::num::NonZeroU32;
+    use std::path::Path;
+
+    /// A launch into a pool on the filesystem that also unpacks the image needs two copies of
+    /// it there, and the spare space.
+    #[test]
+    fn a_shared_filesystem_needs_two_copies_and_the_spare_space() {
+        let size = 60 * GIB;
+        let enough = 2 * size + SPARE_SPACE;
+        let space = |available| Space {
+            available,
+            filesystem: 1,
+        };
+        let pool = Path::new("/var/lib/incus/storage-pools/default");
+        let images = Path::new("/var/lib/incus/images");
+
+        assert_eq!(
+            missing_space("win25", size, (pool, space(enough)), (images, space(enough))),
+            None
+        );
+        assert_eq!(
+            missing_space(
+                "win25",
+                size,
+                (pool, space(enough - 1)),
+                (images, space(enough - 1))
+            )
+            .as_deref(),
+            Some(
+                "the filesystem of /var/lib/incus/storage-pools/default has 129 GiB free, and \
+                 a VM of win25 needs 120 GiB there, and 10 GiB to spare"
+            )
+        );
+    }
+
+    /// Separate filesystems each need one copy, and the spare space.
+    #[test]
+    fn separate_filesystems_each_need_one_copy() {
+        let size = 60 * GIB;
+        let pool = (
+            Path::new("/var/lib/incus/storage-pools/default"),
+            Space {
+                available: size + SPARE_SPACE,
+                filesystem: 1,
+            },
+        );
+        let images = Path::new("/var/lib/incus/images");
+        let images_space = |available| Space {
+            available,
+            filesystem: 2,
+        };
+
+        assert_eq!(
+            missing_space("win25", size, pool, (images, images_space(size + SPARE_SPACE))),
+            None
+        );
+        assert_eq!(
+            missing_space("win25", size, pool, (images, images_space(size))).as_deref(),
+            Some(
+                "the filesystem of /var/lib/incus/images has 60 GiB free, and a VM of win25 \
+                 needs 60 GiB there, and 10 GiB to spare"
+            )
+        );
+    }
 
     /// An instance with the incus agent, trimmed from `incus list --format json`: the guest
     /// names its interface `enp5s0` and also runs Docker's bridge.
@@ -583,18 +797,19 @@ mod tests {
             disk: Some("12GiB".parse().unwrap()),
             location: None,
         };
-        let launched = Incus.launch(&spec).await;
+        let incus = Incus::default();
+        let launched = incus.launch(&spec).await;
         let lease = match &launched {
             Ok(_) => lease_of(&name).await,
             Err(err) => Err(err.to_string()),
         };
         // Delete before asserting, so a failed assertion leaves no VM behind; the second
         // deletion finds the VM absent.
-        let first = Incus
+        let first = incus
             .destroy(&name, None)
             .await
             .map_err(|err| err.to_string());
-        let second = Incus
+        let second = incus
             .destroy(&name, None)
             .await
             .map_err(|err| err.to_string());

@@ -301,10 +301,10 @@ pub(crate) async fn run(
                 reporter.vm_eprint(&name, error_chain(&err));
             }
         }
-        Err(LaunchError::NoCapacity) => {
+        Err(LaunchError::NoCapacity { reason }) => {
             // A session event, as it holds back every launch on the provider.
             reporter.print(format!(
-                "{name}: {} has no capacity now; retrying on a later poll",
+                "{name}: {} has no capacity now, as {reason}; retrying on a later poll",
                 kind.provider
             ));
         }
@@ -1234,7 +1234,9 @@ pub(crate) mod tests {
                 if self.fail_launch {
                     return Err(LaunchError::Other("the provider lost track".into()));
                 }
-                Err(LaunchError::NoCapacity)
+                Err(LaunchError::NoCapacity {
+                    reason: "the test says so".to_owned(),
+                })
             })
         }
 
@@ -1451,7 +1453,7 @@ pub(crate) mod tests {
         assert_that!(
             messages,
             contains(matches_pattern!(Message {
-                text: eq("gh-runner-a: incus has no capacity now; retrying on a later poll"),
+                text: eq("gh-runner-a: incus has no capacity now, as the test says so; retrying on a later poll"),
                 vm: none(),
                 ..
             }))
