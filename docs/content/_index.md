@@ -2,7 +2,7 @@
 title: gh-runner
 intro:
   lead: Self-hosted GitHub Actions runners, **one fresh VM per job**, on a machine of your own.
-  hosts: Ubuntu 22.04 and Windows Server 2025 runners on a Linux host with incus, macOS 15 runners on an Apple Silicon Mac with tart, built from the same templates as GitHub's own runners.
+  hosts: Ubuntu 22.04 and Windows Server 2025 runners on a Linux host with incus, macOS 15 runners on an Apple Silicon Mac with tart.
   install:
     - via: Homebrew
       command: brew install --cask romnn/tap/gh-runner

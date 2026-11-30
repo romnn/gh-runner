@@ -10,25 +10,27 @@ weight: 6
 
 `gh-runner image build <recipe>` builds a base image on this machine:
 
-| Recipe          | Builds                  | From                                                                                | Takes             |
-| --------------- | ----------------------- | ----------------------------------------------------------------------------------- | ----------------- |
-| `ubuntu22`      | `gh-runner/ubuntu22`    | GitHub's [runner images](https://github.com/actions/runner-images), Ubuntu 22.04    | about two hours   |
-| `win25`         | `gh-runner/win25`       | GitHub's runner images, Windows Server 2025                                         | about five hours  |
-| `macos-sequoia` | `gh-runner-macos-sequoia` | [Cirrus Labs' runner image](https://github.com/cirruslabs/macos-image-templates), macOS 15 | under an hour |
+| Recipe          | Builds                    | From                                                                                       | Disk              |
+| --------------- | ------------------------- | ------------------------------------------------------------------------------------------ | ----------------- |
+| `ubuntu22`      | `gh-runner/ubuntu22`      | GitHub's [runner images](https://github.com/actions/runner-images), Ubuntu 22.04           | about 28 GB       |
+| `win25`         | `gh-runner/win25`         | GitHub's runner images, Windows Server 2025                                                | about 66 GB       |
+| `macos-sequoia` | `gh-runner-macos-sequoia` | [Cirrus Labs' runner image](https://github.com/cirruslabs/macos-image-templates), macOS 15 | about 270 GB      |
 
-Each takes tens of gigabytes of disk. `gh-runner image ls` lists the images built on this machine.
+A build takes one to several hours; `win25` took about four and a half. `gh-runner image ls` lists
+the images built on this machine.
 
-- **ubuntu22** runs GitHub's own template in an incus VM, so a workflow finds the same tools as on
-  GitHub's `ubuntu-22.04`. Its glibc 2.35 suits binaries meant to run on older Linux systems too.
+- **ubuntu22** runs GitHub's own template in an incus VM, so a workflow finds largely the same
+  tools as on GitHub's `ubuntu-22.04`. Its glibc 2.35 suits binaries meant to run on older Linux systems too.
 - **win25** installs Windows Server 2025 from Microsoft's evaluation ISO, pinned by its SHA-256,
   then runs GitHub's template for `windows-2025`. It turns Windows Update off before the template
-  runs and leaves it off, so the image stays at the ISO's patch level: a build is reproducible, and
-  updates cannot restart the VM mid-build. The installed system is cached as
+  runs and leaves it off, so updates cannot restart the VM mid-build and the system stays at the
+  ISO's patch level. The tools the template installs are still their newest versions, so two builds
+  can differ. The installed system is cached as
   `gh-runner/win25-base-<build>`, so a rebuild of the runner image skips the installation; a new
   ISO pin installs a new base. Evaluation editions expire after 180 days, and their license forbids
   redistributing the image.
-- **macos-sequoia** clones Cirrus Labs' Sequoia image with tart and adds gh-runner's SSH key. tart
-  runs at most two macOS VMs at a time.
+- **macos-sequoia** clones Cirrus Labs' Sequoia image with tart, a download of about 220 GB, and
+  adds gh-runner's SSH key. tart runs at most two macOS VMs at a time.
 
 ## Building your own image
 

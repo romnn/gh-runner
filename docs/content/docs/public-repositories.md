@@ -14,12 +14,15 @@ therefore serves only private repositories, unless a runner allows a public one 
 
 - A runner serves the repositories its `repositories` patterns match, that the `gh` login
   administers, and that are private. Internal repositories are never served.
-- When a runner's patterns match a public repository, `up` says so once, with the repository's id.
+- When a runner's wildcard pattern, such as `owner/*`, matches a public repository, `up` skips it
+  and says so once, with the repository's id. A runner that names a public repository exactly,
+  without allowing its id, keeps `up` from starting.
 - When a repository it serves turns public, `up` stops and deletes its runners and VMs, as on
-  Ctrl-C. A runner whose repository changed is not registered: each registration follows a check
-  of the repository in the same read that confirmed its job.
-- A repository is identified by its id, so a new repository under the name of an old one, public
-  or not, is never served by mistake.
+  Ctrl-C. It also checks the repository again right before each runner registers. A repository
+  that turns public in the seconds between that check and the registration can still get one
+  runner, which the next check stops.
+- Permission to serve a public repository is given by id, so it does not carry over to another
+  repository that later takes the same name.
 
 ## Allowing a public repository
 
@@ -39,5 +42,5 @@ This is not recommended. Each job still gets a fresh VM whose disk is deleted af
 job reaches the host's network, uses its CPUs and memory, and sees any host directory an incus
 profile shares into the VMs.
 
-If you allow one anyway, require approval for all outside contributors in the repository's
+If you allow one anyway, require approval for all external contributors in the repository's
 **Settings → Actions → General**, so a fork's pull request runs only after you have read it.

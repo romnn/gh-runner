@@ -18,11 +18,8 @@ env:
   # retries are spent within about three; twelve keep retrying for about two minutes.
   MISE_HTTP_RETRIES: "12"
 
-# Allow the GITHUB_TOKEN to deploy to GitHub Pages.
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 # Allow only one concurrent deployment; don't cancel an in-progress production deploy.
 concurrency:
@@ -32,6 +29,10 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      # configure-pages reads the site's URL.
+      pages: read
     timeout-minutes: 30
     steps:
       # The full history gives each page its "Last updated" date.
@@ -60,6 +61,10 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    # Deploying to Pages takes these; the build job above gets neither.
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}

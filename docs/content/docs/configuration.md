@@ -1,6 +1,6 @@
 ---
 title: Configuration
-description: Where gh-runner reads its configuration, how a machine-wide file and a repository's own file layer, and how up picks the runners it starts.
+description: Where gh-runner reads its configuration, how a machine-wide file and a repository's own file layer, and how runners get their labels.
 weight: 2
 ---
 
@@ -59,7 +59,7 @@ memory = "20GiB"
 disk = "200GiB"
 ```
 
-Started in `~/code/app`, gh-runner serves `ubuntu22-8c-16g` for every repository of `owner` and
+Started in `~/code/app` or a directory below it, gh-runner serves `ubuntu22-8c-16g` for every repository of `owner` and
 `ubuntu22-16c-20g` for `owner/app`, within the machine's budgets. Started anywhere else, it serves
 only the first.
 
@@ -80,22 +80,11 @@ image name without its path, its tag and the prefix `gh-runner-`, unless the run
 A workflow names the label alone in `runs-on`. Two runners of one file with the same label fail,
 unless a nearer file replaces that label.
 
-## Which runners up starts
+## Which runners start
 
-`gh-runner up` starts every runner whose provider runs on this host: incus runners on Linux, tart
-runners on a Mac. It skips the others, says so, and `ps` lists them as skipped, so one
-configuration can serve both machines.
-
-```bash
-# Only the runners with these labels
-gh-runner up ubuntu22-16c-20g win25-16c-20g
-
-# Only the runners whose repositories match owner/app, serving only it
-gh-runner up --repo owner/app
-```
-
-A runner named on the command line whose provider does not run here fails instead of being
-skipped.
+`gh-runner up` starts every runner whose provider runs on the host, and skips the others, so one
+configuration can serve a Linux machine and a Mac. [How to start runners]({{< ref "starting.md" >}})
+shows how to start only some of them.
 
 ## Repositories
 

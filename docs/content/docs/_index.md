@@ -12,9 +12,9 @@ and every configuration key. These pages go into the details.
 - **[Getting started]({{< ref "getting-started.md" >}})** — from an empty machine to a workflow job
   in a fresh VM, on Linux or a Mac.
 - **[Configuration]({{< ref "configuration.md" >}})** — where gh-runner reads its configuration, how
-  a machine-wide file and a repository's own file layer, labels, and which runners `up` starts.
-- **[How up runs]({{< ref "running.md" >}})** — finding queued jobs, budgets, the life of a VM, idle
-  runners, the rate limit, and watching it all.
+  a machine-wide file and a repository's own file layer, and labels.
+- **[How to start runners]({{< ref "starting.md" >}})** — starting all runners or some, keeping
+  gh-runner running, and following your jobs as they run.
 - **[Stopping and cleaning up]({{< ref "stopping.md" >}})** — what Ctrl-C does, how long a stop
   takes, and what the next start deletes.
 - **[Public repositories]({{< ref "public-repositories.md" >}})** — why only private repositories

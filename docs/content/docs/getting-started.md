@@ -80,8 +80,8 @@ gh-runner image build macos-sequoia
 {{< /tab >}}
 {{< /tabs >}}
 
-The build runs GitHub's own runner image templates and takes one to several hours, and tens of
-gigabytes of disk. `gh-runner image ls` lists what it built:
+A build takes one to several hours. The Linux and Windows images take tens of gigabytes of disk; the
+macOS image is a download of about 220 GB that unpacks to about 270 GB. `gh-runner image ls` lists what it built:
 
 ```text
 $ gh-runner image ls
@@ -92,10 +92,12 @@ gh-runner/ubuntu22  27.9 GB  2026-11-28
 ## 4. Describe the runners
 
 A runner describes one kind of VM and the repositories it serves. Put it in
-`~/.config/gh-runner/gh-runner.toml` for the whole machine, or in a `gh-runner.toml` in the
-directory you start gh-runner from; [Configuration]({{< ref "configuration.md" >}}) shows how the
-two layer.
+`~/.config/gh-runner/gh-runner.toml` for all your work on this machine, or in a `gh-runner.toml` in
+the directory you start gh-runner from; [Configuration]({{< ref "configuration.md" >}}) shows how
+the two layer.
 
+{{< tabs group="host" >}}
+{{< tab name="linux" label="Linux" >}}
 ```toml {title="gh-runner.toml"}
 # What all VMs together may use; the default is all of the host's.
 cpu_budget = 32
@@ -109,7 +111,27 @@ cpus = 16
 memory = "32GiB"
 ```
 
-The runner's label is the image name, its CPUs and its memory: `ubuntu22-16c-32g`.
+The runner's label is the image name, its CPUs and its memory: `ubuntu22-16c-32g`. For Windows,
+`image = "gh-runner/win25"` gives `win25-16c-32g`.
+{{< /tab >}}
+{{< tab name="mac" label="Mac" >}}
+```toml {title="gh-runner.toml"}
+# Two 4-CPU, 8 GiB VMs at most: tart's limit of two.
+cpu_budget = 8
+memory_budget = "16GiB"
+
+[[runners]]
+repositories = ["owner/app"]
+provider = "tart"
+image = "gh-runner-macos-sequoia"
+cpus = 4
+memory = "8GiB"
+```
+
+The runner's label is the image name without `gh-runner-`, its CPUs and its memory:
+`macos-sequoia-4c-8g`.
+{{< /tab >}}
+{{< /tabs >}}
 
 ## 5. Start gh-runner
 
@@ -122,15 +144,18 @@ deletes it when the job ends. Keep it running; Ctrl-C stops it and deletes what 
 
 ## 6. Run a job on it
 
-A workflow asks for the runner by its label, alone, without `self-hosted`:
+A workflow asks for the runner by its label, alone, without `self-hosted`. Use the label from
+step 4:
 
 ```yaml {title=".github/workflows/build.yaml"}
+on: push
+
 jobs:
   build:
     runs-on: ubuntu22-16c-32g
     steps:
       - uses: actions/checkout@v7
-      - run: make
+      - run: uname -a
 ```
 
 Push it, and watch the VM start, register, run the job and go away:

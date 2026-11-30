@@ -68,7 +68,9 @@ The images stay in incus's image store, `/var/lib/incus/images`, and need no cop
 launch in the new pool unpacks each one into it, and every later launch clones that copy.
 `incus storage volume list gh-runner-cow type=image` shows the copies.
 
-To retire the old pool, wait until no VM of gh-runner runs on it, then `incus storage delete` it.
+An old pool can only be deleted once nothing uses it: `incus storage show <pool>` lists its users
+under `used_by`. incus's `default` pool usually stays, as the default profile and other instances
+use it.
 
 ## When dir is enough
 
