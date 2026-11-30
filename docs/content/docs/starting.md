@@ -58,24 +58,23 @@ Each job of a runner's label gets its own VM, and `ps` shows the phase it is in:
 | Phase         | What it means                                                                         |
 | ------------- | ------------------------------------------------------------------------------------- |
 | `launching`   | The VM starts from the base image. This takes seconds to minutes, see [the storage pool]({{< ref "storage-pool.md" >}}). |
-| `confirming`  | The VM is up, and gh-runner checks that the job is still queued.                      |
-| `registering` | gh-runner registers a runner in the VM for that one job.                              |
-| `waiting`     | The runner waits for GitHub to hand it the job.                                       |
+| `confirming`  | The VM is up, and gh-runner checks that a job of its label is still queued.           |
+| `registering` | gh-runner registers a runner in the VM that takes one job.                            |
+| `waiting`     | The runner waits for GitHub to hand it a job.                                         |
 | `running`     | The job runs; `ps` shows its name.                                                    |
-| `removing`    | The job ended, and the VM and its runner are being deleted.                           |
-| `not deleted` | The VM could not be deleted yet; gh-runner keeps trying, and the next start does too.  |
+| `removing`    | The VM and its runner are being deleted: its job ended, it was not needed, or its launch failed. |
+| `not deleted` | gh-runner could not delete the VM and leaves it until `up` stops, which tries again. It still counts against the budgets; see [Stopping and cleaning up]({{< ref "stopping.md" >}}). |
 
 A new job is usually noticed within about 30 seconds; with many repositories, or close to GitHub's
 rate limit, it takes longer. A runner takes the next queued job of its label, which is not always
 the one that made gh-runner start it. If no job of its label is left by the time its VM is up, the
-VM is deleted without running anything. Every job gets a VM no other job has used, so nothing one job leaves
-behind reaches the next.
+VM is deleted without running anything. Every job gets a VM no other job has used, and the VM's disk is deleted with it.
 
 ## Budgets
 
 `cpu_budget` and `memory_budget` say what all VMs together may use. They default to everything the
-host has; set them lower to keep room for your own work. gh-runner adds up the CPUs and memory the
-running VMs were configured with. It does not watch the host's actual load, so a budget behaves
+host has; set them lower to keep room for your own work. gh-runner adds up the CPUs and memory of its VMs
+as configured, from the moment it decides to start one until the VM is deleted. It does not watch the host's actual load, so a budget behaves
 like a fixed reservation.
 
 A runner whose VM could never fit, such as 32 CPUs within a budget of 16, is refused when `up`

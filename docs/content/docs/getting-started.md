@@ -155,7 +155,7 @@ jobs:
     runs-on: ubuntu22-16c-32g
     steps:
       - uses: actions/checkout@v7
-      - run: uname -a
+      - run: echo "Hello from ${{ runner.os }}"
 ```
 
 Push it, and watch the VM start, register, run the job and go away:

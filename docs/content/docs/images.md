@@ -26,8 +26,8 @@ the images built on this machine.
   runs and leaves it off, so updates cannot restart the VM mid-build and the system stays at the
   ISO's patch level. The tools the template installs are still their newest versions, so two builds
   can differ. The installed system is cached as
-  `gh-runner/win25-base-<build>`, so a rebuild of the runner image skips the installation; a new
-  ISO pin installs a new base. Evaluation editions expire after 180 days, and their license forbids
+  `gh-runner/win25-base-<build>`, so a rebuild of the runner image skips the installation; a recipe
+  for a newer Windows build installs a new base. Evaluation editions must be activated online within 10 days and expire after 180 days, and their license forbids
   redistributing the image.
 - **macos-sequoia** clones Cirrus Labs' Sequoia image with tart, a download of about 220 GB, and
   adds gh-runner's SSH key. tart runs at most two macOS VMs at a time.

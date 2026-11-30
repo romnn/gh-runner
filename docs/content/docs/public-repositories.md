@@ -17,7 +17,7 @@ therefore serves only private repositories, unless a runner allows a public one 
 - When a runner's wildcard pattern, such as `owner/*`, matches a public repository, `up` skips it
   and says so once, with the repository's id. A runner that names a public repository exactly,
   without allowing its id, keeps `up` from starting.
-- When a repository it serves turns public, `up` stops and deletes its runners and VMs, as on
+- When a repository it serves turns public, and its runner does not list the repository's id, `up` stops and deletes its runners and VMs, as on
   Ctrl-C. It also checks the repository again right before each runner registers. A repository
   that turns public in the seconds between that check and the registration can still get one
   runner, which the next check stops.
@@ -43,4 +43,6 @@ job reaches the host's network, uses its CPUs and memory, and sees any host dire
 profile shares into the VMs.
 
 If you allow one anyway, require approval for all external contributors in the repository's
-**Settings → Actions → General**, so a fork's pull request runs only after you have read it.
+**Settings → Actions → General**, so a fork's pull request runs only after you have read it. That
+approval does not cover workflows triggered by `pull_request_target`, which run without it; do not
+let such a workflow run on these runners.

@@ -23,7 +23,7 @@ The first Ctrl-C, or SIGTERM, stops `up`:
 4. Runners get two minutes from the stop to finish deleting their VMs. After that, `up` spends at
    most one more minute deleting the VMs and registrations left.
 
-A stop therefore takes at most about three minutes. `up` then reports each VM and registration it
+Once `up` serves runners, a stop therefore takes at most about three minutes. `up` then reports each VM and registration it
 could not delete, and exits with an error when one is left.
 
 A second Ctrl-C exits at once and leaves the cleanup to the next start.
@@ -36,7 +36,8 @@ Ctrl-C, without starting any. Run `up` again once the cause is fixed, such
 as an incus daemon that was down.
 
 A VM whose creation was cut short, by a crash or a stop during its launch, may still appear
-afterwards; for a day after its launch, the next start that finds it deletes it.
+afterwards; any start that finds it deletes it. One that has not appeared a day after its launch is
+forgotten.
 
 Rarely, a VM can be left without gh-runner knowing about it, such as when incus reports a launch
 as failed but still creates the VM. `incus list` shows it by its `gh-runner-` name, and you delete
@@ -49,6 +50,7 @@ it with `incus delete --force <name>`.
 - a repository it serves turned public, and its runner does not list the repository's id;
 - a repository that has runners is gone from the repositories the `gh` login administers, or a
   runner may no longer serve it;
-- gh-runner has not been able to list your repositories for five minutes while runners exist.
+- gh-runner has not been able to list your repositories for five minutes while runners, or
+  registrations it has yet to delete, exist.
 
 See [Public repositories]({{< ref "public-repositories.md" >}}) for why.
