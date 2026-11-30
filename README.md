@@ -118,8 +118,10 @@ A build needs 32 CPUs and 64 GiB of memory, more than GitHub's standard runners 
        runs-on: ubuntu22-32c-64g
    ```
 
-4. Start gh-runner and keep it running. Each queued job gets a new VM, deleted when the job ends;
-   Ctrl-C stops gh-runner and removes what it started.
+4. Start gh-runner and keep it running. Each queued job gets a new VM, deleted when the job ends.
+   Ctrl-C stops gh-runner and deletes the VMs and runner registrations it started; it reports any
+   it could not delete, such as the registration of a runner GitHub still reports busy, and the
+   next start tries again.
 
    ```text
    $ gh-runner up
@@ -205,7 +207,8 @@ provider = "incus"
 # The base image each VM boots from, by its incus alias or tart VM name.
 image = "gh-runner/ubuntu22"
 
-# The first part of the label; default: the image name without path and tag.
+# The first part of the label; default: the image name without path, tag and the
+# prefix gh-runner-.
 name = "ubuntu22"
 
 # CPUs and memory of each VM. Together with the name they make the label

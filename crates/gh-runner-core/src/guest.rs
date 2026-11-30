@@ -30,6 +30,8 @@ pub(crate) enum GuestError {
 ///
 /// The runner runs through the upstream wrapper (`run.sh` or `run.cmd`), which restarts it
 /// after a self-update.
+/// On macOS it runs in the guest user's login shell, as macOS sets `PATH` and the variables of
+/// the image's tools, such as Homebrew's, only in the profiles a login shell reads.
 pub(crate) fn start_script(
     os: GuestOs,
     package: &str,
@@ -51,6 +53,15 @@ pub(crate) fn start_script(
         return Err(GuestError::JitConfig);
     }
 
+    // The login shell gets the runner's directory, which its profile may leave, and the
+    // config as arguments, which keeps them out of a second level of quotes.
+    let run = if matches!(os, GuestOs::MacOs) {
+        format!(
+            r#"exec "$SHELL" -l -c 'cd "$1" && exec ./run.sh --jitconfig "$2"' "$SHELL" "$PWD" '{jit_config}'"#
+        )
+    } else {
+        format!("exec ./run.sh --jitconfig '{jit_config}'")
+    };
     Ok(match os {
         GuestOs::Linux | GuestOs::MacOs => formatdoc! {r#"
             set -e
@@ -61,7 +72,7 @@ pub(crate) fn start_script(
             printf '#!/bin/sh\nprintf %%s "$GITHUB_JOB" > "%s/job-started"\n' "$PWD" > job-started.sh
             chmod +x job-started.sh
             export ACTIONS_RUNNER_HOOK_JOB_STARTED="$PWD/job-started.sh"
-            exec ./run.sh --jitconfig '{jit_config}'
+            {run}
         "#},
         // PowerShell reading commands from standard input runs each complete statement as
         // it arrives, so the script is one script block, ended by a blank line, to stop at
@@ -202,6 +213,52 @@ mod tests {
         }
         let output = child.wait_with_output().unwrap();
         String::from_utf8(output.stdout).unwrap()
+    }
+
+    /// On macOS the runner starts in the guest user's login shell, with the config intact,
+    /// also when the shell's profile changes directory.
+    #[cfg(unix)]
+    #[test]
+    fn the_macos_runner_starts_in_the_login_shell() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let executable = |path: &std::path::Path, contents: &str| {
+            std::fs::write(path, contents).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        // A package whose wrapper records its arguments.
+        let package = directory.path().join("package");
+        std::fs::create_dir(&package).unwrap();
+        executable(
+            &package.join("run.sh"),
+            "#!/bin/sh\nprintf '%s' \"$*\" > ran\n",
+        );
+        let status = std::process::Command::new("tar")
+            .args(["-czf", "runner.tar.gz", "-C", "package", "run.sh"])
+            .current_dir(directory.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        // A shell that records its first option, leaves the directory as a profile may, and
+        // runs the rest with `sh`.
+        let shell = directory.path().join("login-shell");
+        executable(
+            &shell,
+            "#!/bin/sh\nprintf '%s' \"$1\" > login\nshift\ncd /\nexec /bin/sh \"$@\"\n",
+        );
+
+        let script = start_script(GuestOs::MacOs, "runner.tar.gz", "abc+/=").unwrap();
+        run_sh(
+            &format!("SHELL='{}'\n{script}", shell.display()),
+            directory.path(),
+        );
+        let runner = directory.path().join("actions-runner");
+        assert_eq!(std::fs::read_to_string(runner.join("login")).unwrap(), "-l");
+        assert_eq!(
+            std::fs::read_to_string(runner.join("ran")).unwrap(),
+            "--jitconfig abc+/="
+        );
     }
 
     /// A marker the job turned into a FIFO still shows a started job, and its id is not read,

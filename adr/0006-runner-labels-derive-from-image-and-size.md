@@ -1,6 +1,6 @@
 # 6. Runner labels are derived from image and size, so a label matches the VM it gets
 
-**Status:** accepted · **Date:** 2026-11-28
+**Status:** accepted, its default name superseded by [ADR 18](0018-the-default-label-drops-gh-runners-prefix.md) · **Date:** 2026-11-28
 
 ## Context
 

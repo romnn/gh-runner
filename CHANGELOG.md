@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Breaking:** a runner's default label drops the prefix `gh-runner-` of its image name, so the
+  tart VM `gh-runner-macos-sequoia` gives the label `macos-sequoia-4c-8g`, like `ubuntu22-4c-8g`
+  for the incus image `gh-runner/ubuntu22`. Workflows request the new label, or the runner sets
+  `name = "gh-runner-macos-sequoia"` to keep the old one.
+- `gh-runner image build macos-sequoia` no longer fails at its check of the SSH login methods,
+  and leaves gh-runner's key as the only one authorized for the image's `admin` user.
+- macOS jobs get the `PATH` and variables of the image's login shell, so the image's tools,
+  such as Homebrew and Node.js, are found.
 - `gh-runner up` keeps the record of a VM whose creation was cut short until it deletes the
   VM, or for 24 hours if the VM never appears, so such a VM is no longer left behind; a stop
   now deletes the VMs of the runners it cancelled, and the cleanup at startup ends at Ctrl-C or

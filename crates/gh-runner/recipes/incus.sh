@@ -94,7 +94,7 @@ wait_for_ssh() {
 check_key_only_ssh() {
   local methods
   vm_ssh exit
-  # Windows' SSH server ends the line with a carriage return.
+  # ssh ends each line of its debug output with a carriage return.
   methods=$(ssh "${ssh_options[@]}" -v -o PubkeyAuthentication=no "$user@$(vm_ip)" exit 2>&1 |
     sed -n 's/^debug1: Authentications that can continue: //p' | sed -n 1p | tr -d '\r') || true
   if [[ "$methods" != publickey ]]; then
