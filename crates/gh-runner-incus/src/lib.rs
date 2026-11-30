@@ -75,6 +75,10 @@ pub enum IncusError {
         /// The instance's name.
         name: String,
     },
+    /// The instance is still being created, as by an `incus init` whose client gave up while
+    /// the server went on.
+    #[error("incus is still creating the instance")]
+    Creating,
     /// The instance vanished after it was created.
     #[error("instance {name} disappeared")]
     Missing {
@@ -137,6 +141,11 @@ impl Provider for Incus {
                 Ok(_) => Ok(Destroyed::Deleted),
                 Err(IncusError::Failed { stderr, .. }) if stderr.contains("Instance not found") => {
                     Ok(Destroyed::Absent)
+                }
+                Err(IncusError::Failed { stderr, .. })
+                    if stderr.contains(r#"busy running a "create" operation"#) =>
+                {
+                    Err(IncusError::Creating.into())
                 }
                 Err(err) => Err(err.into()),
             }
