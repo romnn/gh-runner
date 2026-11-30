@@ -11,11 +11,11 @@ The image accepts gh-runner's SSH key for its guest user and no SSH passwords. T
 - `~/.local/state/gh-runner` on Linux;
 - `~/Library/Application Support/gh-runner` on macOS.
 
-| Guest   | User            | Also needs                                                          |
-| ------- | --------------- | ------------------------------------------------------------------- |
-| Linux   | `runner`        | `sh` and `tar`                                                      |
-| Windows | `Administrator` | the OpenSSH server, PowerShell, and the incus property `os=Windows` |
-| macOS   | `admin`         | `sh` and `tar`                                                      |
+| Guest   | User            | Also needs                                                            |
+| ------- | --------------- | --------------------------------------------------------------------- |
+| Linux   | `runner`        | `sh` and `tar`                                                        |
+| Windows | `Administrator` | the OpenSSH server, PowerShell, and the incus property `os=Windows`   |
+| macOS   | `admin`         | `sh`, `tar`, and a login shell such as zsh or bash that takes `-l -c` |
 
 ## Make it available
 

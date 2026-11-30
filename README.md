@@ -118,8 +118,10 @@ A build needs 32 CPUs and 64 GiB of memory, more than GitHub's standard runners 
        runs-on: ubuntu22-32c-64g
    ```
 
-4. Start gh-runner and keep it running. Each queued job gets a new VM, deleted when the job ends;
-   Ctrl-C stops gh-runner and removes what it started.
+4. Start gh-runner and keep it running. Each queued job gets a new VM, deleted when the job ends.
+   Ctrl-C stops gh-runner and deletes the VMs and runner registrations it started; it reports any
+   it could not delete, such as the registration of a runner GitHub still reports busy, and the
+   next start deletes them.
 
    ```text
    $ gh-runner up

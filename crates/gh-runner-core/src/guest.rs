@@ -53,9 +53,12 @@ pub(crate) fn start_script(
         return Err(GuestError::JitConfig);
     }
 
-    // The shell's `$1` is the config, which keeps it out of a second level of quotes.
+    // The login shell gets the runner's directory, which its profile may leave, and the
+    // config as arguments, which keeps them out of a second level of quotes.
     let run = if matches!(os, GuestOs::MacOs) {
-        format!(r#"exec "$SHELL" -l -c 'exec ./run.sh --jitconfig "$1"' "$SHELL" '{jit_config}'"#)
+        format!(
+            r#"exec "$SHELL" -l -c 'cd "$1" && exec ./run.sh --jitconfig "$2"' "$SHELL" "$PWD" '{jit_config}'"#
+        )
     } else {
         format!("exec ./run.sh --jitconfig '{jit_config}'")
     };
@@ -212,7 +215,8 @@ mod tests {
         String::from_utf8(output.stdout).unwrap()
     }
 
-    /// On macOS the runner starts in the guest user's login shell, with the config intact.
+    /// On macOS the runner starts in the guest user's login shell, with the config intact,
+    /// also when the shell's profile changes directory.
     #[cfg(unix)]
     #[test]
     fn the_macos_runner_starts_in_the_login_shell() {
@@ -236,11 +240,12 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success());
-        // A shell that records its first option and runs the rest with `sh`.
+        // A shell that records its first option, leaves the directory as a profile may, and
+        // runs the rest with `sh`.
         let shell = directory.path().join("login-shell");
         executable(
             &shell,
-            "#!/bin/sh\nprintf '%s' \"$1\" > login\nshift\nexec /bin/sh \"$@\"\n",
+            "#!/bin/sh\nprintf '%s' \"$1\" > login\nshift\ncd /\nexec /bin/sh \"$@\"\n",
         );
 
         let script = start_script(GuestOs::MacOs, "runner.tar.gz", "abc+/=").unwrap();

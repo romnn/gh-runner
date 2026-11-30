@@ -11,8 +11,8 @@
 # - `TART_HOME`: the tart home from `gh-runner.toml`, when it names one.
 #
 # The image is a download of about 220 GB that unpacks to about 270 GB.
-# A failed build keeps the earlier VM and leaves its own VM `gh-runner-build-macos-sequoia` for
-# inspection; the next build replaces it.
+# A build that fails before its VM passed the SSH checks keeps the earlier VM and leaves its own
+# VM `gh-runner-build-macos-sequoia` for inspection; the next build replaces it.
 set -euo pipefail
 
 image=ghcr.io/cirruslabs/macos-runner:sequoia
