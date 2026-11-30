@@ -934,13 +934,12 @@ pub(crate) mod test_server {
         pub(crate) if_none_match: Option<String>,
     }
 
-    /// An answer: a status, extra header lines such as `etag: "a"`, and a JSON body, sent
-    /// after `delay`, or no answer at all while `stalled`.
+    /// An answer: a status, extra header lines such as `etag: "a"`, and a JSON body, or no
+    /// answer at all while `stalled`.
     pub(crate) struct Reply {
         pub(crate) status: u16,
         pub(crate) headers: Vec<String>,
         pub(crate) body: String,
-        pub(crate) delay: std::time::Duration,
         pub(crate) stalled: bool,
     }
 
@@ -950,7 +949,6 @@ pub(crate) mod test_server {
                 status,
                 headers: Vec::new(),
                 body: body.to_owned(),
-                delay: std::time::Duration::ZERO,
                 stalled: false,
             }
         }
@@ -1009,7 +1007,6 @@ pub(crate) mod test_server {
                     let Some(reply) = respond(&request) else {
                         return;
                     };
-                    tokio::time::sleep(reply.delay).await;
                     if reply.stalled {
                         // The connection stays open, unanswered, as long as this task waits.
                         std::future::pending::<()>().await;

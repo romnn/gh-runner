@@ -24,8 +24,8 @@
   deletes the runner registrations, those of runners it cancels included.
 - A runner of `gh-runner up` registers right after one read of its repository's jobs and of the
   repository itself confirms it, with no request in between, and a read that would have to wait
-  for a GitHub rate limit is dropped and made again later, so runners no longer register or
-  retire on a job count that a wait made old.
+  for a GitHub rate limit, or during which one begins, is dropped and made again later, so no
+  runner is confirmed or allowed to retire from a job count that such a wait made old.
 
 ## v0.1.0
 
