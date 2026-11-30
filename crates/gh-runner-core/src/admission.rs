@@ -190,9 +190,11 @@ impl Admission {
             .iter()
             .filter(|label| label.eq_ignore_ascii_case(route.label.as_str()))
             .count();
-        let waiting = config
-            .other_runners_grace
-            .is_some_and(|grace| reservation.ready_since().elapsed() < grace);
+        let waiting = config.other_runners_grace.is_some_and(|grace| {
+            reservation
+                .ready_since()
+                .is_some_and(|ready| ready.elapsed() < grace)
+        });
         let confirmation = if !unchanged || left == 0 {
             Confirmation::Leave
         } else if waiting && peers >= left {
@@ -342,17 +344,13 @@ impl Admission {
 }
 
 impl Reservation {
-    /// Returns when the runner became ready to register, or when it was admitted, if it is
-    /// not yet.
-    fn ready_since(&self) -> Instant {
-        let ready = self
-            .phases
+    /// Returns when the runner first became ready to register, so that asking again, as after
+    /// a rate-limit backoff, does not renew its grace.
+    fn ready_since(&self) -> Option<Instant> {
+        self.phases
             .iter()
-            .rev()
-            .find(|change| change.phase == Phase::Confirming);
-        ready
-            .or(self.phases.first())
-            .map_or_else(Instant::now, |change| change.at)
+            .find(|change| change.phase == Phase::Confirming)
+            .map(|change| change.at)
     }
 }
 

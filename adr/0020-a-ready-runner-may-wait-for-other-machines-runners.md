@@ -21,15 +21,19 @@ Measured on 2026-11-30 (issue #4):
 ## Decision
 
 `other_runners_grace_secs` in the config, absent or 0 by default, turns the wait on.
-When a runner is ready to register, the read that answers it also reads the repository's runners,
-before the repository's row, which stays last.
+When a runner is ready to register, the read that answers it also reads the first page of the
+repository's runners, 100 of them, before the repository's row, which stays last.
+That read is skipped when the rate limit could spare no request above the reserve for the row, and
+cut short after 5 seconds, the interval of a confirmation read; either way it shows no other
+runner.
 Another machine's idle runner is one that is `online`, not `busy`, named `gh-runner-…`, not among
 this machine's registration records, and has exactly the label of the ready runner (compared
 without case).
 This machine's registered runners without a job cover the queued jobs first, as before.
 While the other machines' idle runners could take every job left, the ready runner keeps its VM
 and asks again at the next read, every 5 seconds; it leaves when no job is left for it, and
-registers once the grace has passed since it became ready.
+registers once the grace has passed since it first became ready, even when it asks again after a
+rate-limit backoff.
 A runner list that cannot be read shows no other runner.
 Admission and retirement count this machine's runners only, as before.
 
@@ -44,7 +48,8 @@ A job's age cannot bound the wait, since a job is older than any useful grace by
 ready.
 Two machines whose runners are ready at the same moment, before either is listed, still both
 register, as before.
-Each waiting read costs one more API request, or one per 100 runners the repository has.
+Each waiting read costs one more API request; another machine's runner beyond the first 100 is not
+seen, which costs at most a registration, as before.
 A runner of another machine whose host name matches this one's counts as another machine's, as
 only the registration records name this machine's runners.
 

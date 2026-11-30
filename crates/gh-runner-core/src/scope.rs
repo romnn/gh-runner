@@ -25,7 +25,7 @@ const READ_INTERVAL: Duration = Duration::from_secs(30);
 
 /// The time between two reads of one repository's demand while a runner of it waits to
 /// register.
-const CONFIRM_INTERVAL: Duration = Duration::from_secs(5);
+pub(crate) const CONFIRM_INTERVAL: Duration = Duration::from_secs(5);
 
 /// How long runners may exist without a complete listing before `up` stops, as it could
 /// otherwise miss a repository turning public.
