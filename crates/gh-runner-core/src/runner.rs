@@ -12,6 +12,7 @@ use crate::provider::{BoxFuture, Destroyed, LaunchError, Provider, Vm, VmSpec};
 use crate::records::{Records, RecordsError, RegistrationRecord, VmRecord};
 use crate::report::Reporter;
 use crate::selection::Selection;
+use crate::ssh::RunnerSession;
 use crate::ssh::{Ssh, SshError};
 use crate::status::{Phase, age};
 use std::future::Future;
@@ -33,6 +34,12 @@ const JOB_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 
 /// How long a runner may wait for a job before it may retire.
 const IDLE_LIMIT: Duration = Duration::from_mins(10);
+
+/// How long a stop waits for a runner to end its job before it deletes the VM.
+///
+/// A runner asked to stop ends its job within seconds; the rest of the drain's two minutes
+/// leaves time to delete the VM.
+const JOB_END_LIMIT: Duration = Duration::from_mins(1);
 
 /// The longest VM name: incus instance names are hostnames.
 const MAX_NAME_LEN: usize = 63;
@@ -225,7 +232,7 @@ pub(crate) async fn run(
     context: &Context,
     admitted: Admitted,
     events: mpsc::UnboundedSender<Event>,
-    mut shutdown: watch::Receiver<bool>,
+    mut shutdown: watch::Receiver<Stop>,
 ) {
     let Admitted {
         id,
@@ -249,7 +256,7 @@ pub(crate) async fn run(
     // A shutdown that begins after this check finds the launch under way: the drain lets it
     // end or cancels it at its deadline, and the record written below covers its VM, as
     // ADR 16 decides.
-    if *shutdown.borrow() {
+    if *shutdown.borrow() != Stop::None {
         notify(reporter, &events, Event::VmGone { id });
         return;
     }
@@ -335,11 +342,11 @@ async fn remove(
     id: RunnerId,
     record: &VmRecord,
     events: &mpsc::UnboundedSender<Event>,
-    shutdown: &mut watch::Receiver<bool>,
+    shutdown: &mut watch::Receiver<Stop>,
 ) {
     loop {
         // A try that starts once a shutdown began is the last.
-        let last = *shutdown.borrow();
+        let last = *shutdown.borrow() != Stop::None;
         if delete_vm(context, record).await != VmDeletion::Failed {
             notify(&context.reporter, events, Event::VmGone { id });
             until_shutdown(shutdown, resolve_recorded(context, &record.name)).await;
@@ -378,7 +385,7 @@ struct Runner<'a> {
 
 impl Runner<'_> {
     /// Registers the runner and runs it until its job ends, it retires, or a shutdown.
-    async fn serve(&self, shutdown: &mut watch::Receiver<bool>) -> Result<(), ServeError> {
+    async fn serve(&self, shutdown: &mut watch::Receiver<Stop>) -> Result<(), ServeError> {
         let Self {
             context,
             name,
@@ -409,18 +416,18 @@ impl Runner<'_> {
                 repository.name, jit_config.runner_id
             ),
         );
-        if *shutdown.borrow() {
+        if *shutdown.borrow() != Stop::None {
             return Ok(());
         }
 
         // Run
-        let script = guest::start_script(vm.os, &package_name, &jit_config.encoded)?;
+        let start = guest::runner_start(vm.os, &package_name, &jit_config.encoded)?;
         let log_path = context.logs.join(format!("{name}.log"));
         let log = std::fs::File::create(&log_path).map_err(|source| ServeError::Log {
             path: log_path.clone(),
             source,
         })?;
-        let mut session = context.ssh.start_script(vm, &script, log).await?;
+        let mut session = context.ssh.start_runner(vm, &start, log).await?;
         self.notify(Event::Phase {
             id: self.id,
             phase: Phase::Waiting,
@@ -436,8 +443,11 @@ impl Runner<'_> {
             tokio::select! {
                 // A shutdown wins over anything that is ready at the same time.
                 biased;
-                () = stopping(shutdown) => return Ok(()),
-                status = session.wait() => {
+                () = stopping(shutdown) => {
+                    self.stop_runner(&mut session, shutdown).await;
+                    return Ok(());
+                }
+                status = session.child.wait() => {
                     let status = status.map_err(|source| SshError::Spawn { program: "ssh", source })?;
                     if started.is_none()
                         && let JobState::Started(job) = self.job_state_at_exit(probe.take()).await
@@ -480,6 +490,20 @@ impl Runner<'_> {
         }
     }
 
+    /// Lets the runner of `session` end its job, as [`let_runner_end`] does, and says so when
+    /// it did not end in time.
+    async fn stop_runner(&self, session: &mut RunnerSession, shutdown: &mut watch::Receiver<Stop>) {
+        if !let_runner_end(session, shutdown).await {
+            self.context.reporter.vm_print(
+                self.name,
+                format!(
+                    "its runner did not end within {} seconds; deleting its VM",
+                    JOB_END_LIMIT.as_secs()
+                ),
+            );
+        }
+    }
+
     /// Registers the runner once the admission loop confirms it, or returns `None` when the
     /// loop refuses or a shutdown came before the request was sent.
     ///
@@ -495,7 +519,7 @@ impl Runner<'_> {
     /// the cleanup looked.
     async fn register(
         &self,
-        shutdown: &mut watch::Receiver<bool>,
+        shutdown: &mut watch::Receiver<Stop>,
     ) -> Result<Option<JitConfig>, ServeError> {
         let Self {
             context,
@@ -526,7 +550,7 @@ impl Runner<'_> {
             public_consent: kind.allows_public(repository.id.0),
         })?;
         // The last moment a shutdown wins: the request is not sent yet.
-        if *shutdown.borrow() {
+        if *shutdown.borrow() != Stop::None {
             context.records.remove_registration(name)?;
             return Ok(None);
         }
@@ -737,9 +761,26 @@ impl Runner<'_> {
     }
 }
 
+/// How far `up` is in stopping, which only ever rises.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Stop {
+    /// `up` serves.
+    None,
+    /// An interrupt: a runner whose job runs lets it end, within [`JOB_END_LIMIT`], before
+    /// its VM goes.
+    Interrupt,
+    /// The safety rule stopped `up`: every VM goes at once.
+    Safety,
+}
+
+/// Raises `shutdown` to `stop`, unless it already stands higher.
+pub(crate) fn raise(shutdown: &watch::Sender<Stop>, stop: Stop) {
+    shutdown.send_modify(|current| *current = stop.max(*current));
+}
+
 /// Runs `step` unless a shutdown comes first, which drops it and returns `None`.
 pub(crate) async fn until_shutdown<T>(
-    shutdown: &mut watch::Receiver<bool>,
+    shutdown: &mut watch::Receiver<Stop>,
     step: impl Future<Output = T>,
 ) -> Option<T> {
     tokio::select! {
@@ -749,10 +790,39 @@ pub(crate) async fn until_shutdown<T>(
     }
 }
 
-/// Waits until the shutdown flag is set or its sender is gone, which counts as a shutdown.
-pub(crate) async fn stopping(shutdown: &mut watch::Receiver<bool>) {
+/// Waits until a shutdown began or its sender is gone, which counts as a shutdown.
+pub(crate) async fn stopping(shutdown: &mut watch::Receiver<Stop>) {
     // Either result means a shutdown.
-    shutdown.wait_for(|stopping| *stopping).await.ok();
+    shutdown.wait_for(|stop| *stop != Stop::None).await.ok();
+}
+
+/// Waits until the safety rule stopped `up` or the sender is gone.
+async fn tearing_down(shutdown: &mut watch::Receiver<Stop>) {
+    shutdown.wait_for(|stop| *stop == Stop::Safety).await.ok();
+}
+
+/// Asks the runner of `session` to end its job, and waits until it ended, at most
+/// [`JOB_END_LIMIT`]; returns `false` when it did not end by then.
+///
+/// A runner that ends its job reports that it ended, so GitHub neither keeps the job running
+/// nor refuses to delete the registration of a runner it still counts busy.
+/// A runner without a job ends too.
+/// It asks nothing of a session that cannot be asked, and the safety rule skips or cuts short
+/// the wait, as the VM must go at once.
+async fn let_runner_end(session: &mut RunnerSession, shutdown: &mut watch::Receiver<Stop>) -> bool {
+    let Some(input) = session.input.take() else {
+        return true;
+    };
+    if *shutdown.borrow() == Stop::Safety {
+        return true;
+    }
+    // The end of the session's input asks the runner to stop.
+    drop(input);
+    tokio::select! {
+        biased;
+        () = tearing_down(shutdown) => true,
+        ended = tokio::time::timeout(JOB_END_LIMIT, session.child.wait()) => ended.is_ok(),
+    }
 }
 
 /// Awaits the future in `slot`, or forever while the slot is empty.
@@ -992,8 +1062,8 @@ pub(crate) mod tests {
     use super::ServeError;
     use super::{
         Context, DELETION_RETRY_INTERVAL, Event, LAUNCH_SETTLE_TIME, MAX_NAME_LEN, Providers,
-        REGISTRATION_EXPIRY_SECS, Runner, VmDeletion, delete_vm, job_id, resolve_registration, run,
-        runner_name, unix_now,
+        REGISTRATION_EXPIRY_SECS, Runner, Stop, VmDeletion, delete_vm, job_id,
+        resolve_registration, run, runner_name, unix_now,
     };
     use crate::admission::{Admitted, RunnerId};
     use crate::config::{Config, HostResources, ProviderKind};
@@ -1214,7 +1284,11 @@ pub(crate) mod tests {
     /// which frees its reservation.
     async fn run_runner(context: &Context, stopping: bool) -> bool {
         let (events, mut received) = mpsc::unbounded_channel();
-        let (_shutdown, shutdown) = watch::channel(stopping);
+        let (_shutdown, shutdown) = watch::channel(if stopping {
+            Stop::Interrupt
+        } else {
+            Stop::None
+        });
         run(context, admitted(context), events, shutdown).await;
         reported_gone(&mut received)
     }
@@ -1278,7 +1352,7 @@ pub(crate) mod tests {
             .unwrap();
 
         let (events, mut received) = mpsc::unbounded_channel();
-        let (_shutdown, shutdown) = watch::channel(false);
+        let (_shutdown, shutdown) = watch::channel(Stop::None);
         let recover = async {
             // The failed try went on to delete the registration, which now waits for GitHub.
             let reached = tokio::time::timeout(Duration::from_secs(5), accepted.notified()).await;
@@ -1390,7 +1464,7 @@ pub(crate) mod tests {
         let destroyed = Arc::clone(&provider.destroyed);
         let context = context(provider, unused_github(), directory.path());
         let (events, mut received) = mpsc::unbounded_channel();
-        let (stop, shutdown) = watch::channel(false);
+        let (stop, shutdown) = watch::channel(Stop::None);
         // A shutdown begins once the second try failed, with a registration recorded that no
         // try settled yet, and that is old enough to drop without asking GitHub.
         let stop_later = async {
@@ -1400,7 +1474,7 @@ pub(crate) mod tests {
                 .records
                 .add_registration(registration(None, REGISTRATION_EXPIRY_SECS + 60))
                 .unwrap();
-            stop.send_replace(true);
+            stop.send_replace(Stop::Interrupt);
         };
 
         let ((), ()) = tokio::join!(
@@ -1535,7 +1609,11 @@ pub(crate) mod tests {
                 }
             }
         });
-        let (_shutdown, mut shutdown) = watch::channel(shutting_down);
+        let (_shutdown, mut shutdown) = watch::channel(if shutting_down {
+            Stop::Interrupt
+        } else {
+            Stop::None
+        });
         let runner_id = register_as(&context, RunnerId::default(), &events, &mut shutdown).await;
         (context, runner_id)
     }
@@ -1546,7 +1624,7 @@ pub(crate) mod tests {
         context: &Context,
         id: RunnerId,
         events: &mpsc::UnboundedSender<Event>,
-        shutdown: &mut watch::Receiver<bool>,
+        shutdown: &mut watch::Receiver<Stop>,
     ) -> Result<Option<u64>, ServeError> {
         let kind = context.selection.config().runners[0].clone();
         let repository = repository();
@@ -1574,7 +1652,7 @@ pub(crate) mod tests {
         id: RunnerId,
         events: &mpsc::UnboundedSender<Event>,
     ) -> Option<u64> {
-        let (_shutdown, mut shutdown) = watch::channel(false);
+        let (_shutdown, mut shutdown) = watch::channel(Stop::None);
         register_as(context, id, events, &mut shutdown)
             .await
             .unwrap()
@@ -1679,7 +1757,7 @@ pub(crate) mod tests {
             confirmations
         };
         let register = async {
-            let (_shutdown, mut shutdown) = watch::channel(false);
+            let (_shutdown, mut shutdown) = watch::channel(Stop::None);
             let registered =
                 register_as(&context, RunnerId::default(), &events, &mut shutdown).await;
             drop(events);
@@ -1882,5 +1960,65 @@ pub(crate) mod tests {
         let retirement = retire(false, || panic!("GitHub was asked to retire the runner")).await;
         assert!(!retirement.retired);
         assert_that!(retirement.phases, is_empty());
+    }
+
+    /// A runner's end at a stop, with local processes in place of the guest's `ssh`.
+    #[cfg(unix)]
+    mod stop {
+        use crate::runner::{JOB_END_LIMIT, RunnerSession, Stop, let_runner_end, raise};
+        use googletest::prelude::*;
+        use std::time::Duration;
+        use tokio::sync::watch;
+
+        /// Returns a session whose `ssh` is the local `script`, with its input open.
+        fn local_session(script: &str) -> RunnerSession {
+            let mut child = tokio::process::Command::new("sh")
+                .args(["-c", script])
+                .stdin(std::process::Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let input = child.stdin.take();
+            RunnerSession { child, input }
+        }
+
+        /// An interrupt closes the session's input, and the wait ends once the runner ended.
+        #[tokio::test]
+        async fn an_interrupt_lets_the_runner_end() {
+            let mut session = local_session("cat > /dev/null");
+            let (_stop, mut shutdown) = watch::channel(Stop::Interrupt);
+
+            assert!(let_runner_end(&mut session, &mut shutdown).await);
+            assert!(session.child.try_wait().unwrap().is_some());
+        }
+
+        /// A runner that does not end is waited for no longer than the limit.
+        #[tokio::test(start_paused = true)]
+        async fn a_runner_that_does_not_end_is_waited_for_until_the_limit() {
+            let mut session = local_session("exec sleep 600");
+            let (_stop, mut shutdown) = watch::channel(Stop::Interrupt);
+            let started = tokio::time::Instant::now();
+
+            assert!(!let_runner_end(&mut session, &mut shutdown).await);
+            assert_that!(started.elapsed(), eq(JOB_END_LIMIT));
+        }
+
+        /// The safety rule cuts short a wait that an interrupt began.
+        #[tokio::test(start_paused = true)]
+        async fn a_safety_stop_cuts_the_wait_short() {
+            let mut session = local_session("exec sleep 600");
+            let (stop, mut shutdown) = watch::channel(Stop::Interrupt);
+            let started = tokio::time::Instant::now();
+            let safety_later = async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                raise(&stop, Stop::Safety);
+            };
+
+            let (ended, ()) =
+                tokio::join!(let_runner_end(&mut session, &mut shutdown), safety_later);
+
+            assert!(ended);
+            assert_that!(started.elapsed(), eq(Duration::from_secs(5)));
+        }
     }
 }

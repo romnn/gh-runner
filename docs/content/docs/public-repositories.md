@@ -17,8 +17,8 @@ therefore serves only private repositories, unless a runner allows a public one 
 - When a runner's wildcard pattern, such as `owner/*`, matches a public repository, `up` skips it
   and says so once, with the repository's id. A runner that names a public repository exactly,
   without allowing its id, keeps `up` from starting.
-- When a repository it serves turns public, and its runner does not list the repository's id, `up` stops and deletes its runners and VMs, as on
-  Ctrl-C. It also checks the repository again right before each runner registers. A repository
+- When a repository it serves turns public, and its runner does not list the repository's id,
+  `up` stops and deletes its runners and VMs at once, without waiting for their jobs. It also checks the repository again right before each runner registers. A repository
   that turns public in the seconds between that check and the registration can still get one
   runner, which the next check stops.
 - Permission to serve a public repository is given by id, so it does not carry over to another

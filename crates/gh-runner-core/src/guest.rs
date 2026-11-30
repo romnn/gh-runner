@@ -25,18 +25,38 @@ pub(crate) enum GuestError {
     JitConfig,
 }
 
-/// Returns the script that unpacks `package` (a file in the home directory), installs the
-/// job-started hook and runs the runner with `jit_config` until its job ends.
+/// How a runner starts in a guest: the command its SSH session runs, and what gh-runner writes
+/// to the session's standard input.
+#[derive(Debug)]
+pub(crate) struct RunnerStart {
+    /// The command the guest's SSH server runs.
+    pub(crate) command: String,
+    /// What gh-runner writes to the session's standard input first.
+    pub(crate) input: String,
+    /// Whether the session's standard input stays open after `input`, so that closing it asks
+    /// the runner to end its job.
+    ///
+    /// Windows guests read their whole script from the input, so theirs closes right after it.
+    pub(crate) stoppable: bool,
+}
+
+/// Returns how to start the runner in a guest: unpack `package` (a file in the home
+/// directory), install the job-started hook, and run the runner with `jit_config` until its
+/// job ends.
 ///
 /// The runner runs through the upstream wrapper (`run.sh` or `run.cmd`), which restarts it
 /// after a self-update.
-/// On macOS it runs in the guest user's login shell, as macOS sets `PATH` and the variables of
-/// the image's tools, such as Homebrew's, only in the profiles a login shell reads.
-pub(crate) fn start_script(
+/// On Linux and macOS, a supervisor in `bash` takes the config as the first line of its input
+/// and asks the runner to end its job, through the wrapper, once the input ends; see
+/// [`SUPERVISOR`].
+/// On macOS the wrapper runs in the guest user's login shell, as macOS sets `PATH` and the
+/// variables of the image's tools, such as Homebrew's, only in the profiles a login shell
+/// reads.
+pub(crate) fn runner_start(
     os: GuestOs,
     package: &str,
     jit_config: &str,
-) -> Result<String, GuestError> {
+) -> Result<RunnerStart, GuestError> {
     // Both values end up inside single quotes, so neither may contain a quote.
     let plain_file_name = !package.is_empty()
         && package.chars().all(|character| {
@@ -52,49 +72,82 @@ pub(crate) fn start_script(
     if !base64 {
         return Err(GuestError::JitConfig);
     }
-
-    // The login shell gets the runner's directory, which its profile may leave, and the
-    // config as arguments, which keeps them out of a second level of quotes.
-    let run = if matches!(os, GuestOs::MacOs) {
-        format!(
-            r#"exec "$SHELL" -l -c 'cd "$1" && exec ./run.sh --jitconfig "$2"' "$SHELL" "$PWD" '{jit_config}'"#
-        )
-    } else {
-        format!("exec ./run.sh --jitconfig '{jit_config}'")
-    };
-    Ok(match os {
-        GuestOs::Linux | GuestOs::MacOs => formatdoc! {r#"
-            set -e
-            mkdir -p actions-runner
-            tar -xzf '{package}' -C actions-runner
-            rm '{package}'
-            cd actions-runner
-            printf '#!/bin/sh\nprintf %%s "$GITHUB_JOB" > "%s/job-started"\n' "$PWD" > job-started.sh
-            chmod +x job-started.sh
-            export ACTIONS_RUNNER_HOOK_JOB_STARTED="$PWD/job-started.sh"
-            {run}
-        "#},
+    let wrapper = match os {
+        // The login shell gets the runner's directory, which its profile may leave, and the
+        // config as arguments, which keeps them out of a second level of quotes.
+        GuestOs::MacOs => {
+            r#""$SHELL" -l -c "cd \"\$1\" && exec ./run.sh --jitconfig \"\$2\"" "$SHELL" "$PWD" "$jit_config""#
+        }
+        GuestOs::Linux => r#"./run.sh --jitconfig "$jit_config""#,
         // PowerShell reading commands from standard input runs each complete statement as
         // it arrives, so the script is one script block, ended by a blank line, to stop at
         // the first error.
-        GuestOs::Windows => formatdoc! {r#"
-            & {{
-            $ErrorActionPreference = 'Stop'
-            $ProgressPreference = 'SilentlyContinue'
-            New-Item -ItemType Directory -Force -Path actions-runner | Out-Null
-            Expand-Archive -Path '{package}' -DestinationPath actions-runner
-            Remove-Item '{package}'
-            Set-Location actions-runner
-            $marker = Join-Path $PWD 'job-started'
-            Set-Content -Path job-started.ps1 -Value "[IO.File]::WriteAllText('$marker', [string]`$env:GITHUB_JOB)"
-            $env:ACTIONS_RUNNER_HOOK_JOB_STARTED = Join-Path $PWD 'job-started.ps1'
-            & .\run.cmd --jitconfig '{jit_config}'
-            exit $LASTEXITCODE
-            }}
+        GuestOs::Windows => {
+            return Ok(RunnerStart {
+                command: crate::ssh::shell(os).to_owned(),
+                input: formatdoc! {r#"
+                    & {{
+                    $ErrorActionPreference = 'Stop'
+                    $ProgressPreference = 'SilentlyContinue'
+                    New-Item -ItemType Directory -Force -Path actions-runner | Out-Null
+                    Expand-Archive -Path '{package}' -DestinationPath actions-runner
+                    Remove-Item '{package}'
+                    Set-Location actions-runner
+                    $marker = Join-Path $PWD 'job-started'
+                    Set-Content -Path job-started.ps1 -Value "[IO.File]::WriteAllText('$marker', [string]`$env:GITHUB_JOB)"
+                    $env:ACTIONS_RUNNER_HOOK_JOB_STARTED = Join-Path $PWD 'job-started.ps1'
+                    & .\run.cmd --jitconfig '{jit_config}'
+                    exit $LASTEXITCODE
+                    }}
 
-        "#},
+                "#},
+                stoppable: false,
+            });
+        }
+    };
+    let supervisor = SUPERVISOR.replace("WRAPPER", wrapper);
+    Ok(RunnerStart {
+        command: format!("bash -c '{supervisor}' gh-runner '{package}'"),
+        input: format!("{jit_config}\n"),
+        stoppable: true,
     })
 }
+
+/// The `bash` script that runs a runner on Linux and macOS guests, with the runner package's
+/// file name as its argument and `WRAPPER` replaced by the command that runs the wrapper.
+///
+/// It reads the just-in-time config from the first line of its input, so the config never
+/// appears in a host process's arguments.
+/// Once the input ends, which gh-runner causes by closing it at a stop, it sends the wrapper a
+/// TERM, which the wrapper, with `RUNNER_MANUALLY_TRAP_SIG` set, forwards to the runner as an
+/// interrupt; the runner then ends its job and reports it ended.
+/// It exits with the wrapper's status.
+///
+/// It travels inside single quotes, so it contains none.
+/// Job control (`set -m`) keeps its background jobs from starting with SIGINT ignored, which
+/// `bash` would otherwise do and the wrapper then could not forward.
+const SUPERVISOR: &str = r##"
+set -e
+IFS= read -r jit_config
+mkdir -p actions-runner
+tar -xzf "$1" -C actions-runner
+rm "$1"
+cd actions-runner
+printf "#!/bin/sh\nprintf %%s \"\$GITHUB_JOB\" > \"%s/job-started\"\n" "$PWD" > job-started.sh
+chmod +x job-started.sh
+export ACTIONS_RUNNER_HOOK_JOB_STARTED="$PWD/job-started.sh"
+export RUNNER_MANUALLY_TRAP_SIG=1
+set -m
+WRAPPER < /dev/null &
+runner=$!
+{ cat > /dev/null; kill -TERM "$runner"; } &
+reader=$!
+set +e
+wait "$runner"
+status=$?
+kill -- "-$reader" 2> /dev/null
+exit "$status"
+"##;
 
 /// Returns the script that prints [`JOB_STARTED`] once the runner has started a job.
 ///
@@ -134,52 +187,176 @@ pub(crate) fn job_id_script(os: GuestOs) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{GuestError, start_script};
+    use super::{GuestError, SUPERVISOR, runner_start};
     use crate::provider::GuestOs;
     use googletest::prelude::*;
 
     #[test]
-    fn start_script_runs_the_wrapper_with_the_config() {
-        let script = start_script(
+    fn runner_start_runs_the_wrapper_with_the_config() {
+        // Linux and macOS: the supervisor, with the config on its input, which stays open
+        let start = runner_start(
             GuestOs::Linux,
             "actions-runner-linux-x64-2.330.0.tar.gz",
             "abc+/=",
         )
         .unwrap();
+        assert_that!(start.command, starts_with("bash -c '"));
         assert_that!(
-            script,
-            contains_substring("tar -xzf 'actions-runner-linux-x64-2.330.0.tar.gz'")
+            start.command,
+            ends_with("' gh-runner 'actions-runner-linux-x64-2.330.0.tar.gz'")
         );
         assert_that!(
-            script,
-            contains_substring("exec ./run.sh --jitconfig 'abc+/='")
+            start.command,
+            contains_substring(r#"./run.sh --jitconfig "$jit_config" < /dev/null &"#)
         );
+        assert_that!(start.input, eq("abc+/=\n"));
+        assert!(start.stoppable);
 
-        let script = start_script(
+        // Windows: the whole script on the input, which closes after it
+        let start = runner_start(
             GuestOs::Windows,
             "actions-runner-win-x64-2.330.0.zip",
             "abc",
         )
         .unwrap();
-        assert_that!(script, contains_substring("& .\\run.cmd --jitconfig 'abc'"));
-        assert_that!(script, ends_with("}\n\n"));
+        assert_that!(
+            start.input,
+            contains_substring("& .\\run.cmd --jitconfig 'abc'")
+        );
+        assert_that!(start.input, ends_with("}\n\n"));
+        assert!(!start.stoppable);
+    }
+
+    /// The supervisor travels inside single quotes, so it may contain none.
+    #[test]
+    fn supervisor_contains_no_single_quote() {
+        assert!(!SUPERVISOR.contains('\''));
     }
 
     /// Values that could break out of the script's quotes are refused.
     #[test]
-    fn start_script_refuses_unsafe_values() {
+    fn runner_start_refuses_unsafe_values() {
         assert_that!(
-            start_script(GuestOs::Linux, "x'; rm -rf ~; '", "abc"),
+            runner_start(GuestOs::Linux, "x'; rm -rf ~; '", "abc"),
             err(matches_pattern!(GuestError::PackageName(_)))
         );
         assert_that!(
-            start_script(GuestOs::Linux, "../x.tar.gz", "abc"),
+            runner_start(GuestOs::Linux, "../x.tar.gz", "abc"),
             err(matches_pattern!(GuestError::PackageName(_)))
         );
         assert_that!(
-            start_script(GuestOs::MacOs, "x.tar.gz", "abc'"),
+            runner_start(GuestOs::MacOs, "x.tar.gz", "abc'"),
             err(matches_pattern!(GuestError::JitConfig))
         );
+    }
+
+    /// Starts the supervisor for `os` in `directory` with a runner package whose `run.sh` is
+    /// `run_sh`, and writes the config to its input, which stays open.
+    ///
+    /// The supervisor finds the guest user's login shell in `login-shell` in `directory`.
+    #[cfg(unix)]
+    fn start_supervisor(
+        directory: &std::path::Path,
+        os: GuestOs,
+        run_sh: &str,
+    ) -> std::process::Child {
+        use std::io::Write as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::process::{Command, Stdio};
+
+        let package = directory.join("package");
+        std::fs::create_dir(&package).unwrap();
+        let wrapper = package.join("run.sh");
+        std::fs::write(&wrapper, run_sh).unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let status = Command::new("tar")
+            .args(["-czf", "runner.tar.gz", "-C", "package", "run.sh"])
+            .current_dir(directory)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let start = runner_start(os, "runner.tar.gz", "abc+/=").unwrap();
+        let mut child = Command::new("sh")
+            .args(["-c", &start.command])
+            .current_dir(directory)
+            .env("SHELL", directory.join("login-shell"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(start.input.as_bytes())
+            .unwrap();
+        child
+    }
+
+    /// Waits for `child` to exit, failing the test when it does not within ten seconds.
+    #[cfg(unix)]
+    fn exit_status(child: &mut std::process::Child) -> std::process::ExitStatus {
+        use std::time::{Duration, Instant};
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                return status;
+            }
+            if Instant::now() > deadline {
+                child.kill().unwrap();
+                panic!("the supervisor did not exit");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// A runner that ends by itself ends the supervisor with its status, although the input
+    /// stays open.
+    #[cfg(unix)]
+    #[test]
+    fn supervisor_exits_with_the_wrapper() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut child = start_supervisor(directory.path(), GuestOs::Linux, "#!/bin/sh\nexit 3\n");
+
+        assert_that!(exit_status(&mut child).code(), some(eq(3)));
+    }
+
+    /// The end of the input reaches a job's process as the interrupt the upstream wrapper
+    /// forwards to its runner's process group, so the runner ends its job.
+    #[cfg(unix)]
+    #[test]
+    fn supervisor_stops_the_runner_at_the_end_of_input() {
+        // The wrapper as upstream's `run.sh` runs with `RUNNER_MANUALLY_TRAP_SIG`: it forwards
+        // a TERM as an interrupt to the process group of its runner, which here records that
+        // it was interrupted.
+        let run_sh = indoc::indoc! {r#"
+            #!/bin/bash
+            set -m
+            trap 'kill -INT -$PID' INT TERM
+            sh -c 'trap "touch interrupted; exit 1" INT; touch started; while :; do sleep 0.05; done' &
+            PID=$!
+            wait $PID
+            trap - INT TERM
+            wait $PID
+            exit $?
+        "#};
+        let directory = tempfile::tempdir().unwrap();
+        let mut child = start_supervisor(directory.path(), GuestOs::Linux, run_sh);
+        let runner = directory.path().join("actions-runner");
+        while !runner.join("started").exists() {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "the supervisor exited early"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        drop(child.stdin.take());
+
+        assert_that!(exit_status(&mut child).code(), some(eq(1)));
+        assert!(runner.join("interrupted").exists());
     }
 
     /// Runs `script` with `sh` in `directory` and returns what it prints, failing the test
@@ -223,36 +400,23 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
 
         let directory = tempfile::tempdir().unwrap();
-        let executable = |path: &std::path::Path, contents: &str| {
-            std::fs::write(path, contents).unwrap();
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        };
-        // A package whose wrapper records its arguments.
-        let package = directory.path().join("package");
-        std::fs::create_dir(&package).unwrap();
-        executable(
-            &package.join("run.sh"),
-            "#!/bin/sh\nprintf '%s' \"$*\" > ran\n",
-        );
-        let status = std::process::Command::new("tar")
-            .args(["-czf", "runner.tar.gz", "-C", "package", "run.sh"])
-            .current_dir(directory.path())
-            .status()
-            .unwrap();
-        assert!(status.success());
         // A shell that records its first option, leaves the directory as a profile may, and
         // runs the rest with `sh`.
         let shell = directory.path().join("login-shell");
-        executable(
+        std::fs::write(
             &shell,
             "#!/bin/sh\nprintf '%s' \"$1\" > login\nshift\ncd /\nexec /bin/sh \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A wrapper that records its arguments.
+        let mut child = start_supervisor(
+            directory.path(),
+            GuestOs::MacOs,
+            "#!/bin/sh\nprintf '%s' \"$*\" > ran\n",
         );
 
-        let script = start_script(GuestOs::MacOs, "runner.tar.gz", "abc+/=").unwrap();
-        run_sh(
-            &format!("SHELL='{}'\n{script}", shell.display()),
-            directory.path(),
-        );
+        assert_that!(exit_status(&mut child).code(), some(eq(0)));
         let runner = directory.path().join("actions-runner");
         assert_eq!(std::fs::read_to_string(runner.join("login")).unwrap(), "-l");
         assert_eq!(
