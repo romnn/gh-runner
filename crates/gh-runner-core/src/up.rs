@@ -14,7 +14,7 @@ use crate::provider::BoxFuture;
 use crate::ps;
 use crate::records::{self, Records, RecordsError};
 use crate::report::Reporter;
-use crate::runner::{self, Context, Event, Providers, Question, QuestionKind, VmDeletion};
+use crate::runner::{self, Context, Event, Providers, Question, QuestionKind, Stop, VmDeletion};
 use crate::scope::{Counted, Held, Next, STALE_LISTING, Scope};
 use crate::selection::{Selection, SelectionError, Serving};
 use crate::ssh::{Ssh, SshError};
@@ -202,7 +202,7 @@ pub async fn up(
 ) -> Result<(), UpError> {
     // Listening comes before the token lookup, so an interrupt drops the lookup, which kills
     // `gh`.
-    let shutdown = watch::Sender::new(false);
+    let shutdown = watch::Sender::new(Stop::None);
     watch_signals(shutdown.clone())?;
     reporter.publish(Status {
         stage: Stage::Starting,
@@ -241,7 +241,7 @@ async fn run(
     providers: Providers,
     token: String,
     reporter: Arc<Reporter>,
-    shutdown: &watch::Sender<bool>,
+    shutdown: &watch::Sender<Stop>,
     data_directory: &Path,
     #[cfg(unix)] runtime_directory: &Path,
 ) -> Result<(), UpError> {
@@ -312,7 +312,7 @@ async fn run(
     )
     .await;
     let stopped = if let Some(listing) = listing
-        && !*shutdown.borrow()
+        && *shutdown.borrow() == Stop::None
     {
         let Serving { kinds, pinned } = context.selection.serve(&listing, &context.reporter)?;
         let mut scope = Scope::new(kinds, pinned, &context.reporter, Instant::now());
@@ -378,7 +378,7 @@ fn report_leftovers(
 /// VM is gone; `up` then reports what is recorded.
 async fn clean_up_at_start(
     context: &Context,
-    shutdown: &watch::Sender<bool>,
+    shutdown: &watch::Sender<Stop>,
 ) -> ControlFlow<Result<(), UpError>, Vec<String>> {
     let mut pending = Vec::new();
     let cleanup = tokio::time::timeout(
@@ -480,7 +480,7 @@ struct Stopped {
 /// ends within [`FINAL_CLEANUP_BUDGET`], once nothing is left to try.
 async fn clean_up_from_stop(
     context: &Context,
-    shutdown: &watch::Sender<bool>,
+    shutdown: &watch::Sender<Stop>,
     admission: impl Future<Output = Result<(), UpError>>,
 ) -> Stopped {
     // The loop of each registration `up` deletes, by the name of its runner
@@ -653,7 +653,7 @@ async fn finish(reading: &mut Option<Reading<'_>>) -> JobsRead {
 async fn discover(
     context: Arc<Context>,
     events: mpsc::UnboundedSender<Event>,
-    mut shutdown: watch::Receiver<bool>,
+    mut shutdown: watch::Receiver<Stop>,
 ) {
     let mut failing = false;
     loop {
@@ -693,7 +693,7 @@ async fn discover(
 /// shutdown has stopped it.
 async fn admit_until_shutdown(
     context: &Arc<Context>,
-    shutdown: &watch::Sender<bool>,
+    shutdown: &watch::Sender<Stop>,
     scope: Scope<'_>,
 ) -> Result<(), UpError> {
     let (events_sender, events) = mpsc::unbounded_channel();
@@ -835,7 +835,7 @@ impl Runners<'_> {
 /// What the admission loop keeps while it serves, besides the channels it waits on.
 struct Admitter<'a> {
     runners: Runners<'a>,
-    shutdown: &'a watch::Sender<bool>,
+    shutdown: &'a watch::Sender<Stop>,
     events: mpsc::UnboundedSender<Event>,
     scope: Scope<'a>,
     /// The runners' questions, each answered by the first read of its repository that starts
@@ -850,7 +850,7 @@ struct Admitter<'a> {
 impl<'a> Admitter<'a> {
     fn new(
         context: &'a Arc<Context>,
-        shutdown: &'a watch::Sender<bool>,
+        shutdown: &'a watch::Sender<Stop>,
         events: mpsc::UnboundedSender<Event>,
         scope: Scope<'a>,
     ) -> Self {
@@ -963,14 +963,22 @@ impl<'a> Admitter<'a> {
         }
     }
 
-    /// Ends admission: reports `reason` when the safety rule stopped `up`, sets `shutdown`,
+    /// Ends admission: raises `shutdown`, reports `reason` when the safety rule stopped `up`,
     /// and returns the runners alone for the drain, which can then admit or confirm none.
+    ///
+    /// A stop for the safety rule is raised before anything is printed, so no runner starts
+    /// letting its job end in the meantime.
     fn drain(self, reason: &Result<(), UpError>) -> Runners<'a> {
         let context = self.runners.context;
+        let stop = if reason.is_err() {
+            Stop::Safety
+        } else {
+            Stop::Interrupt
+        };
+        runner::raise(self.shutdown, stop);
         if let Err(err) = reason {
             context.reporter.eprint(err.to_string());
         }
-        self.shutdown.send_replace(true);
         context.reporter.print(
             "stopping: deleting every VM and runner registration; a second Ctrl-C exits at once",
         );
@@ -1165,17 +1173,18 @@ fn answer(reply: oneshot::Sender<bool>, value: bool) {
     reply.send(value).ok();
 }
 
-/// Sets `shutdown` on the first SIGINT or SIGTERM, and exits the process on the second.
+/// Raises `shutdown` to an interrupt on the first SIGINT or SIGTERM, and exits the process on
+/// the second.
 ///
 /// Interrupts count by their order alone, not by the flag, which a stop for the safety rule
 /// sets too, so the operator's first interrupt after such a stop does not exit.
 /// The exit writes nothing first, as an output that takes nothing must not keep the process
 /// from exiting; the message of the first stop says what a second interrupt does.
-fn watch_signals(shutdown: watch::Sender<bool>) -> Result<(), UpError> {
+fn watch_signals(shutdown: watch::Sender<Stop>) -> Result<(), UpError> {
     let mut signals = Signals::new().map_err(UpError::Signals)?;
     tokio::spawn(async move {
         signals.next().await;
-        shutdown.send_replace(true);
+        runner::raise(&shutdown, Stop::Interrupt);
         signals.next().await;
         std::process::exit(130);
     });
@@ -1241,6 +1250,7 @@ mod tests {
     };
     use crate::records::{Records, RegistrationRecord, VmRecord};
     use crate::report::{Level, Message};
+    use crate::runner::Stop;
     use crate::runner::tests::{FakeProvider, context, unused_github};
     use crate::runner::{
         Event, Question, QuestionKind, VmDeletion, resolve_registration, unix_now,
@@ -1293,7 +1303,7 @@ mod tests {
             },
         )
         .unwrap();
-        let shutdown = watch::Sender::new(false);
+        let shutdown = watch::Sender::new(Stop::None);
         let (events, _events) = mpsc::unbounded_channel();
         let now = Instant::now();
         let mut scope = Scope::new(
@@ -1361,7 +1371,7 @@ mod tests {
             directory.path(),
         ));
         let label = context.selection.config().runners[0].label.clone();
-        let shutdown = watch::Sender::new(false);
+        let shutdown = watch::Sender::new(Stop::None);
         let (events, _events) = mpsc::unbounded_channel();
         let now = Instant::now();
         let mut scope = Scope::new(
@@ -1501,7 +1511,7 @@ mod tests {
             .unwrap();
 
         // The admission ended at once after a stop.
-        let stopped = watch::Sender::new(true);
+        let stopped = watch::Sender::new(Stop::Interrupt);
         clean_up_from_stop(&context, &stopped, std::future::ready(Ok(()))).await;
 
         // The last status shows no registration left, and the VM that is.
@@ -1545,7 +1555,7 @@ mod tests {
         };
         let context = Arc::new(context(provider, unused_github(), directory.path()));
         let label = context.selection.config().runners[0].label.clone();
-        let shutdown = watch::Sender::new(false);
+        let shutdown = watch::Sender::new(Stop::None);
         let (events, received) = mpsc::unbounded_channel();
         let now = Instant::now();
         let mut scope = Scope::new(
@@ -1579,7 +1589,7 @@ mod tests {
         // Stop once the deletion hangs.
         let stop = async {
             entered.notified().await;
-            shutdown.send_replace(true);
+            shutdown.send_replace(Stop::Interrupt);
             Instant::now()
         };
         let (reason, stopped_at) = tokio::join!(admit(state, received), stop);
@@ -1630,7 +1640,7 @@ mod tests {
             unused_github(),
             directory.path(),
         ));
-        let shutdown = watch::Sender::new(false);
+        let shutdown = watch::Sender::new(Stop::None);
         let (events, _events) = mpsc::unbounded_channel();
         let scope = Scope::new(
             context.selection.kinds().collect(),
@@ -1714,7 +1724,7 @@ mod tests {
 
         // The loop holds the repository, so a complete listing that no longer shows it stops
         // `up`.
-        let shutdown = watch::Sender::new(false);
+        let shutdown = watch::Sender::new(Stop::None);
         let (events, _events) = mpsc::unbounded_channel();
         let now = Instant::now();
         let mut scope = Scope::new(
@@ -1752,7 +1762,7 @@ mod tests {
             launching_since: None,
         };
         context.records.add_vm(vm.clone()).unwrap();
-        let shutdown = watch::Sender::new(false);
+        let shutdown = watch::Sender::new(Stop::None);
         let (events, _events) = mpsc::unbounded_channel();
         let scope = Scope::new(
             context.selection.kinds().collect(),
@@ -1827,7 +1837,7 @@ mod tests {
             providers,
             "unused".to_owned(),
             Arc::clone(&reporter),
-            &watch::Sender::new(false),
+            &watch::Sender::new(Stop::None),
             data.path(),
             runtime.path(),
         )
@@ -1860,7 +1870,7 @@ mod tests {
         let existing = Arc::clone(&provider.existing);
         let context = Arc::new(context(provider, unused_github(), directory.path()));
         let label = context.selection.config().runners[0].label.clone();
-        let shutdown = watch::Sender::new(false);
+        let shutdown = watch::Sender::new(Stop::None);
         let (events, received) = mpsc::unbounded_channel();
         let now = Instant::now();
         let mut scope = Scope::new(
@@ -1884,7 +1894,7 @@ mod tests {
         // Stop once the launch has created the VM and hangs.
         let stop = async {
             entered.notified().await;
-            shutdown.send_replace(true);
+            shutdown.send_replace(Stop::Interrupt);
             Instant::now()
         };
         let admission = async {
@@ -1917,7 +1927,7 @@ mod tests {
         };
         let destroyed = Arc::clone(&provider.destroyed);
         let context = Arc::new(context(provider, unused_github(), directory.path()));
-        let shutdown = watch::Sender::new(false);
+        let shutdown = watch::Sender::new(Stop::None);
         let (events, received) = mpsc::unbounded_channel();
         let mut state = Admitter::new(&context, &shutdown, events.clone(), scope_of_o_r(&context));
         // A runner starts, finds no capacity, and its VM deletion then fails.
@@ -1949,7 +1959,7 @@ mod tests {
             directory.path(),
         ));
         let label = context.selection.config().runners[0].label.clone();
-        let shutdown = watch::Sender::new(false);
+        let shutdown = watch::Sender::new(Stop::None);
         let (events, _events) = mpsc::unbounded_channel();
         let now = Instant::now();
         let mut scope = Scope::new(
@@ -2060,7 +2070,7 @@ mod tests {
         let api = test_server::start(respond).await;
         let github = GitHub::with_api(&api, "token".to_owned()).unwrap();
         let context = Arc::new(context(FakeProvider::default(), github, directory.path()));
-        let shutdown = watch::Sender::new(false);
+        let shutdown = watch::Sender::new(Stop::None);
         let (events, received) = mpsc::unbounded_channel();
         let mut state = Admitter::new(&context, &shutdown, events, scope_of_o_r(&context));
         // A runner starts, finds no capacity, and deletes its VM, then its registration.
@@ -2074,7 +2084,7 @@ mod tests {
         // Stop once the runner's own deletion of its registration waits for GitHub.
         let stop = async {
             asked.notified().await;
-            shutdown.send_replace(true);
+            shutdown.send_replace(Stop::Interrupt);
         };
         let cleanup = clean_up_from_stop(&context, &shutdown, admit(state, received));
         let cleaned = tokio::time::timeout(Duration::from_secs(10), async {
@@ -2123,7 +2133,7 @@ mod tests {
                 public_consent: false,
             })
             .unwrap();
-        let shutdown = watch::Sender::new(false);
+        let shutdown = watch::Sender::new(Stop::None);
         let (events, received) = mpsc::unbounded_channel();
         let mut state = Admitter::new(&context, &shutdown, events.clone(), scope_of_o_r(&context));
         // A runner of `o/r` starts, finds no capacity, and its VM deletion hangs.
@@ -2190,7 +2200,7 @@ mod tests {
         }
 
         // The cleanup after a stop whose admission ended at once
-        let stopped = watch::Sender::new(true);
+        let stopped = watch::Sender::new(Stop::Interrupt);
         let busy_deleted = async {
             let waited = REGISTRATION_RETRY_INTERVAL + Duration::from_secs(5);
             tokio::time::timeout(waited, async {
@@ -2239,7 +2249,7 @@ mod tests {
         let record = launching_vm("gh-runner-cut");
         context.records.add_vm(record.clone()).unwrap();
 
-        let cleaned = clean_up_at_start(&context, &watch::Sender::new(false)).await;
+        let cleaned = clean_up_at_start(&context, &watch::Sender::new(Stop::None)).await;
 
         assert_that!(
             cleaned,
@@ -2274,10 +2284,10 @@ mod tests {
     async fn an_interrupt_ends_the_startup_cleanup() {
         let directory = tempfile::tempdir().unwrap();
         let (context, entered) = hung_deletion(directory.path());
-        let shutdown = watch::Sender::new(false);
+        let shutdown = watch::Sender::new(Stop::None);
         let interrupt = async {
             entered.notified().await;
-            shutdown.send_replace(true);
+            shutdown.send_replace(Stop::Interrupt);
         };
 
         let started = Instant::now();
@@ -2304,7 +2314,7 @@ mod tests {
         let (context, _entered) = hung_deletion(directory.path());
 
         let started = Instant::now();
-        let cleaned = clean_up_at_start(&context, &watch::Sender::new(false)).await;
+        let cleaned = clean_up_at_start(&context, &watch::Sender::new(Stop::None)).await;
 
         assert_eq!(started.elapsed(), STARTUP_CLEANUP_BUDGET);
         assert_that!(
@@ -2354,7 +2364,7 @@ mod tests {
         }
 
         let started = Instant::now();
-        let cleaned = clean_up_at_start(&context, &watch::Sender::new(false)).await;
+        let cleaned = clean_up_at_start(&context, &watch::Sender::new(Stop::None)).await;
 
         assert_eq!(started.elapsed(), STARTUP_CLEANUP_BUDGET);
         assert_that!(
@@ -2394,7 +2404,11 @@ mod tests {
                 .build()
                 .unwrap()
                 .block_on(async {
-                    let shutdown = watch::Sender::new(stopped);
+                    let shutdown = watch::Sender::new(if stopped {
+                        crate::runner::Stop::Safety
+                    } else {
+                        crate::runner::Stop::None
+                    });
                     let mut stopping = shutdown.subscribe();
                     crate::up::watch_signals(shutdown).unwrap();
                     std::fs::write(directory.join("ready"), "").unwrap();
@@ -2590,7 +2604,7 @@ mod tests {
             now,
         );
         assert!(scope.apply(&listing(&[(1, "o/r")]), &[], now).unwrap());
-        let shutdown = watch::Sender::new(false);
+        let shutdown = watch::Sender::new(Stop::None);
         let (events, mut received) = mpsc::unbounded_channel();
         let mut state = Admitter::new(context, &shutdown, events.clone(), scope);
         let ids = reserve(&mut state, jobs);
@@ -2740,7 +2754,7 @@ mod tests {
             unused_github(),
             directory.path(),
         ));
-        let shutdown = watch::Sender::new(false);
+        let shutdown = watch::Sender::new(Stop::None);
         let (events, _events) = mpsc::unbounded_channel();
         let mut state = Admitter::new(&context, &shutdown, events, scope_of_o_r(&context));
         let [id] = reserve(&mut state, 1).try_into().unwrap();
@@ -2784,7 +2798,7 @@ mod tests {
             unused_github(),
             directory.path(),
         ));
-        let shutdown = watch::Sender::new(false);
+        let shutdown = watch::Sender::new(Stop::None);
         let (events, _events) = mpsc::unbounded_channel();
         let mut state = Admitter::new(&context, &shutdown, events, scope_of_o_r(&context));
         // Runner `idle` waits for a job, and `booted` asks to register after it asked to
@@ -2832,7 +2846,7 @@ mod tests {
             unused_github(),
             directory.path(),
         ));
-        let shutdown = watch::Sender::new(false);
+        let shutdown = watch::Sender::new(Stop::None);
         let (events, _events) = mpsc::unbounded_channel();
         let mut state = Admitter::new(&context, &shutdown, events, scope_of_o_r(&context));
         let [id] = reserve(&mut state, 1).try_into().unwrap();

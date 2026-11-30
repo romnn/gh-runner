@@ -1,12 +1,13 @@
 //! SSH into guests through the system's `ssh` and `scp`, with gh-runner's own key.
 
+use crate::guest::RunnerStart;
 use crate::provider::{GuestOs, Vm};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::process::{Child, Command};
+use tokio::process::{Child, ChildStdin, Command};
 
 /// The file that makes `ssh` forget host keys: guests are new on every launch, so their
 /// keys are neither checked nor kept.
@@ -48,6 +49,15 @@ pub enum SshError {
         /// What it printed to standard error.
         stderr: String,
     },
+}
+
+/// A runner's SSH session.
+#[derive(Debug)]
+pub(crate) struct RunnerSession {
+    /// The `ssh` process, which ends when the runner does.
+    pub(crate) child: Child,
+    /// The session's open input on a guest that ends its runner's job once the input ends.
+    pub(crate) input: Option<ChildStdin>,
 }
 
 /// Runs `ssh` and `scp` against guests with gh-runner's key.
@@ -210,38 +220,49 @@ impl Ssh {
         .unwrap_or(Err(SshError::TimedOut { program: "ssh" }))
     }
 
-    /// Starts `script` in the guest's shell in a session that lasts until the script ends or
-    /// the returned child is dropped, with the session's output going to `log`.
+    /// Starts a runner in a session that lasts until the runner ends or the returned child is
+    /// dropped, with the session's output going to `log`.
     ///
-    /// The script travels over the session's standard input, so secrets in it never appear
+    /// The session's input carries secrets, such as the runner's config, so they never appear
     /// in a host process's arguments.
-    pub(crate) async fn start_script(
+    /// When `start` is stoppable, the input stays open in the returned session, and dropping
+    /// it asks the runner to end its job.
+    pub(crate) async fn start_runner(
         &self,
         vm: &Vm,
-        script: &str,
+        start: &RunnerStart,
         log: std::fs::File,
-    ) -> Result<Child, SshError> {
+    ) -> Result<RunnerSession, SshError> {
         let spawn_error = |source| SshError::Spawn {
             program: "ssh",
             source,
         };
         let log_copy = log.try_clone().map_err(spawn_error)?;
-        let mut command = self.ssh(vm, shell(vm.os));
+        let mut command = self.ssh(vm, &start.command);
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::from(log))
             .stderr(Stdio::from(log_copy));
         let mut child = command.spawn().map_err(spawn_error)?;
-        if let Some(mut stdin) = child.stdin.take() {
-            // Dropping stdin afterwards sends the end of input the shell waits for.
+        let mut input = child.stdin.take();
+        if let Some(stdin) = &mut input {
             stdin
-                .write_all(script.as_bytes())
+                .write_all(start.input.as_bytes())
                 .await
                 .map_err(spawn_error)?;
         }
-        Ok(child)
+        Ok(RunnerSession {
+            child,
+            // Dropping the input sends the end of input that the guest waits for.
+            input: input.filter(|_| start.stoppable),
+        })
     }
 
+    /// Returns an `ssh` command that runs `remote_command` in the guest.
+    ///
+    /// It runs in a process group of its own: a terminal's Ctrl-C reaches its whole foreground
+    /// process group, and the session that runs a runner must outlive it, so the runner can
+    /// end its job before gh-runner deletes the VM.
     fn ssh(&self, vm: &Vm, remote_command: &str) -> Command {
         let mut command = Command::new("ssh");
         command
@@ -250,6 +271,8 @@ impl Ssh {
             .arg(format!("{}@{}", user(vm.os), vm.address))
             .arg(remote_command)
             .kill_on_drop(true);
+        #[cfg(unix)]
+        command.process_group(0);
         command
     }
 
@@ -286,7 +309,7 @@ impl Ssh {
 }
 
 /// Returns the remote command that runs a script read from standard input.
-fn shell(os: GuestOs) -> &'static str {
+pub(crate) fn shell(os: GuestOs) -> &'static str {
     match os {
         GuestOs::Linux | GuestOs::MacOs => "sh -s",
         GuestOs::Windows => "powershell -NoProfile -NonInteractive -Command -",
