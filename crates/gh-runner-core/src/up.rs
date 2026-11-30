@@ -649,6 +649,23 @@ struct Reading<'a> {
     read: BoxFuture<'a, JobsRead>,
 }
 
+/// Returns whether a demand read met a rate-limit backoff in its `jobs`, its `row` or its
+/// `runners`, the latter also when GitHub throttled that read itself.
+fn met_backoff(
+    jobs: &Result<Vec<Job>, GitHubError>,
+    row: Option<&Result<ListedRepository, GitHubError>>,
+    runners: Option<&Result<Vec<ListedRunner>, GitHubError>>,
+) -> bool {
+    matches!(jobs, Err(GitHubError::DemandBackoff))
+        || matches!(row, Some(Err(GitHubError::DemandBackoff)))
+        || matches!(
+            runners,
+            Some(Err(
+                GitHubError::DemandBackoff | GitHubError::RateLimited { .. }
+            ))
+        )
+}
+
 /// Returns the labels of other machines' idle runners in `runners`, a repository's runner
 /// list, if it was read.
 ///
@@ -1102,14 +1119,7 @@ impl<'a> Admitter<'a> {
             self.scope
                 .check(std::slice::from_ref(row), false, &self.held())?;
         }
-        if matches!(jobs, Err(GitHubError::DemandBackoff))
-            || matches!(row, Some(Err(GitHubError::DemandBackoff)))
-            || matches!(
-                runners,
-                Some(Err(
-                    GitHubError::DemandBackoff | GitHubError::RateLimited { .. }
-                ))
-            )
+        if met_backoff(&jobs, row.as_ref(), runners.as_ref())
             || self.runners.context.github.backing_off()
         {
             self.scope.finish_read(repository, cache);
