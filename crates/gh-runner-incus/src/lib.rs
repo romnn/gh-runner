@@ -79,6 +79,12 @@ pub enum IncusError {
     /// the server went on.
     #[error("incus is still creating the instance")]
     Creating,
+    /// No storage pool of that name exists.
+    #[error("incus has no storage pool {name}")]
+    NoPool {
+        /// The pool's name.
+        name: String,
+    },
     /// The instance vanished after it was created.
     #[error("instance {name} disappeared")]
     Missing {
@@ -151,6 +157,29 @@ impl Provider for Incus {
             }
         })
     }
+}
+
+/// Returns the driver of the storage pool `pool`, or of the default profile's root disk when
+/// `pool` is `None`: the pool incus creates the VMs' disks in.
+///
+/// # Errors
+///
+/// Returns the error of an `incus` command that fails, or of output it cannot read.
+pub async fn pool_driver(pool: Option<&str>) -> Result<String, IncusError> {
+    let pool = match pool {
+        Some(pool) => pool.to_owned(),
+        None => read(&["profile", "device", "get", "default", "root", "pool"])
+            .await?
+            .trim()
+            .to_owned(),
+    };
+    let command = ["storage", "list", "--format", "json"];
+    let pools: Vec<Pool> = parse(&command, &read(&command).await?)?;
+    pools
+        .into_iter()
+        .find(|listed| listed.name == pool)
+        .map(|listed| listed.driver)
+        .ok_or(IncusError::NoPool { name: pool })
 }
 
 async fn launch(vm: &VmSpec) -> Result<Vm, IncusError> {
@@ -300,6 +329,13 @@ fn parse<T: serde::de::DeserializeOwned>(command: &[&str], json: &str) -> Result
         command: command.join(" "),
         source,
     })
+}
+
+/// A storage pool as `incus storage list --format json` describes it.
+#[derive(Debug, Deserialize)]
+struct Pool {
+    name: String,
+    driver: String,
 }
 
 /// An instance as `incus list --format json` describes it.
