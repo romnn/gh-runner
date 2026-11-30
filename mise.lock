@@ -189,6 +189,29 @@ checksum = "sha256:354e528901ec9be93de7749ad4b4d94da2e743dd049e9612abf8e3614d6d6
 url = "https://github.com/romnn/cooldown/releases/download/v0.0.33/cooldown_0.0.33_windows_amd64.zip"
 url_api = "https://api.github.com/repos/romnn/cooldown/releases/assets/794217583"
 
+[[tools."github:romnn/illumine"]]
+version = "0.1.1"
+backend = "github:romnn/illumine"
+specifiers = ["latest"]
+
+[tools."github:romnn/illumine"."platforms.linux-x64"]
+checksum = "sha256:1efd505610a8c1360f418894c609b087a9564e8a5b8395b72671dde504161ee8"
+checksum_source = "mise-versions"
+url = "https://github.com/romnn/illumine/releases/download/v0.1.1/illumine_0.1.1_linux_amd64.tar.gz"
+url_api = "https://api.github.com/repos/romnn/illumine/releases/assets/809600680"
+
+[tools."github:romnn/illumine"."platforms.macos-arm64"]
+checksum = "sha256:42cc37abb6f79620d899ae0648525fc1c4d4f0462e39f32a9f8a16eda362eeb7"
+checksum_source = "mise-versions"
+url = "https://github.com/romnn/illumine/releases/download/v0.1.1/illumine_0.1.1_darwin_arm64.tar.gz"
+url_api = "https://api.github.com/repos/romnn/illumine/releases/assets/809600773"
+
+[tools."github:romnn/illumine"."platforms.windows-x64"]
+checksum = "sha256:035303e08a1aa71e99154f8feb38f2a3b4c0c9843d845eeca9bdf19b85dea895"
+checksum_source = "mise-versions"
+url = "https://github.com/romnn/illumine/releases/download/v0.1.1/illumine_0.1.1_windows_amd64.zip"
+url_api = "https://api.github.com/repos/romnn/illumine/releases/assets/809600676"
+
 [[tools."github:rust-cross/cargo-zigbuild"]]
 version = "0.24.1"
 backend = "github:rust-cross/cargo-zigbuild"
@@ -211,6 +234,46 @@ checksum = "sha256:7f660482f8dada6dfcd495bfc52a4c4f0cf6b2e01ac9740811855a1de7c4f
 checksum_source = "mise-versions"
 url = "https://github.com/rust-cross/cargo-zigbuild/releases/download/v0.24.1/cargo-zigbuild-x86_64-pc-windows-msvc.zip"
 url_api = "https://api.github.com/repos/rust-cross/cargo-zigbuild/releases/assets/709674833"
+
+[[tools.go]]
+version = "1.27.4"
+backend = "core:go"
+specifiers = ["latest"]
+
+[tools.go."platforms.linux-x64"]
+checksum = "sha256:7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840"
+url = "https://dl.google.com/go/go1.27.4.linux-amd64.tar.gz"
+
+[tools.go."platforms.macos-arm64"]
+checksum = "sha256:91a44a2b8a716600ad94a4f143e156116620db8828086a6e3602291be9bd0bb4"
+url = "https://dl.google.com/go/go1.27.4.darwin-arm64.tar.gz"
+
+[tools.go."platforms.windows-x64"]
+checksum = "sha256:178ab98950ac69ab25069307dc6ade79f3816e414cce95b4da166a115cde1e7e"
+url = "https://dl.google.com/go/go1.27.4.windows-amd64.zip"
+
+[[tools.hugo]]
+version = "0.170.1"
+backend = "aqua:gohugoio/hugo"
+specifiers = ["latest"]
+
+[tools.hugo."platforms.linux-x64"]
+checksum = "sha256:841a5462853aefc9942e4de1e8a5d75584b6a5181941e6ad3f1d745190e03cd8"
+checksum_source = "mise-versions"
+url = "https://github.com/gohugoio/hugo/releases/download/v0.170.1/hugo_0.170.1_linux-amd64.tar.gz"
+url_api = "https://api.github.com/repos/gohugoio/hugo/releases/assets/759871396"
+
+[tools.hugo."platforms.macos-arm64"]
+checksum = "sha256:f7672f5e47f13c488ecd9ae96450ed9d2044629d60fe23570312e896c1918d73"
+checksum_source = "mise-versions"
+url = "https://github.com/gohugoio/hugo/releases/download/v0.170.1/hugo_0.170.1_darwin-universal.pkg"
+url_api = "https://api.github.com/repos/gohugoio/hugo/releases/assets/759871553"
+
+[tools.hugo."platforms.windows-x64"]
+checksum = "sha256:e4a8bec642b5d18f451452fafb318bbb6b7f09e5208f3dca76a204c888c9e072"
+checksum_source = "mise-versions"
+url = "https://github.com/gohugoio/hugo/releases/download/v0.170.1/hugo_0.170.1_windows-amd64.zip"
+url_api = "https://api.github.com/repos/gohugoio/hugo/releases/assets/759871573"
 
 [[tools.shellcheck]]
 version = "0.11.0"

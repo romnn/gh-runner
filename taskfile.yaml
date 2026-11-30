@@ -176,13 +176,48 @@ tasks:
               vars: { GORELEASER_ARGS: "release --clean" }
 
     clean:
-        desc: "remove all build output: the cargo workspace and goreleaser's dist"
+        desc: "remove all build output: the cargo workspace, goreleaser's dist and the docs site"
         dir: "{{.ROOT_DIR}}"
         cmds:
             - cargo clean {{.CLI_ARGS}}
             # The `dist` directory `.goreleaser.yaml` names.
             - rm -rf goreleaser-dist
+            - rm -rf docs/public docs/resources docs/.hugo_build.lock
             - task: clean:build
+
+    # Hugo leaves code blocks plain; illumine highlights them in the built pages.
+    # Both steps work on the same directory, so the task takes no Hugo arguments that could move
+    # Hugo's output; a deployment sets the site's address with `task docs:build BASE_URL=…`.
+    docs:build:
+        desc: "build the static documentation site into docs/public"
+        dir: docs
+        cmds:
+            - hugo --minify --gc --destination public{{with .BASE_URL}} --baseURL {{shellQuote .}}{{end}}
+            - illumine build public
+
+    # Hugo serves on 1313 and illumine highlights its pages on the way through at 1314, so links point
+    # there; the browser still reaches Hugo's own port for live reload.
+    # The preview renders to memory, so a `docs:build` or `clean` of docs/public cannot pull its files
+    # out from under it.
+    # Both run side by side as dependencies, and Ctrl-C stops both.
+    docs:serve:
+        desc: "serve the documentation website with hot reload at http://localhost:1314/gh-runner/"
+        aliases: [docs]
+        deps: [docs:serve:hugo, docs:serve:highlight]
+
+    docs:serve:hugo:
+        internal: true
+        dir: docs
+        cmds:
+            - >-
+              hugo server --disableFastRender --renderToMemory
+              --port 1313 --baseURL http://localhost:1314/gh-runner/ --appendPort=false
+              --liveReloadPort 1313
+
+    docs:serve:highlight:
+        internal: true
+        cmds:
+            - illumine serve --upstream http://127.0.0.1:1313 --listen 127.0.0.1:1314
 
     clean:build:
         desc: "remove zigbuild/cc probe garbage object files"
