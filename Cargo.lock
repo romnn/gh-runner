@@ -862,6 +862,7 @@ name = "gh-runner-incus"
 version = "0.1.0"
 dependencies = [
  "gh-runner-core",
+ "rustix",
  "serde",
  "serde_json",
  "thiserror",

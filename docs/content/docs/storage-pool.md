@@ -24,6 +24,15 @@ On a machine with an NVMe disk, one `ubuntu22` launch took about 5 minutes befor
 and two at once about 15 minutes each, as they share the disk. Each running job also takes the
 image's full size on disk. `gh-runner up` says so at startup when its pool uses `dir`.
 
+While it creates the disk, incus first unpacks the image in its image store,
+`/var/lib/incus/images`, and then converts it into the pool, so a launch briefly writes the image
+twice: about 130 GiB for `win25`. So that launches do not fill the disk, `gh-runner up` creates one
+VM at a time in a `dir` pool, and starts a launch only while the filesystems of the pool and the
+image store each have room for two copies of the image and 10 GiB more. A launch that does not fit
+says why and is retried on a later poll, while its job waits. The room needed is an estimate from
+the size of the image's archive, and a running job's own writes, other programs, or a second
+`gh-runner up` can still fill the disk.
+
 ## A copy-on-write pool clones it
 
 The `btrfs` and `zfs` drivers unpack an image once per pool, the first time a VM is launched from
