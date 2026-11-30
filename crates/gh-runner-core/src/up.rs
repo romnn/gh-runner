@@ -1104,7 +1104,12 @@ impl<'a> Admitter<'a> {
         }
         if matches!(jobs, Err(GitHubError::DemandBackoff))
             || matches!(row, Some(Err(GitHubError::DemandBackoff)))
-            || matches!(runners, Some(Err(GitHubError::DemandBackoff)))
+            || matches!(
+                runners,
+                Some(Err(
+                    GitHubError::DemandBackoff | GitHubError::RateLimited { .. }
+                ))
+            )
             || self.runners.context.github.backing_off()
         {
             self.scope.finish_read(repository, cache);
@@ -2695,9 +2700,10 @@ mod tests {
         .expect("the runners did not get their answers")
     }
 
-    /// A read of a repository whose runner waits to register reads the repository last, and
-    /// the runner it confirms sends its registration request right after the read, without
-    /// any request of its own before it.
+    /// A read of a repository whose runner waits to register reads its runners, when other
+    /// machines' runners may hold it back, and the repository last, and the runner it confirms
+    /// sends its registration request right after the read, without any request of its own
+    /// before it.
     #[tokio::test]
     async fn a_confirmed_runner_sends_its_registration_next() {
         let directory = tempfile::tempdir().unwrap();
@@ -2710,13 +2716,23 @@ mod tests {
                 match request.path.as_str() {
                     "/repos/o/r" => Some(Reply::json(200, PRIVATE_O_R)),
                     "/repos/o/r/actions/runners/generate-jitconfig" => Some(registered_reply()),
+                    path if path.starts_with("/repositories/1/actions/runners") => {
+                        Some(Reply::json(200, r#"{"runners": []}"#))
+                    }
                     _ => demand_reply(request, 1),
                 }
             }
         });
         let api = test_server::start(respond).await;
         let github = GitHub::with_api(&api, "token".to_owned()).unwrap();
-        let context = Arc::new(context(FakeProvider::default(), github, directory.path()));
+        let config = Config {
+            other_runners_grace: Some(Duration::from_secs(15)),
+            ..crate::runner::tests::config("small", 2, "2GiB")
+        };
+        let context = Arc::new(crate::runner::Context {
+            selection: crate::selection::Selection::new(config, &[], None, |_| true).unwrap(),
+            ..context(FakeProvider::default(), github, directory.path())
+        });
 
         let registered = serve_runners(&context, 1, 1, |ids, events| {
             let context = Arc::clone(&context);
@@ -2737,6 +2753,7 @@ mod tests {
                 starts_with("GET /repos/o/r/actions/runs?status="),
                 starts_with("GET /repos/o/r/actions/runs?status="),
                 starts_with("GET /repos/o/r/actions/runs/5/jobs"),
+                starts_with("GET /repositories/1/actions/runners"),
                 eq("GET /repos/o/r"),
                 eq("POST /repos/o/r/actions/runners/generate-jitconfig"),
             ]
