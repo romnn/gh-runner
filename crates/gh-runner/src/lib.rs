@@ -151,25 +151,24 @@ fn up(
         reporter.print(format!("{name}: {location}"));
     }
 
-    // The pool's name, if runners of this run launch incus VMs, to check its driver
-    let incus_pool = selection
+    let incus_runs = selection
         .kinds()
-        .any(|kind| kind.provider == ProviderKind::Incus)
-        .then(|| config.location(ProviderKind::Incus).map(str::to_owned));
+        .any(|kind| kind.provider == ProviderKind::Incus);
+    // An empty pool, like none, leaves the choice to incus.
+    let incus_pool = config
+        .location(ProviderKind::Incus)
+        .filter(|pool| !pool.is_empty())
+        .map(str::to_owned);
 
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .wrap_err("failed to start the async runtime")?;
     runtime.block_on(async {
-        // Only a hint: a pool incus cannot describe fails the first launch with its own error.
-        if let Some(pool) = incus_pool
-            && let Ok(driver) = gh_runner_incus::pool_driver(pool.as_deref()).await
-            && driver == "dir"
-        {
+        if incus_runs && gh_runner_incus::pool_copies_images(incus_pool.as_deref()).await {
             reporter.print(
                 "the incus storage pool uses the dir driver, which copies the whole image for every VM; \
-                 a copy-on-write pool clones it in seconds: https://romnn.github.io/gh-runner/docs/storage-pool/",
+                 see https://romnn.github.io/gh-runner/docs/storage-pool/ for a copy-on-write pool",
             );
         }
         let providers = Providers {

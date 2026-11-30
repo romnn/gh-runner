@@ -79,12 +79,6 @@ pub enum IncusError {
     /// the server went on.
     #[error("incus is still creating the instance")]
     Creating,
-    /// No storage pool of that name exists.
-    #[error("incus has no storage pool {name}")]
-    NoPool {
-        /// The pool's name.
-        name: String,
-    },
     /// The instance vanished after it was created.
     #[error("instance {name} disappeared")]
     Missing {
@@ -159,27 +153,25 @@ impl Provider for Incus {
     }
 }
 
-/// Returns the driver of the storage pool `pool`, or of the default profile's root disk when
-/// `pool` is `None`: the pool incus creates the VMs' disks in.
+/// Returns whether the VMs' disks go to a pool with the `dir` driver, which copies the whole
+/// image for every VM: the storage pool `pool`, or the default profile's root disk pool when
+/// `pool` is `None`, as gh-runner's images carry the `default` profile.
 ///
-/// # Errors
-///
-/// Returns the error of an `incus` command that fails, or of output it cannot read.
-pub async fn pool_driver(pool: Option<&str>) -> Result<String, IncusError> {
+/// A pool that cannot be looked up counts as not `dir`, as this only decides a hint.
+pub async fn pool_copies_images(pool: Option<&str>) -> bool {
     let pool = match pool {
         Some(pool) => pool.to_owned(),
-        None => read(&["profile", "device", "get", "default", "root", "pool"])
-            .await?
-            .trim()
-            .to_owned(),
+        None => match read(&["profile", "device", "get", "default", "root", "pool"]).await {
+            Ok(pool) => pool.trim().to_owned(),
+            Err(_) => return false,
+        },
     };
-    let command = ["storage", "list", "--format", "json"];
-    let pools: Vec<Pool> = parse(&command, &read(&command).await?)?;
-    pools
-        .into_iter()
-        .find(|listed| listed.name == pool)
-        .map(|listed| listed.driver)
-        .ok_or(IncusError::NoPool { name: pool })
+    let path = format!("/1.0/storage-pools/{pool}");
+    let command = ["query", path.as_str()];
+    read(&command)
+        .await
+        .and_then(|json| parse::<Pool>(&command, &json))
+        .is_ok_and(|pool| pool.driver == "dir")
 }
 
 async fn launch(vm: &VmSpec) -> Result<Vm, IncusError> {
@@ -331,10 +323,9 @@ fn parse<T: serde::de::DeserializeOwned>(command: &[&str], json: &str) -> Result
     })
 }
 
-/// A storage pool as `incus storage list --format json` describes it.
+/// A storage pool as incus's API describes it.
 #[derive(Debug, Deserialize)]
 struct Pool {
-    name: String,
     driver: String,
 }
 
