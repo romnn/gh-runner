@@ -58,7 +58,7 @@ mod setup {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
 
-        pub(crate) fn up(&self, stderr: Stdio) -> Child {
+        pub(crate) fn up(&self, stdout: Stdio, stderr: Stdio) -> Child {
             let path = format!(
                 "{}:{}",
                 self.bin().display(),
@@ -72,7 +72,7 @@ mod setup {
                 .env("XDG_STATE_HOME", self.path().join("state"))
                 .env_remove("GH_TOKEN")
                 .stdin(Stdio::null())
-                .stdout(Stdio::null())
+                .stdout(stdout)
                 .stderr(stderr)
                 .spawn()
                 .unwrap()
@@ -106,7 +106,7 @@ fn sigterm_during_the_token_lookup_kills_gh() {
         &format!("echo $$ > '{}'\nexec sleep 30", pid_file.display()),
     );
 
-    let mut up = setup.up(Stdio::inherit());
+    let mut up = setup.up(Stdio::null(), Stdio::inherit());
     let deadline = Instant::now() + Duration::from_secs(10);
     let gh = loop {
         if let Some(pid) = std::fs::read_to_string(&pid_file)
@@ -129,4 +129,20 @@ fn sigterm_during_the_token_lookup_kills_gh() {
         assert!(Instant::now() < deadline, "`gh` outlived `up`");
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// Output that no one reads any more, such as a closed pipe, does not panic `up`, which
+/// fails here at the token lookup as usual.
+#[test]
+fn closed_output_does_not_panic() {
+    let setup = Setup::new();
+    setup.command("gh", "exit 1");
+    let (stdout_reader, stdout) = std::io::pipe().unwrap();
+    let (stderr_reader, stderr) = std::io::pipe().unwrap();
+    drop((stdout_reader, stderr_reader));
+
+    let mut up = setup.up(stdout.into(), stderr.into());
+
+    let status = exit_status(&mut up, Duration::from_secs(10));
+    assert_eq!(status.and_then(|status| status.code()), Some(1));
 }

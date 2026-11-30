@@ -5,6 +5,7 @@ use crate::status::Status;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
+use std::io::Write as _;
 use tokio::time::Instant;
 
 /// How many of the latest messages a [`Reporter`] keeps.
@@ -117,10 +118,12 @@ impl Reporter {
             Some(vm) => format!("{vm}: {text}"),
             None => text.clone(),
         };
+        // A write that fails, as to a closed pipe or a full disk, loses only its line: a
+        // panic here would skip the cleanup of a stop.
         if level == Level::Error {
-            eprintln!("{line}");
+            writeln!(std::io::stderr(), "{line}").ok();
         } else {
-            println!("{line}");
+            writeln!(std::io::stdout(), "{line}").ok();
         }
         let mut messages = self.messages.lock();
         if messages.len() == MESSAGE_TAIL {

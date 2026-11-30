@@ -365,6 +365,7 @@ const GROUP_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs
 /// group has exited.
 #[cfg(unix)]
 fn run(mut command: Command, name: &str, github_token: bool) -> eyre::Result<()> {
+    use std::io::Write as _;
     use std::os::unix::process::CommandExt as _;
     use tokio::signal::unix::{SignalKind, signal};
 
@@ -403,8 +404,13 @@ fn run(mut command: Command, name: &str, github_token: bool) -> eyre::Result<()>
         };
         // A command the script started can outlive it, such as a build VM's tool that has
         // not stopped yet, and a second build must not start beside it.
+        // A failed write must not panic and skip the wait below.
         if kill("-0", group).await {
-            eprintln!("waiting for the commands of the {name} recipe to exit");
+            writeln!(
+                std::io::stderr(),
+                "waiting for the commands of the {name} recipe to exit"
+            )
+            .ok();
         }
         while kill("-0", group).await {
             let signal = tokio::select! {
@@ -427,6 +433,8 @@ fn run(mut command: Command, name: &str, github_token: bool) -> eyre::Result<()>
 /// `group`, and returns whether one received it; `-0` only checks that one exists.
 #[cfg(unix)]
 async fn kill(signal: &str, group: u32) -> bool {
+    use std::io::Write as _;
+
     let result = tokio::process::Command::new("kill")
         .args([signal, "--", &format!("-{group}")])
         .stderr(std::process::Stdio::null())
@@ -435,7 +443,11 @@ async fn kill(signal: &str, group: u32) -> bool {
     match result {
         Ok(status) => status.success(),
         Err(err) => {
-            eprintln!("failed to run kill {signal} -- -{group}: {err}");
+            writeln!(
+                std::io::stderr(),
+                "failed to run kill {signal} -- -{group}: {err}"
+            )
+            .ok();
             false
         }
     }
