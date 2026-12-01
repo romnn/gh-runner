@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.2.1
+
 - `gh-runner ps --watch` draws its phase glyphs from the few that every common monospace font has,
   so they line up in fonts such as SF Mono and Ubuntu Sans Mono, and shows a selected VM's row in
   the terminal's own colors reversed, which stays readable in every theme.
