@@ -592,7 +592,12 @@ impl Runner<'_> {
         }
         match context
             .github
-            .generate_jit_config(&repository.name, name, label)
+            .generate_jit_config(
+                &repository.name,
+                name,
+                label,
+                guest::work_folder(self.vm.os),
+            )
             .await
         {
             Ok(jit_config) => {
@@ -1750,8 +1755,8 @@ pub(crate) mod tests {
         )
     }
 
-    /// The registration record is on disk before GitHub sees the request, and gets the
-    /// runner's id from the answer.
+    /// The registration record is on disk before GitHub sees the request, which names the
+    /// guest's work folder, and gets the runner's id from the answer.
     #[tokio::test]
     async fn the_registration_is_saved_before_the_request() {
         let directory = tempfile::tempdir().unwrap();
@@ -1759,6 +1764,7 @@ pub(crate) mod tests {
         let respond: test_server::Respond = Arc::new(move |request| {
             assert_eq!(request.method, "POST");
             assert_that!(request.path, ends_with("/generate-jitconfig"));
+            assert_that!(request.body, contains_substring(r#""work_folder":"_work""#));
             let saved = std::fs::read_to_string(&records_file).unwrap();
             assert_that!(saved, contains_substring("gh-runner-a"));
             Some(registered_reply())

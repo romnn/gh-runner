@@ -5,6 +5,9 @@
 - `gh-runner ps --watch` draws its phase glyphs from the few that every common monospace font has,
   so they line up in fonts such as SF Mono and Ubuntu Sans Mono, and shows a selected VM's row in
   the terminal's own colors reversed, which stays readable in every theme.
+- Windows runners run their jobs in `C:\a`, as short a path as hosted runners' `D:\a`, instead of
+  below the guest user's home, so builds whose paths a hosted runner keeps within Windows' 260
+  characters, such as CMake sub-projects under MSBuild, no longer exceed them.
 
 ## v0.2.0
 

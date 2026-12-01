@@ -16,6 +16,20 @@ pub(crate) const JOB_STARTED: &str = "started";
 /// byte, so a longer id shows as too long rather than cut.
 pub(crate) const MAX_JOB_LEN: usize = 100;
 
+/// The folder where the runner checks out and builds a job's repositories, as its
+/// registration names it: relative to the runner, or absolute.
+///
+/// On Windows it is `C:\a`, the counterpart of hosted runners' `D:\a`. Below
+/// `actions-runner\_work` in the guest user's home, a path is 38 characters longer than on a
+/// hosted runner, and MSBuild cannot create a file whose path exceeds 260 characters, which a
+/// CMake sub-project of a Cargo build reaches.
+pub(crate) fn work_folder(os: GuestOs) -> &'static str {
+    match os {
+        GuestOs::Windows => r"C:\a",
+        GuestOs::Linux | GuestOs::MacOs => "_work",
+    }
+}
+
 /// A value that cannot be embedded in a guest script safely.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum GuestError {

@@ -442,7 +442,7 @@ impl GitHub {
     }
 
     /// Registers a just-in-time runner named `name` with the single label `label` in the
-    /// default runner group.
+    /// default runner group, which runs its jobs in `work_folder`.
     ///
     /// It sends the request at once, without waiting for a rate-limit backoff: the caller
     /// checks [`GitHub::backing_off`] first, so it can decide whether to send at all once a
@@ -452,12 +452,14 @@ impl GitHub {
         repository: &RepositoryName,
         name: &str,
         label: &Label,
+        work_folder: &str,
     ) -> Result<JitConfig, GitHubError> {
         let path = format!("/repos/{repository}/actions/runners/generate-jitconfig");
         let body = serde_json::json!({
             "name": name,
             "runner_group_id": 1,
             "labels": [label.as_str()],
+            "work_folder": work_folder,
         });
         let response = self
             .send(self.client._post(path.as_str(), Some(&body)))
@@ -968,6 +970,7 @@ pub(crate) mod test_server {
         /// The path with its query.
         pub(crate) path: String,
         pub(crate) if_none_match: Option<String>,
+        pub(crate) body: String,
     }
 
     /// An answer: a status, extra header lines such as `etag: "a"`, and a JSON body, or no
@@ -1039,6 +1042,7 @@ pub(crate) mod test_server {
                         method: request_line.next().unwrap().to_owned(),
                         path: request_line.next().unwrap().to_owned(),
                         if_none_match,
+                        body: String::from_utf8(request_body).unwrap(),
                     };
                     let Some(reply) = respond(&request) else {
                         return;
@@ -1343,7 +1347,7 @@ mod tests {
             .clone();
         assert!(
             github
-                .generate_jit_config(&repository, "gh-runner-a", &label)
+                .generate_jit_config(&repository, "gh-runner-a", &label, "_work")
                 .await
                 .is_err()
         );
