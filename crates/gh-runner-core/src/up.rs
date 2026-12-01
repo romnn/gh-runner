@@ -280,6 +280,7 @@ async fn run(
         logs,
         selection,
         reporter,
+        refusals: parking_lot::Mutex::default(),
     });
     context.reporter.detail(format!(
         "guest images authorize the SSH key {}",

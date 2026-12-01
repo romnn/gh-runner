@@ -15,6 +15,7 @@ use crate::selection::Selection;
 use crate::ssh::{EndRequest, RunnerSession};
 use crate::ssh::{Ssh, SshError};
 use crate::status::{Phase, age};
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::process::ExitStatus;
@@ -86,6 +87,9 @@ pub(crate) struct Context {
     pub(crate) logs: PathBuf,
     /// Where the session's status and messages go.
     pub(crate) reporter: Arc<Reporter>,
+    /// The reasons each provider gave for refusing launches since a launch on it got through,
+    /// so that launches retried for a reason already given do not repeat it.
+    pub(crate) refusals: parking_lot::Mutex<HashMap<ProviderKind, HashSet<String>>>,
 }
 
 /// A runner task's or the listing task's message to the admission loop.
@@ -287,6 +291,7 @@ pub(crate) async fn run(
     }
     match launched {
         Ok(vm) => {
+            context.refusals.lock().remove(&kind.provider);
             reporter.vm_print(&name, format!("launched at {}", vm.address));
             let runner = Runner {
                 context,
@@ -302,11 +307,19 @@ pub(crate) async fn run(
             }
         }
         Err(LaunchError::NoCapacity { reason }) => {
-            // A session event, as it holds back every launch on the provider.
-            reporter.print(format!(
-                "{name}: {} has no capacity now, as {reason}; retrying on a later poll",
-                kind.provider
-            ));
+            // A session event, as it concerns the provider rather than this VM.
+            let new = context
+                .refusals
+                .lock()
+                .entry(kind.provider)
+                .or_default()
+                .insert(reason.clone());
+            if new {
+                reporter.print(format!(
+                    "{} has no capacity now, as {reason}; launches wait until it has",
+                    kind.provider
+                ));
+            }
         }
         Err(LaunchError::Other(err)) => {
             reporter.vm_eprint(
@@ -899,6 +912,7 @@ pub(crate) enum VmDeletion {
 /// The record of an absent VM whose launch may still create it stays, so a later deletion
 /// finds the VM once it appears.
 /// A failure is left to the caller to report, which knows whether another try follows.
+/// An absent VM whose launch returned says nothing new, so only its record goes.
 pub(crate) async fn delete_vm(context: &Context, vm: &VmRecord) -> VmDeletion {
     let VmRecord {
         name,
@@ -927,7 +941,7 @@ pub(crate) async fn delete_vm(context: &Context, vm: &VmRecord) -> VmDeletion {
                 settle_secs / 3600
             ),
         ),
-        (Ok(Destroyed::Absent), None) => reporter.vm_print(name, "VM gone"),
+        (Ok(Destroyed::Absent), None) => {}
         (Ok(Destroyed::Deleted), _) => reporter.vm_print(name, "VM deleted"),
     }
     // A record that cannot be removed stays, and `up` reports it as left.
@@ -1218,14 +1232,20 @@ pub(crate) mod tests {
         pub(crate) hang_destroy: Option<Arc<tokio::sync::Notify>>,
         /// When set, `launch` creates the VM, notifies it and never returns.
         pub(crate) hang_launch: Option<Arc<tokio::sync::Notify>>,
+        /// The reasons the launches refuse with in turn, or "the test says so" when empty.
+        pub(crate) refusals: Vec<&'static str>,
     }
 
     impl Provider for FakeProvider {
         fn launch<'a>(&'a self, vm: &'a VmSpec) -> BoxFuture<'a, Result<Vm, LaunchError>> {
             // Recorded on the call, not when the future first runs, as a provider may start work
             // there.
-            self.launched.lock().push(vm.name.clone());
-            Box::pin(async {
+            let launches = {
+                let mut launched = self.launched.lock();
+                launched.push(vm.name.clone());
+                launched.len()
+            };
+            Box::pin(async move {
                 if let Some(entered) = &self.hang_launch {
                     self.existing.lock().push(vm.name.clone());
                     entered.notify_one();
@@ -1234,8 +1254,12 @@ pub(crate) mod tests {
                 if self.fail_launch {
                     return Err(LaunchError::Other("the provider lost track".into()));
                 }
+                let reason = match self.refusals.as_slice() {
+                    [] => "the test says so",
+                    refusals => refusals[(launches - 1) % refusals.len()],
+                };
                 Err(LaunchError::NoCapacity {
-                    reason: "the test says so".to_owned(),
+                    reason: reason.to_owned(),
                 })
             })
         }
@@ -1287,6 +1311,7 @@ pub(crate) mod tests {
             host: "host".to_owned(),
             logs: directory.to_owned(),
             reporter: Arc::new(Reporter::new()),
+            refusals: Mutex::default(),
         }
     }
 
@@ -1433,32 +1458,45 @@ pub(crate) mod tests {
 
     /// A launch without capacity deletes whatever the provider may have left, drops the
     /// record, reports the VM gone, which frees the reservation, and says so as an event of
-    /// the session.
+    /// the session, once for each reason, even when retried launches alternate between two.
     #[tokio::test]
     async fn no_capacity_cleans_up_and_frees_the_reservation() {
         let directory = tempfile::tempdir().unwrap();
         let destroyed = Arc::new(Mutex::new(Vec::new()));
         let provider = FakeProvider {
             destroyed: Arc::clone(&destroyed),
+            refusals: vec!["it is busy", "it is full"],
             ..FakeProvider::default()
         };
         let context = context(provider, unused_github(), directory.path());
 
-        assert!(run_runner(&context, false).await);
-        assert_that!(*destroyed.lock(), elements_are![eq("gh-runner-a")]);
+        for _ in 0..4 {
+            assert!(run_runner(&context, false).await);
+        }
+        assert_that!(destroyed.lock().len(), eq(4));
         assert_that!(context.records.vms(), is_empty());
 
-        // The refusal is a session event, about no VM, as `up` always printed it.
+        // The refusals are session events, about no VM, and the retries for the same reasons
+        // repeat nothing, not even the absent VM of the refused launch.
         let messages = context.reporter.snapshot(Instant::now()).messages;
         assert_that!(
             messages,
-            contains(matches_pattern!(Message {
-                text: eq(
-                    "gh-runner-a: incus has no capacity now, as the test says so; retrying on a later poll"
-                ),
-                vm: none(),
-                ..
-            }))
+            elements_are![
+                matches_pattern!(Message {
+                    text: eq(
+                        "incus has no capacity now, as it is busy; launches wait until it has"
+                    ),
+                    vm: none(),
+                    ..
+                }),
+                matches_pattern!(Message {
+                    text: eq(
+                        "incus has no capacity now, as it is full; launches wait until it has"
+                    ),
+                    vm: none(),
+                    ..
+                })
+            ]
         );
     }
 
