@@ -15,7 +15,7 @@ use crate::selection::Selection;
 use crate::ssh::{EndRequest, RunnerSession};
 use crate::ssh::{Ssh, SshError};
 use crate::status::{Phase, age};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::process::ExitStatus;
@@ -87,9 +87,9 @@ pub(crate) struct Context {
     pub(crate) logs: PathBuf,
     /// Where the session's status and messages go.
     pub(crate) reporter: Arc<Reporter>,
-    /// The reason each provider last gave for refusing a launch, until a launch on it gets
-    /// through, so that launches retried for the same reason report it once.
-    pub(crate) refusals: parking_lot::Mutex<HashMap<ProviderKind, String>>,
+    /// The reasons each provider gave for refusing launches since a launch on it got through,
+    /// so that launches retried for a reason already given do not repeat it.
+    pub(crate) refusals: parking_lot::Mutex<HashMap<ProviderKind, HashSet<String>>>,
 }
 
 /// A runner task's or the listing task's message to the admission loop.
@@ -281,7 +281,6 @@ pub(crate) async fn run(
         location: record.location.clone(),
     };
     let launched = provider.launch(&spec).await;
-    let launched_vm = launched.is_ok();
     // Once the launch returned, whatever its result, a deletion that finds no VM drops the
     // record. A failed launch whose VM incus still creates is then left behind, as ADR 16
     // accepts: keeping the record of every failed launch would pile up one per poll while a
@@ -308,12 +307,14 @@ pub(crate) async fn run(
             }
         }
         Err(LaunchError::NoCapacity { reason }) => {
-            // A session event, as it holds back every launch on the provider.
-            let last = context
+            // A session event, as it concerns the provider rather than this VM.
+            let new = context
                 .refusals
                 .lock()
-                .insert(kind.provider, reason.clone());
-            if last.as_ref() != Some(&reason) {
+                .entry(kind.provider)
+                .or_default()
+                .insert(reason.clone());
+            if new {
                 reporter.print(format!(
                     "{} has no capacity now, as {reason}; launches wait until it has",
                     kind.provider
@@ -336,7 +337,7 @@ pub(crate) async fn run(
             phase: Phase::Removing,
         },
     );
-    remove(context, id, &record, launched_vm, &events, &mut shutdown).await;
+    remove(context, id, &record, &events, &mut shutdown).await;
 }
 
 /// Deletes the VM of the runner `id` until it is gone, then sends [`Event::VmGone`].
@@ -350,13 +351,10 @@ pub(crate) async fn run(
 /// From a shutdown on, `up` alone deletes registrations, so the shutdown cuts the task's
 /// deletion of its registration and its wait short, and the next try at the VM is the last.
 /// A VM the last try does not delete keeps its record for the cleanup after the drain.
-/// A VM that is absent after a launch that returned none, as `launched_vm` says, is not
-/// reported, as the launch's failure was.
 async fn remove(
     context: &Context,
     id: RunnerId,
     record: &VmRecord,
-    launched_vm: bool,
     events: &mpsc::UnboundedSender<Event>,
     shutdown: &mut watch::Receiver<Stop>,
 ) {
@@ -364,7 +362,7 @@ async fn remove(
     loop {
         // A try that starts once a shutdown began is the last.
         let last = *shutdown.borrow() != Stop::None;
-        let VmDeletion::Failed(reason) = delete_vm(context, record, launched_vm).await else {
+        let VmDeletion::Failed(reason) = delete_vm(context, record).await else {
             notify(&context.reporter, events, Event::VmGone { id });
             until_shutdown(shutdown, resolve_recorded(context, &record.name)).await;
             return;
@@ -914,8 +912,8 @@ pub(crate) enum VmDeletion {
 /// The record of an absent VM whose launch may still create it stays, so a later deletion
 /// finds the VM once it appears.
 /// A failure is left to the caller to report, which knows whether another try follows.
-/// An absent VM whose launch returned is reported as gone only when `report_absent` is set.
-pub(crate) async fn delete_vm(context: &Context, vm: &VmRecord, report_absent: bool) -> VmDeletion {
+/// An absent VM whose launch returned says nothing new, so only its record goes.
+pub(crate) async fn delete_vm(context: &Context, vm: &VmRecord) -> VmDeletion {
     let VmRecord {
         name,
         provider,
@@ -943,11 +941,7 @@ pub(crate) async fn delete_vm(context: &Context, vm: &VmRecord, report_absent: b
                 settle_secs / 3600
             ),
         ),
-        (Ok(Destroyed::Absent), None) => {
-            if report_absent {
-                reporter.vm_print(name, "VM gone");
-            }
-        }
+        (Ok(Destroyed::Absent), None) => {}
         (Ok(Destroyed::Deleted), _) => reporter.vm_print(name, "VM deleted"),
     }
     // A record that cannot be removed stays, and `up` reports it as left.
@@ -1238,14 +1232,20 @@ pub(crate) mod tests {
         pub(crate) hang_destroy: Option<Arc<tokio::sync::Notify>>,
         /// When set, `launch` creates the VM, notifies it and never returns.
         pub(crate) hang_launch: Option<Arc<tokio::sync::Notify>>,
+        /// The reasons the launches refuse with in turn, or "the test says so" when empty.
+        pub(crate) refusals: Vec<&'static str>,
     }
 
     impl Provider for FakeProvider {
         fn launch<'a>(&'a self, vm: &'a VmSpec) -> BoxFuture<'a, Result<Vm, LaunchError>> {
             // Recorded on the call, not when the future first runs, as a provider may start work
             // there.
-            self.launched.lock().push(vm.name.clone());
-            Box::pin(async {
+            let launches = {
+                let mut launched = self.launched.lock();
+                launched.push(vm.name.clone());
+                launched.len()
+            };
+            Box::pin(async move {
                 if let Some(entered) = &self.hang_launch {
                     self.existing.lock().push(vm.name.clone());
                     entered.notify_one();
@@ -1254,8 +1254,12 @@ pub(crate) mod tests {
                 if self.fail_launch {
                     return Err(LaunchError::Other("the provider lost track".into()));
                 }
+                let reason = match self.refusals.as_slice() {
+                    [] => "the test says so",
+                    refusals => refusals[(launches - 1) % refusals.len()],
+                };
                 Err(LaunchError::NoCapacity {
-                    reason: "the test says so".to_owned(),
+                    reason: reason.to_owned(),
                 })
             })
         }
@@ -1454,37 +1458,45 @@ pub(crate) mod tests {
 
     /// A launch without capacity deletes whatever the provider may have left, drops the
     /// record, reports the VM gone, which frees the reservation, and says so as an event of
-    /// the session, once for each new reason.
+    /// the session, once for each reason, even when retried launches alternate between two.
     #[tokio::test]
     async fn no_capacity_cleans_up_and_frees_the_reservation() {
         let directory = tempfile::tempdir().unwrap();
         let destroyed = Arc::new(Mutex::new(Vec::new()));
         let provider = FakeProvider {
             destroyed: Arc::clone(&destroyed),
+            refusals: vec!["it is busy", "it is full"],
             ..FakeProvider::default()
         };
         let context = context(provider, unused_github(), directory.path());
 
-        assert!(run_runner(&context, false).await);
-        assert!(run_runner(&context, false).await);
-        assert_that!(
-            *destroyed.lock(),
-            elements_are![eq("gh-runner-a"), eq("gh-runner-a")]
-        );
+        for _ in 0..4 {
+            assert!(run_runner(&context, false).await);
+        }
+        assert_that!(destroyed.lock().len(), eq(4));
         assert_that!(context.records.vms(), is_empty());
 
-        // The refusal is a session event, about no VM, and the retry for the same reason
-        // repeats nothing, not even the absent VM of the refused launch.
+        // The refusals are session events, about no VM, and the retries for the same reasons
+        // repeat nothing, not even the absent VM of the refused launch.
         let messages = context.reporter.snapshot(Instant::now()).messages;
         assert_that!(
             messages,
-            elements_are![matches_pattern!(Message {
-                text: eq(
-                    "incus has no capacity now, as the test says so; launches wait until it has"
-                ),
-                vm: none(),
-                ..
-            })]
+            elements_are![
+                matches_pattern!(Message {
+                    text: eq(
+                        "incus has no capacity now, as it is busy; launches wait until it has"
+                    ),
+                    vm: none(),
+                    ..
+                }),
+                matches_pattern!(Message {
+                    text: eq(
+                        "incus has no capacity now, as it is full; launches wait until it has"
+                    ),
+                    vm: none(),
+                    ..
+                })
+            ]
         );
     }
 
@@ -1595,10 +1607,7 @@ pub(crate) mod tests {
         context.records.add_vm(record.clone()).unwrap();
 
         // No VM is there now, but the record stays on disk.
-        assert_eq!(
-            delete_vm(&context, &record, true).await,
-            VmDeletion::Pending
-        );
+        assert_eq!(delete_vm(&context, &record).await, VmDeletion::Pending);
         assert_that!(
             Records::load(directory.path()).unwrap().vms(),
             elements_are![eq(&record)]
@@ -1606,7 +1615,7 @@ pub(crate) mod tests {
 
         // The launch creates the VM after all, and the next deletion finds and deletes it.
         existing.lock().push(record.name.clone());
-        assert_eq!(delete_vm(&context, &record, true).await, VmDeletion::Gone);
+        assert_eq!(delete_vm(&context, &record).await, VmDeletion::Gone);
         assert_that!(*existing.lock(), is_empty());
         assert_that!(context.records.vms(), is_empty());
     }
@@ -1626,7 +1635,7 @@ pub(crate) mod tests {
         let settled = launching(LAUNCH_SETTLE_TIME.as_secs() + 60);
         for record in [&returned, &settled] {
             context.records.add_vm(record.clone()).unwrap();
-            assert_eq!(delete_vm(&context, record, true).await, VmDeletion::Gone);
+            assert_eq!(delete_vm(&context, record).await, VmDeletion::Gone);
         }
 
         assert_that!(context.records.vms(), is_empty());
