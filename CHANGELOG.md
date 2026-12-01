@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `gh-runner ps --watch` draws its phase glyphs from the few that nearly every monospace font has,
+  so they line up in fonts such as SF Mono, and a selected VM's row stays readable in dark themes
+  whose black is gray.
+
 ## v0.2.0
 
 - A launch that a provider refuses for lack of capacity, as an incus `dir` pool while it creates

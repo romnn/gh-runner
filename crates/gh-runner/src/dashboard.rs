@@ -5,7 +5,9 @@
 //! Color carries meaning only, from the terminal's own palette, so it reads in light and dark
 //! themes: green works, cyan starts, magenta winds down, red is a failure, and dim is
 //! secondary.
-//! A glyph backs up each phase's color.
+//! A glyph backs up each phase's color, from the few that nearly every monospace font has, so
+//! that no glyph comes from a fallback font with other metrics: `◦` starts, `○` waits, `●`
+//! works, `·` winds down and `×` failed.
 //! The accent, which no phase uses, fills the gauges and marks the selection, and a gauge
 //! turns yellow and then red as its budget runs low.
 
@@ -28,7 +30,7 @@ const VMS_FIRST: u16 = 3;
 const MESSAGES_FIRST: u16 = 6;
 
 /// The widths of the VM table's fixed columns: an 8-character id, an age such as `23h59m`,
-/// and at least `◐ registering` for the phase.
+/// and at least `◦ registering` for the phase.
 const ID_WIDTH: u16 = 8;
 const TIME_WIDTH: u16 = 6;
 const PHASE_WIDTH: u16 = 13;
@@ -40,6 +42,10 @@ const AGE_WIDTH: usize = 5;
 /// background and black text in common light and dark palettes, where plain blue is too dark
 /// on a black background and white text on blue too pale in some.
 const ACCENT: Color = Color::LightBlue;
+
+/// The text on the accent: black from the 256-color cube, which themes leave black, where many
+/// dark themes make the palette's black a mid gray.
+const ON_ACCENT: Color = Color::Indexed(16);
 
 /// The percentages used at which a gauge turns yellow and red.
 const WARN_PERCENT: u128 = 75;
@@ -223,15 +229,15 @@ fn stage_spans(stage: Stage) -> Vec<Span<'static>> {
     let starting = bold().fg(Color::Cyan);
     let stopping = bold().fg(Color::Magenta);
     match stage {
-        Stage::Starting => vec![Span::styled("◐ starting", starting)],
+        Stage::Starting => vec![Span::styled("◦ starting", starting)],
         Stage::CleaningUpLeftovers => vec![
-            Span::styled("◐ cleaning up", starting),
+            Span::styled("◦ cleaning up", starting),
             Span::styled("  removing what an earlier run left", dim()),
         ],
         Stage::Serving => vec![Span::styled("● serving", bold().fg(Color::Green))],
-        Stage::Stopping => vec![Span::styled("◌ stopping", stopping)],
+        Stage::Stopping => vec![Span::styled("· stopping", stopping)],
         Stage::CleaningUpRegistrations { left } => vec![
-            Span::styled("◌ stopping", stopping),
+            Span::styled("· stopping", stopping),
             Span::styled(format!("  {left} runner registrations left"), dim()),
         ],
     }
@@ -564,9 +570,14 @@ fn queue_row<'a>(
             style(Style::new()),
         )),
         right(Span::styled(queue.queued.to_string(), style(bold()))),
+        // Green says that VMs work, which none does at 0.
         right(Span::styled(
             running.to_string(),
-            style(Style::new().fg(Color::Green)),
+            if running == 0 {
+                dim()
+            } else {
+                style(Style::new().fg(Color::Green))
+            },
         )),
         Cell::from(Span::styled(read_text(queue, since), dim())),
     ]
@@ -653,7 +664,7 @@ fn draw_vms(
         frame.buffer_mut().set_style(
             row,
             Style::new()
-                .fg(Color::Black)
+                .fg(ON_ACCENT)
                 .bg(ACCENT)
                 .remove_modifier(Modifier::BOLD | Modifier::DIM),
         );
@@ -722,12 +733,12 @@ fn vm_row(vm: &VmSnapshot, widths: [u16; 2], since: u64) -> Row<'_> {
 fn phase_glyph(phase: Phase) -> Span<'static> {
     match phase {
         Phase::Launching | Phase::Confirming | Phase::Registering => {
-            Span::styled("◐", Style::new().fg(Color::Cyan))
+            Span::styled("◦", Style::new().fg(Color::Cyan))
         }
         Phase::Waiting => Span::styled("○", Style::new().fg(Color::Cyan)),
         Phase::Running => Span::styled("●", Style::new().fg(Color::Green)),
-        Phase::Removing => Span::raw("◌"),
-        Phase::NotDeleted => Span::styled("✕", Style::new().fg(Color::Red)),
+        Phase::Removing => Span::raw("·"),
+        Phase::NotDeleted => Span::styled("×", Style::new().fg(Color::Red)),
     }
 }
 
@@ -761,10 +772,10 @@ fn draw_events(frame: &mut Frame, snapshot: &Snapshot, since: u64, area: Rect) {
 }
 
 /// Returns the row of `message`, `seconds` old: its age, its `subject` when not empty, and
-/// its text, cut to `width` columns, a problem in red after a red `✕`.
+/// its text, cut to `width` columns, a problem in red after a red `×`.
 fn message_line(seconds: u64, message: &Message, subject: &str, width: usize) -> Line<'static> {
     let (marker, style) = match message.level {
-        Level::Error => ("✕ ", Style::new().fg(Color::Red)),
+        Level::Error => ("× ", Style::new().fg(Color::Red)),
         Level::Detail => ("  ", dim()),
         Level::Info => ("  ", Style::new()),
     };
@@ -1034,6 +1045,21 @@ mod tests {
         buffer[(column, row)].fg
     }
 
+    /// A label with queued jobs but no running VM shows its running count dim, not in the
+    /// green of VMs that work.
+    #[test]
+    fn no_running_vm_is_not_green() {
+        let mut snapshot = serving();
+        snapshot.queue[0].label = "macos-sequoia-4c-8g".to_owned();
+        let screen = drawn(&shown(&snapshot), 80, 24);
+
+        let (row, column) = find(&screen, "3        0  4s");
+        let zero = &screen[(column + 9, row)];
+        assert_eq!(zero.symbol(), "0");
+        assert_eq!(zero.fg, Color::Reset);
+        assert!(zero.modifier.contains(Modifier::DIM));
+    }
+
     /// The header names the stage, host and uptime and the footer the keys; color follows
     /// meaning; the VMs keep their order; and the events leave out details and the progress
     /// of VMs, but not their problems.
@@ -1050,10 +1076,10 @@ mod tests {
         );
         assert_eq!(rows[23], " ↑↓ select a VM   q quit");
         assert_eq!(color(&screen, "● build"), Color::Green);
-        assert_eq!(color(&screen, "◐ launching"), Color::Cyan);
+        assert_eq!(color(&screen, "◦ launching"), Color::Cyan);
         assert_eq!(color(&screen, "failed to check"), Color::Red);
-        assert!(find(&screen, "● build").0 < find(&screen, "◐ launching").0);
-        assert!(find(&screen, "◐ launching").0 < find(&screen, "○ waiting").0);
+        assert!(find(&screen, "● build").0 < find(&screen, "◦ launching").0);
+        assert!(find(&screen, "◦ launching").0 < find(&screen, "○ waiting").0);
         assert!(text.contains("4812 left"), "{text}");
         assert!(text.contains("serving o/app, runs-on"), "{text}");
         assert!(!text.contains("waiting for queued jobs"), "{text}");
@@ -1075,7 +1101,7 @@ mod tests {
 
         let (row, column) = find(&screen, "● build");
         let cell = &screen[(column, row)];
-        assert_eq!((cell.fg, cell.bg), (Color::Black, Color::LightBlue));
+        assert_eq!((cell.fg, cell.bg), (Color::Indexed(16), Color::LightBlue));
         assert!(!cell.modifier.intersects(Modifier::BOLD | Modifier::DIM));
         assert!(text.contains("VM o19lm1qv · o/app"), "{text}");
         let (row, column) = find(&screen, "VM o19lm1qv");
@@ -1084,9 +1110,9 @@ mod tests {
         assert!(!title.modifier.contains(Modifier::DIM));
         assert!(!text.contains("serving o/app"), "{text}");
         for line in [
-            "│    3m  ◐ admitted, launching",
+            "│    3m  ◦ admitted, launching",
             "│    2m  ○ registered, waiting for its job",
-            "│    2m  ✕ failed to check for a started job",
+            "│    2m  × failed to check for a started job",
             "│    1m  ● job build started",
         ] {
             assert!(text.contains(line), "{line:?} in\n{text}");
@@ -1162,7 +1188,7 @@ mod tests {
         let text = rows(&screen).join("\n");
 
         let ended = find(&screen, "job finished, and the runner exited").0;
-        assert!(ended < find(&screen, "◌ being removed").0, "{text}");
+        assert!(ended < find(&screen, "· being removed").0, "{text}");
         assert!(!text.contains("job started"), "{text}");
     }
 
