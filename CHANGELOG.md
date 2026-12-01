@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.2.0
+
 - A launch that a provider refuses for lack of capacity, as an incus `dir` pool while it creates
   another VM, or tart at its two VMs, gives each reason once until a launch on that provider gets
   through, instead of on every poll, and no longer reports the VM it never created as gone.

@@ -815,7 +815,7 @@ dependencies = [
 
 [[package]]
 name = "gh-runner"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "color-eyre",
@@ -835,7 +835,7 @@ dependencies = [
 
 [[package]]
 name = "gh-runner-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "dirs",
@@ -859,7 +859,7 @@ dependencies = [
 
 [[package]]
 name = "gh-runner-incus"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "gh-runner-core",
  "rustix",
@@ -871,7 +871,7 @@ dependencies = [
 
 [[package]]
 name = "gh-runner-tart"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "gh-runner-core",
  "parking_lot 0.13.0",
