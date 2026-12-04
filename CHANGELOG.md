@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- incus VMs no longer start again when the host restarts, so after a crash `gh-runner up` deletes
+  the VMs it left behind instead of failing on a VM that incus is booting.
+
 ## v0.2.1
 
 - `gh-runner ps --watch` draws its phase glyphs from the few that every common monospace font has,
