@@ -325,6 +325,9 @@ async fn create(vm: &VmSpec) -> Result<(), IncusError> {
     let memory = format!("limits.memory={}MiB", vm.memory.whole_mib());
     // Secure Boot is off because the Windows image turns on test signing, as GitHub's does, and
     // incus refuses to start an image that requires it off while it is on.
+    // Autostart is off because incus otherwise starts every VM that was running when the host
+    // went down, as soon as its daemon starts.
+    // The next `gh-runner up` then deletes a VM that is still booting, which incus refuses.
     let mut init = vec![
         "init",
         &vm.image,
@@ -336,6 +339,8 @@ async fn create(vm: &VmSpec) -> Result<(), IncusError> {
         &memory,
         "-c",
         "security.secureboot=false",
+        "-c",
+        "boot.autostart=false",
         "-c",
         MARKER,
     ];
@@ -770,6 +775,10 @@ mod tests {
             Ok(_) => lease_of(&name).await,
             Err(err) => Err(err.to_string()),
         };
+        let autostart = instance(&name)
+            .await
+            .map(|instance| instance.expanded_config.get("boot.autostart").cloned())
+            .map_err(|err| err.to_string());
         // Delete before asserting, so a failed assertion leaves no VM behind; the second
         // deletion finds the VM absent.
         let first = incus
@@ -785,6 +794,8 @@ mod tests {
         assert_eq!(vm.os, GuestOs::Linux);
         assert_eq!(vm.arch, Arch::X64);
         assert_eq!(lease.unwrap().map(IpAddr::V4), Some(vm.address));
+        // A host that restarts leaves the VM stopped for the next start to delete.
+        assert_eq!(autostart.unwrap().as_deref(), Some("false"));
         assert_eq!(first.unwrap(), Destroyed::Deleted);
         assert_eq!(second.unwrap(), Destroyed::Absent);
     }
