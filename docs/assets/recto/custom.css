@@ -53,13 +53,8 @@
    install. */
 .commands {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  margin: 1rem 0;
-  border-top: 1px solid var(--gray-200);
-}
-
-.commands--labeled {
   grid-template-columns: max-content minmax(0, 1fr) auto;
+  border-top: 1px solid var(--gray-200);
 }
 
 .command {
@@ -206,7 +201,7 @@
     display: none !important;
   }
 
-  .commands--labeled {
+  .commands {
     grid-template-columns: minmax(0, 1fr) auto;
   }
 
