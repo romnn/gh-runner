@@ -29,7 +29,9 @@ Install [incus](https://linuxcontainers.org/incus/) on Linux or [tart](https://t
 and log in with `gh auth login`, whose token gh-runner uses; `GH_TOKEN` works too. Then build a base
 image once, which takes one to several hours:
 
-{{< command "gh-runner image build ubuntu22" >}}
+```bash
+gh-runner image build ubuntu22
+```
 
 Describe a runner in `gh-runner.toml`, in the directory you start gh-runner from:
 
@@ -44,7 +46,9 @@ memory = "64GiB"
 
 Start it, and keep it running:
 
-{{< command "gh-runner up" >}}
+```bash
+gh-runner up
+```
 
 A workflow then runs a job on it by its label, which gh-runner derives from the image, the CPUs and
 the memory:

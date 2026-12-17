@@ -49,8 +49,8 @@
   font-weight: 600;
 }
 
-/* Shell commands as plain rows with a copy button: the install commands, with a column naming
-   each way to install, and the one-line commands of the page (the `command` shortcode). */
+/* The install commands as plain rows with a copy button, with a column naming each way to
+   install. */
 .commands {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
@@ -79,9 +79,7 @@
   font-size: 0.85rem;
 }
 
-/* `.prose` raises the specificity over the theme's inline code style. */
-.command code,
-.prose .command code {
+.command code {
   overflow-x: auto;
   scrollbar-width: none;
   padding: 0;
@@ -113,23 +111,6 @@
 .intro__install {
   max-width: 34rem;
   margin: 0;
-}
-
-/* A one-line command in the page's text is a code block without a header, the copy button at its
-   end, as the theme's multi-line blocks have it. */
-.prose .commands {
-  padding: 0 0.25rem 0 1rem;
-  border: 1px solid var(--gray-200);
-  border-radius: var(--radius);
-  background: var(--code-background);
-}
-
-.prose .command > * {
-  border-bottom: 0;
-}
-
-.prose .command .icon-button {
-  border: 0;
 }
 
 /* Beside the title, the first install row starts level with the tagline. */

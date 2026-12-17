@@ -83,7 +83,7 @@ gh-runner image build macos-sequoia
 A build takes one to several hours. The Linux and Windows images take tens of gigabytes of disk; the
 macOS image is a download of about 220 GB that unpacks to about 270 GB. `gh-runner image ls` lists what it built:
 
-```text
+```console
 $ gh-runner image ls
 IMAGE               SIZE     CREATED
 gh-runner/ubuntu22  27.9 GB  2026-11-28
