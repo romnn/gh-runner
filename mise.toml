@@ -28,3 +28,10 @@ hugo = "latest"
 # Cross-compilation for the non-host cargo-fc lint targets
 zig = "latest"
 "github:rust-cross/cargo-zigbuild" = "latest"
+
+[tools."github:romnn/ast-grep-rules"]
+version = "latest"
+minimum_release_age = "0"
+# Copies the named packs into .ast-grep/shared on every `mise install` and `mise upgrade`.
+postinstall.when = "always"
+postinstall.run = 'sh "$MISE_TOOL_INSTALL_PATH/install" rust'

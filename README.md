@@ -15,6 +15,7 @@
   <a href="https://github.com/romnn/gh-runner/actions/workflows/build.yaml"><img alt="build status" src="https://img.shields.io/github/actions/workflow/status/romnn/gh-runner/build.yaml?branch=main&label=build"></a>
   <a href="https://github.com/romnn/gh-runner/actions/workflows/test.yaml"><img alt="test status" src="https://img.shields.io/github/actions/workflow/status/romnn/gh-runner/test.yaml?branch=main&label=test"></a>
   <a href="https://deps.rs/repo/github/romnn/gh-runner"><img alt="dependency status" src="https://deps.rs/repo/github/romnn/gh-runner/status.svg"></a>
+  <a href="https://crates.io/crates/gh-runner"><img alt="crates.io" src="https://img.shields.io/crates/v/gh-runner"></a>
 </p>
 
 <p align="center">
