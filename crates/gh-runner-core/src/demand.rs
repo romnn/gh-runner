@@ -112,12 +112,13 @@ mod tests {
     use crate::config::{Config, HostResources, Label};
     use crate::github::{ListedRunner, Repository, RepositoryId};
     use googletest::prelude::*;
+    use indoc::indoc;
     use std::collections::HashSet;
     use std::num::NonZeroU32;
 
     fn labels() -> Vec<Label> {
         let config = Config::parse(
-            r#"
+            indoc! {r#"
                 [[runners]]
                 repositories = ["o/r"]
                 provider = "incus"
@@ -130,7 +131,7 @@ mod tests {
                 image = "win25"
                 cpus = 8
                 memory = "16GiB"
-            "#,
+            "#},
             &HostResources {
                 cpus: NonZeroU32::new(64).unwrap(),
                 memory: "128GiB".parse().unwrap(),
@@ -239,7 +240,7 @@ mod tests {
     #[test]
     fn counts_only_idle_runners_of_other_machines() {
         let runners: Vec<ListedRunner> = serde_json::from_str(
-            r#"[
+            indoc! {r#"[
                 {"id": 1, "name": "gh-runner-b-ubuntu22-4c-8g-a", "status": "online", "busy": false, "labels": [{"name": "ubuntu22-4c-8g"}]},
                 {"id": 2, "name": "gh-runner-b-ubuntu22-4c-8g-b", "status": "offline", "busy": false, "labels": [{"name": "ubuntu22-4c-8g"}]},
                 {"id": 3, "name": "gh-runner-b-ubuntu22-4c-8g-c", "status": "online", "busy": true, "labels": [{"name": "ubuntu22-4c-8g"}]},
@@ -247,7 +248,7 @@ mod tests {
                 {"id": 5, "name": "build-box", "status": "online", "busy": false, "labels": [{"name": "ubuntu22-4c-8g"}]},
                 {"id": 6, "name": "gh-runner-b-ubuntu22-4c-8g-e", "status": "online", "busy": false, "labels": [{"name": "self-hosted"}, {"name": "ubuntu22-4c-8g"}]},
                 {"id": 7, "name": "gh-runner-b-win25-8c-16g-f", "status": "online", "busy": false, "labels": [{"name": "Win25-8C-16G"}]}
-            ]"#,
+            ]"#},
         )
         .unwrap();
         let own = HashSet::from(["gh-runner-a-ubuntu22-4c-8g-d".to_owned()]);

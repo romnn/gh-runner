@@ -289,6 +289,8 @@ mod tests {
         assert_eq!(snapshot.messages[0].text, "job build started");
         assert_eq!(snapshot.messages[0].vm.as_deref(), Some("gh-runner-a"));
 
+        // Dropping the endpoint is what the test checks.
+        // ast-grep-ignore: no-explicit-drop
         drop(endpoint);
         assert!(!socket(directory.path()).exists());
         assert_that!(
@@ -400,7 +402,7 @@ mod tests {
         }
         let endpoint = serve(directory.path(), &reporter).unwrap();
 
-        let stalled = tokio::net::UnixStream::connect(socket(directory.path()))
+        let _stalled = tokio::net::UnixStream::connect(socket(directory.path()))
             .await
             .unwrap();
         // Let the server accept the stalled client and block on its write.
@@ -427,6 +429,8 @@ mod tests {
             .unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
         let started = std::time::Instant::now();
+        // The test times how long dropping the endpoint takes.
+        // ast-grep-ignore: no-explicit-drop
         drop(endpoint);
         assert!(started.elapsed() < Duration::from_millis(100));
         // The pending client's connection is closed: it reads what was written, then the end.
@@ -438,6 +442,5 @@ mod tests {
         .await;
         assert!(matches!(closed, Ok(Ok(_))), "{closed:?}");
         assert!(serde_json::from_slice::<crate::status::Snapshot>(&partial).is_err());
-        drop(stalled);
     }
 }

@@ -371,6 +371,7 @@ mod tests {
     use crate::github::{ListedRepository, Permissions, Repository, RepositoryId};
     use crate::status::Phase;
     use googletest::prelude::*;
+    use indoc::indoc;
     use std::num::NonZeroU32;
     use std::time::Duration;
     use tokio::time::Instant;
@@ -379,7 +380,7 @@ mod tests {
     /// 24 GiB), so one big and one small runner fit together, but not two big ones.
     fn config() -> Config {
         Config::parse(
-            r#"
+            indoc! {r#"
                 cpu_budget = 16
                 memory_budget = "32GiB"
                 [[runners]]
@@ -394,7 +395,7 @@ mod tests {
                 image = "big"
                 cpus = 12
                 memory = "24GiB"
-            "#,
+            "#},
             &HostResources {
                 cpus: NonZeroU32::new(64).unwrap(),
                 memory: "128GiB".parse().unwrap(),

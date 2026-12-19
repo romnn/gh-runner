@@ -12,6 +12,7 @@ use crate::dashboard;
 use color_eyre::eyre::{self, WrapErr as _};
 use gh_runner_core::ps::{self, PsError};
 use gh_runner_core::status::{QueueSnapshot, Snapshot, VM_COLUMNS, VmSnapshot, age, table};
+use indoc::formatdoc;
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{LeaveAlternateScreen, disable_raw_mode};
@@ -20,9 +21,6 @@ use std::mem::ManuallyDrop;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-
-#[cfg(test)]
-mod pty_tests;
 
 /// How long `gh-runner ps` waits for an answer.
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
@@ -61,14 +59,19 @@ pub(crate) fn render(snapshot: &Snapshot) -> String {
         let skipped: Vec<String> = snapshot.skipped.iter().map(ToString::to_string).collect();
         format!("skipped: {}\n", skipped.join(", "))
     };
-    let mut text = format!(
-        "gh-runner up on {}: {}, up {}\nreserved: {}\nqueued: {queue}\n{skipped}GitHub: {}\n\n",
+    let mut text = formatdoc! {"
+        gh-runner up on {}: {}, up {}
+        reserved: {}
+        queued: {queue}
+        {skipped}GitHub: {}
+
+        ",
         snapshot.host,
         snapshot.stage,
         age(snapshot.uptime_secs),
         snapshot.reserved_text(),
         snapshot.rate_limit_text()
-    );
+    };
     if snapshot.vms.is_empty() {
         text.push_str("no VMs\n");
     } else {
@@ -496,6 +499,8 @@ fn runtime() -> eyre::Result<tokio::runtime::Runtime> {
 
 #[cfg(test)]
 mod tests {
+    mod pty;
+
     use super::{Key, View, parse_keys};
     use gh_runner_core::ps::PsError;
     use gh_runner_core::status::{

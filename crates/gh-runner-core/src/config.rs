@@ -382,6 +382,8 @@ pub enum ConfigError {
     },
     /// Discovery found no config file, and `--config` names none.
     #[error(
+        // thiserror takes a plain format string, so `indoc!` cannot write it.
+        // ast-grep-ignore: rust-multiline-string-needs-indoc
         "found no config file; create one at one of these paths, or name one with --config:\n{}",
         list_paths(searched)
     )]
@@ -883,7 +885,7 @@ mod tests {
         RepositoryPattern, Size, Sources, candidates, label_text,
     };
     use googletest::prelude::*;
-    use indoc::indoc;
+    use indoc::{formatdoc, indoc};
     use std::num::NonZeroU32;
     use std::path::{Path, PathBuf};
 
@@ -1074,11 +1076,30 @@ mod tests {
     fn malformed_values_are_errors() {
         // A size without a unit, an unknown provider and zero CPUs all fail while parsing.
         for runner in [
-            r#"provider = "incus""#.to_owned() + "\nimage = \"u\"\ncpus = 2\nmemory = \"2048\"",
-            r#"provider = "lxd""#.to_owned() + "\nimage = \"u\"\ncpus = 2\nmemory = \"2GiB\"",
-            r#"provider = "incus""#.to_owned() + "\nimage = \"u\"\ncpus = 0\nmemory = \"2GiB\"",
+            indoc! {r#"
+                provider = "incus"
+                image = "u"
+                cpus = 2
+                memory = "2048"
+            "#},
+            indoc! {r#"
+                provider = "lxd"
+                image = "u"
+                cpus = 2
+                memory = "2GiB"
+            "#},
+            indoc! {r#"
+                provider = "incus"
+                image = "u"
+                cpus = 0
+                memory = "2GiB"
+            "#},
         ] {
-            let text = format!("[[runners]]\nrepositories = [\"o/r\"]\n{runner}\n");
+            let text = formatdoc! {r#"
+                [[runners]]
+                repositories = ["o/r"]
+                {runner}
+            "#};
             assert_that!(
                 parse(&text),
                 err(matches_pattern!(ConfigError::Parse { .. })),
@@ -1090,20 +1111,35 @@ mod tests {
     #[test]
     fn repositories_and_runners_are_required() {
         assert_that!(parse(""), err(matches_pattern!(ConfigError::NoRunners)));
-        let runner = "provider = \"incus\"\nimage = \"u\"\ncpus = 2\nmemory = \"2GiB\"";
+        let runner = indoc! {r#"
+            provider = "incus"
+            image = "u"
+            cpus = 2
+            memory = "2GiB"
+        "#};
         assert_that!(
-            parse(&format!("[[runners]]\n{runner}\n")),
+            parse(&formatdoc! {"
+                [[runners]]
+                {runner}
+            "}),
             err(matches_pattern!(ConfigError::Parse { .. }))
         );
         assert_that!(
-            parse(&format!("[[runners]]\nrepositories = []\n{runner}\n")),
+            parse(&formatdoc! {"
+                [[runners]]
+                repositories = []
+                {runner}
+            "}),
             err(matches_pattern!(ConfigError::NoRepositories { .. }))
         );
         // A top-level `repositories` list is an unknown key.
         assert_that!(
-            parse(&format!(
-                "repositories = [\"o/r\"]\n[[runners]]\nrepositories = [\"o/r\"]\n{runner}\n"
-            )),
+            parse(&formatdoc! {r#"
+                repositories = ["o/r"]
+                [[runners]]
+                repositories = ["o/r"]
+                {runner}
+            "#}),
             err(matches_pattern!(ConfigError::Parse { .. }))
         );
     }
@@ -1171,10 +1207,15 @@ mod tests {
     #[test]
     fn labels_must_be_hostname_parts() {
         for name in ["ubuntu_22", "24.04", &"x".repeat(35)] {
-            let text = format!(
-                "[[runners]]\nrepositories = [\"o/r\"]\nprovider = \"incus\"\nimage = \"i\"\n\
-                 name = \"{name}\"\ncpus = 2\nmemory = \"2GiB\"\n"
-            );
+            let text = formatdoc! {r#"
+                [[runners]]
+                repositories = ["o/r"]
+                provider = "incus"
+                image = "i"
+                name = "{name}"
+                cpus = 2
+                memory = "2GiB"
+            "#};
             assert_that!(
                 parse(&text),
                 err(matches_pattern!(ConfigError::InvalidLabel { .. }))
@@ -1209,10 +1250,15 @@ mod tests {
 
     /// A runner of `name` with 2 CPUs and 4 GiB of memory, so its label is `<name>-2c-4g`.
     fn runner(name: &str, repository: &str) -> String {
-        format!(
-            "[[runners]]\nrepositories = [\"{repository}\"]\nprovider = \"incus\"\nimage = \"i\"\n\
-             name = \"{name}\"\ncpus = 2\nmemory = \"4GiB\"\n"
-        )
+        formatdoc! {r#"
+            [[runners]]
+            repositories = ["{repository}"]
+            provider = "incus"
+            image = "i"
+            name = "{name}"
+            cpus = 2
+            memory = "4GiB"
+        "#}
     }
 
     /// Discovery looks at the user's file first, then from the root down to the working
@@ -1303,21 +1349,27 @@ mod tests {
         let near_home = directory.path().join("tart");
         let far = write_config(
             &directory.path().join("user"),
-            &format!(
-                "cpu_budget = 8\nmemory_budget = \"16GiB\"\n[incus]\nstorage_pool = \"far\"\n\
-                 {}{}",
+            &formatdoc! {r#"
+                cpu_budget = 8
+                memory_budget = "16GiB"
+                [incus]
+                storage_pool = "far"
+                {}{}"#,
                 runner("small", "o/*"),
                 runner("big", "o/*")
-            ),
+            },
         );
         let near = write_config(
             &directory.path().join("app"),
-            &format!(
-                "cpu_budget = 4\n[tart]\nhome = '{}'\n{}{}",
+            &formatdoc! {"
+                cpu_budget = 4
+                [tart]
+                home = '{}'
+                {}{}",
                 near_home.display(),
                 runner("small", "o/app"),
                 runner("extra", "o/app")
-            ),
+            },
         );
         let config = ConfigFiles::read(Sources::Discovered(vec![far, near]))
             .unwrap()
@@ -1352,7 +1404,13 @@ mod tests {
             ..host()
         };
         let directory = tempfile::tempdir().unwrap();
-        let far = write_config(&directory.path().join("far"), "[tart]\nhome = \"vms\"\n");
+        let far = write_config(
+            &directory.path().join("far"),
+            indoc! {r#"
+                [tart]
+                home = "vms"
+            "#},
+        );
         let near = write_config(&directory.path().join("near"), "cpu_budget = 8\n");
         let absolute = |path: PathBuf| std::path::absolute(path).unwrap().into_os_string();
 
@@ -1363,7 +1421,14 @@ mod tests {
             Some(absolute(directory.path().join("far").join("vms")))
         );
 
-        std::fs::write(&near, "[tart]\nhome = \"other\"\n").unwrap();
+        std::fs::write(
+            &near,
+            indoc! {r#"
+                [tart]
+                home = "other"
+            "#},
+        )
+        .unwrap();
         let files = ConfigFiles::read(Sources::Discovered(vec![far.clone(), near])).unwrap();
         assert_eq!(
             files.location(ProviderKind::Tart, &host).map(Into::into),
@@ -1385,12 +1450,14 @@ mod tests {
     #[test]
     fn runners_are_checked_only_where_they_win_and_only_for_up() {
         let directory = tempfile::tempdir().unwrap();
-        let broken = format!(
-            "[tart]\nhome = \"vms\"\n{}{}{}",
-            runner("small", "o/*").replace("[\"o/*\"]", "[]"),
+        let broken = formatdoc! {r#"
+            [tart]
+            home = "vms"
+            {}{}{}"#,
+            runner("small", "o/*").replace(r#"["o/*"]"#, "[]"),
             runner("big", "o/*"),
             runner("big", "o/other")
-        );
+        };
         let far = write_config(&directory.path().join("far"), &broken);
         let near = write_config(
             &directory.path().join("near"),

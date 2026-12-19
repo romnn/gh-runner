@@ -454,6 +454,7 @@ mod tests {
     use crate::config::{Config, HostResources, Label, ProviderKind};
     use crate::report::{Level, Message};
     use crate::selection::Skipped;
+    use indoc::{formatdoc, indoc};
     use std::num::NonZeroU32;
     use std::time::Duration;
     use tokio::time::Instant;
@@ -461,10 +462,15 @@ mod tests {
     /// Returns the label of a runner kind named `name` with 4 CPUs and 8 GiB of memory.
     fn label(name: &str) -> Label {
         let config = Config::parse(
-            &format!(
-                "[[runners]]\nrepositories = [\"*\"]\nprovider = \"incus\"\nimage = \"i\"\n\
-                 name = \"{name}\"\ncpus = 4\nmemory = \"8GiB\"\n"
-            ),
+            &formatdoc! {r#"
+                [[runners]]
+                repositories = ["*"]
+                provider = "incus"
+                image = "i"
+                name = "{name}"
+                cpus = 4
+                memory = "8GiB"
+            "#},
             &HostResources {
                 cpus: NonZeroU32::new(64).unwrap(),
                 memory: "128GiB".parse().unwrap(),
@@ -484,7 +490,11 @@ mod tests {
         ];
         assert_eq!(
             table(["ONE", "TWO"], &rows),
-            "ONE     TWO\na       long cell\nlonger  x\n"
+            indoc! {"
+                ONE     TWO
+                a       long cell
+                longer  x
+            "}
         );
     }
 

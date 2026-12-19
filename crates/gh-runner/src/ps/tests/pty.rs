@@ -12,10 +12,11 @@
 //! the same directory says, so the test can make `up` answer, fall silent or go away; the
 //! socket and its deadline are core's, and its tests cover them.
 
-use super::{Screen, TICK, watch_with};
+use crate::ps::{Screen, TICK, watch_with};
 use gh_runner_core::ps::PsError;
 use gh_runner_core::status::{Phase, PhaseChangeSnapshot, Snapshot, Stage, VmSnapshot};
 use gh_runner_core::{Level, Message};
+use indoc::formatdoc;
 use rustix::fd::OwnedFd;
 use rustix::process::{Pid, Signal, WaitOptions, kill_process, waitpid};
 use std::io::{self, Write as _};
@@ -61,17 +62,18 @@ fn lead(scenario: &str, directory: &Path) -> i32 {
     use std::sync::atomic::AtomicBool;
 
     rustix::process::setsid().unwrap();
-    let terminal = rustix::fs::open(
-        std::env::var(TERMINAL).unwrap().as_str(),
-        rustix::fs::OFlags::RDWR,
-        rustix::fs::Mode::empty(),
-    )
-    .unwrap();
-    rustix::process::ioctl_tiocsctty(&terminal).unwrap();
-    rustix::stdio::dup2_stdin(&terminal).unwrap();
-    rustix::stdio::dup2_stdout(&terminal).unwrap();
-    rustix::stdio::dup2_stderr(&terminal).unwrap();
-    drop(terminal);
+    {
+        let terminal = rustix::fs::open(
+            std::env::var(TERMINAL).unwrap().as_str(),
+            rustix::fs::OFlags::RDWR,
+            rustix::fs::Mode::empty(),
+        )
+        .unwrap();
+        rustix::process::ioctl_tiocsctty(&terminal).unwrap();
+        rustix::stdio::dup2_stdin(&terminal).unwrap();
+        rustix::stdio::dup2_stdout(&terminal).unwrap();
+        rustix::stdio::dup2_stderr(&terminal).unwrap();
+    }
     let size = rustix::termios::Winsize {
         ws_row: 30,
         ws_col: 100,
@@ -247,21 +249,29 @@ fn write_settings(directory: &Path, name: &str) {
         // Darwin sets `PENDIN` itself when canonical mode comes back on with input pending, so
         // it says nothing about what the viewer restored.
         let local_modes = settings.local_modes - rustix::termios::LocalModes::PENDIN;
-        let text = format!(
-            "input modes {:?}\noutput modes {:?}\ncontrol modes {:?}\nlocal modes {:?}\n",
+        let text = formatdoc! {"
+            input modes {:?}
+            output modes {:?}
+            control modes {:?}
+            local modes {:?}
+            ",
             settings.input_modes, settings.output_modes, settings.control_modes, local_modes
-        );
+        };
         std::fs::write(directory.join(name), text).unwrap();
     }
 }
 
 /// The arguments that run [`viewer_child`] alone, with its output.
-fn child_arguments() -> [&'static str; 4] {
+fn child_arguments() -> [String; 4] {
+    // A test's name is its module path without the crate's name.
+    let module = module_path!()
+        .split_once("::")
+        .map_or("", |(_crate, module)| module);
     [
-        "ps::pty_tests::viewer_child",
-        "--exact",
-        "--ignored",
-        "--nocapture",
+        format!("{module}::viewer_child"),
+        "--exact".to_owned(),
+        "--ignored".to_owned(),
+        "--nocapture".to_owned(),
     ]
 }
 
@@ -429,13 +439,23 @@ impl Pty {
             .lines()
             .zip(later_settings.lines())
             .filter(|(before, after)| before != after)
-            .map(|(before, after)| format!("{before}\n  became {after}"))
+            .map(|(before, after)| {
+                formatdoc! {"
+                    {before}
+                      became {after}"}
+            })
             .collect();
         assert!(
             !entry.is_empty() && !later_settings.is_empty() && differing.is_empty(),
-            "{context}: the settings {later} differ from those on entry:\n{}\nas acquired:\n{}",
-            differing.join("\n"),
-            self.file("acquired").unwrap_or_default()
+            "{}",
+            formatdoc! {"
+                {context}: the settings {later} differ from those on entry:
+                {}
+                as acquired:
+                {}",
+                differing.join("\n"),
+                self.file("acquired").unwrap_or_default()
+            }
         );
     }
 
@@ -756,8 +776,12 @@ fn exits_when_its_terminal_hangs_up() {
 
     // The leader still writes into the directory.
     let Pty {
-        master, directory, ..
+        master,
+        directory: _directory,
+        ..
     } = pty;
+    // Closing the master side hangs up the terminal.
+    // ast-grep-ignore: no-explicit-drop
     drop(master);
     let deadline = Instant::now() + Duration::from_secs(3);
     let status = loop {
@@ -772,5 +796,4 @@ fn exits_when_its_terminal_hangs_up() {
         std::thread::sleep(Duration::from_millis(20));
     };
     assert_eq!(status.and_then(|status| status.code()), Some(0));
-    drop(directory);
 }

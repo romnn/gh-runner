@@ -363,12 +363,16 @@ mod tests {
     use crate::scope::Held;
     use crate::up::UpError;
     use googletest::prelude::*;
+    use indoc::formatdoc;
     use std::num::NonZeroU32;
 
     /// Parses `runners` with a budget of 8 CPUs and 16 GiB of memory.
     fn config(runners: &str) -> Config {
         Config::parse(
-            &format!("cpu_budget = 8\nmemory_budget = \"16GiB\"\n{runners}"),
+            &formatdoc! {r#"
+                cpu_budget = 8
+                memory_budget = "16GiB"
+                {runners}"#},
             &HostResources {
                 cpus: NonZeroU32::new(64).unwrap(),
                 memory: "128GiB".parse().unwrap(),
@@ -381,10 +385,16 @@ mod tests {
     /// A `[[runners]]` entry named `name` with 2 CPUs and 4 GiB, so its label is
     /// `<name>-2c-4g`, and with `extra` lines.
     fn runner(name: &str, repositories: &str, provider: &str, extra: &str) -> String {
-        format!(
-            "[[runners]]\nrepositories = {repositories}\nprovider = \"{provider}\"\n\
-             image = \"i\"\nname = \"{name}\"\ncpus = 2\nmemory = \"4GiB\"\n{extra}\n"
-        )
+        formatdoc! {r#"
+            [[runners]]
+            repositories = {repositories}
+            provider = "{provider}"
+            image = "i"
+            name = "{name}"
+            cpus = 2
+            memory = "4GiB"
+            {extra}
+        "#}
     }
 
     fn select(
@@ -411,7 +421,7 @@ mod tests {
             "{}{}{}",
             runner("small", r#"["o/*"]"#, "incus", ""),
             runner("big", r#"["o/*"]"#, "incus", "").replace("cpus = 2", "cpus = 16"),
-            runner("huge", r#"["o/*"]"#, "incus", "").replace("\"4GiB\"", "\"64GiB\""),
+            runner("huge", r#"["o/*"]"#, "incus", "").replace(r#""4GiB""#, r#""64GiB""#),
         ));
         expect_that!(
             select(config.clone(), &["small-2c-4g"], None)

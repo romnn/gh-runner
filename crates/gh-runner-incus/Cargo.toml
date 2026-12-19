@@ -21,5 +21,8 @@ tokio.workspace = true
 # A launch into a `dir` pool measures the free space of incus's filesystems.
 rustix = { workspace = true, features = ["fs"] }
 
+[dev-dependencies]
+indoc.workspace = true
+
 [lints]
 workspace = true

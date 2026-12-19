@@ -432,12 +432,13 @@ mod tests {
     #[test]
     fn a_second_lock_is_refused() {
         let directory = tempfile::tempdir().unwrap();
-        let held = lock(directory.path()).unwrap();
-        assert_that!(
-            lock(directory.path()),
-            err(matches_pattern!(RecordsError::Locked { .. }))
-        );
-        drop(held);
+        {
+            let _held = lock(directory.path()).unwrap();
+            assert_that!(
+                lock(directory.path()),
+                err(matches_pattern!(RecordsError::Locked { .. }))
+            );
+        }
         assert!(lock(directory.path()).is_ok());
     }
 

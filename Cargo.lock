@@ -822,6 +822,7 @@ dependencies = [
  "gh-runner-core",
  "gh-runner-incus",
  "gh-runner-tart",
+ "indoc",
  "mimalloc",
  "ratatui",
  "rustix",
@@ -862,6 +863,7 @@ name = "gh-runner-incus"
 version = "0.2.1"
 dependencies = [
  "gh-runner-core",
+ "indoc",
  "rustix",
  "serde",
  "serde_json",
