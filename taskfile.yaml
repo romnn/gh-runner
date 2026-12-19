@@ -39,20 +39,20 @@ tasks:
     lint:
         desc: "lint the workspace with clippy and ast-grep"
         cmds:
-            - cargo lint --workspace --all-features {{.CLI_ARGS}}
+            - cargo lint --workspace --all-features
             - task: lint:ast
 
     lint:fc:
         desc: "lint every feature combination on every configured target"
         cmds:
-            - cargo fc lint {{.CLI_ARGS}}
+            - cargo fc lint
             - task: lint:ast
 
     lint:fix:
         desc: "apply clippy fixes"
         aliases: [fix]
         cmds:
-            - cargo fixit --workspace --all-features {{.CLI_ARGS}}
+            - cargo fixit --workspace --all-features
             - task: lint:ast
 
     lint:ast:
