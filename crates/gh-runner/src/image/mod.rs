@@ -10,6 +10,18 @@ use std::path::Path;
 use std::process::Command;
 use std::time::SystemTime;
 
+cfg_select! {
+    unix => {
+        mod unix;
+        use unix::run;
+    }
+    _ => {
+        fn run(_command: Command, _name: &str, _github_token: bool) -> eyre::Result<()> {
+            eyre::bail!("image recipes run on Linux and macOS")
+        }
+    }
+}
+
 /// A base image gh-runner has a recipe for.
 #[derive(Clone, Copy, Debug, ValueEnum)]
 pub(crate) enum Recipe {
@@ -32,7 +44,7 @@ struct RecipeFile {
 
 const INCUS_HELPERS: RecipeFile = RecipeFile {
     path: "incus.sh",
-    contents: include_str!("../recipes/incus.sh"),
+    contents: include_str!("../../recipes/incus.sh"),
 };
 
 /// The provider whose recipes this host builds: tart on a Mac, incus elsewhere.
@@ -68,9 +80,9 @@ impl Recipe {
 
     fn script(self) -> &'static str {
         match self {
-            Self::Ubuntu22 => include_str!("../recipes/ubuntu22.sh"),
-            Self::Win25 => include_str!("../recipes/win25.sh"),
-            Self::MacosSequoia => include_str!("../recipes/macos-sequoia.sh"),
+            Self::Ubuntu22 => include_str!("../../recipes/ubuntu22.sh"),
+            Self::Win25 => include_str!("../../recipes/win25.sh"),
+            Self::MacosSequoia => include_str!("../../recipes/macos-sequoia.sh"),
         }
     }
 
@@ -80,42 +92,44 @@ impl Recipe {
                 INCUS_HELPERS,
                 RecipeFile {
                     path: "ubuntu22/ssh.pkr.hcl",
-                    contents: include_str!("../recipes/ubuntu22/ssh.pkr.hcl"),
+                    contents: include_str!("../../recipes/ubuntu22/ssh.pkr.hcl"),
                 },
                 RecipeFile {
                     path: "ubuntu22/build.ubuntu-22_04.pkr.hcl.patch",
-                    contents: include_str!("../recipes/ubuntu22/build.ubuntu-22_04.pkr.hcl.patch"),
+                    contents: include_str!(
+                        "../../recipes/ubuntu22/build.ubuntu-22_04.pkr.hcl.patch"
+                    ),
                 },
                 RecipeFile {
                     path: "ubuntu22/install.sh.patch",
-                    contents: include_str!("../recipes/ubuntu22/install.sh.patch"),
+                    contents: include_str!("../../recipes/ubuntu22/install.sh.patch"),
                 },
             ],
             Self::Win25 => &[
                 INCUS_HELPERS,
                 RecipeFile {
                     path: "win25/autounattend.xml",
-                    contents: include_str!("../recipes/win25/autounattend.xml"),
+                    contents: include_str!("../../recipes/win25/autounattend.xml"),
                 },
                 RecipeFile {
                     path: "win25/firstlogon.ps1",
-                    contents: include_str!("../recipes/win25/firstlogon.ps1"),
+                    contents: include_str!("../../recipes/win25/firstlogon.ps1"),
                 },
                 RecipeFile {
                     path: "win25/ssh.pkr.hcl",
-                    contents: include_str!("../recipes/win25/ssh.pkr.hcl"),
+                    contents: include_str!("../../recipes/win25/ssh.pkr.hcl"),
                 },
                 RecipeFile {
                     path: "win25/build.windows-2025.pkr.hcl.patch",
-                    contents: include_str!("../recipes/win25/build.windows-2025.pkr.hcl.patch"),
+                    contents: include_str!("../../recipes/win25/build.windows-2025.pkr.hcl.patch"),
                 },
                 RecipeFile {
                     path: "win25/WindowsFeatures.Tests.ps1.patch",
-                    contents: include_str!("../recipes/win25/WindowsFeatures.Tests.ps1.patch"),
+                    contents: include_str!("../../recipes/win25/WindowsFeatures.Tests.ps1.patch"),
                 },
                 RecipeFile {
                     path: "win25/settle.ps1",
-                    contents: include_str!("../recipes/win25/settle.ps1"),
+                    contents: include_str!("../../recipes/win25/settle.ps1"),
                 },
             ],
             Self::MacosSequoia => &[],
@@ -352,129 +366,24 @@ fn write(path: &Path, contents: &str) -> eyre::Result<()> {
     std::fs::write(path, contents).wrap_err_with(|| format!("failed to write {}", path.display()))
 }
 
-/// How often to check whether the commands a recipe's script started have exited after it.
-#[cfg(unix)]
-const GROUP_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
-
-/// Runs the recipe's script to its end, with the token of `gh-runner up` in
-/// `GH_RUNNER_GITHUB_TOKEN` when `github_token` says so.
-///
-/// The script runs in its own process group, which holds every command it starts.
-/// gh-runner passes an interrupt or termination on to the whole group, so the script and its
-/// build stop together, and keeps waiting, and holding the lock, until every process in the
-/// group has exited.
-#[cfg(unix)]
-fn run(mut command: Command, name: &str, github_token: bool) -> eyre::Result<()> {
-    use std::io::Write as _;
-    use std::os::unix::process::CommandExt as _;
-    use tokio::signal::unix::{SignalKind, signal};
-
-    // A process outside the terminal's foreground group stops when it reads from the
-    // terminal, and the script needs no input.
-    command.process_group(0).stdin(std::process::Stdio::null());
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .wrap_err("failed to start the async runtime")?;
-    let status = runtime.block_on(async {
-        if github_token {
-            let token = gh_runner_core::github::token(std::env::var("GH_TOKEN").ok()).await?;
-            command.env("GH_RUNNER_GITHUB_TOKEN", token);
-        }
-        // Listening for these signals replaces their default action, which would end gh-runner
-        // and release the lock while the script still runs.
-        // In a group of its own the script no longer gets the terminal's interrupt itself.
-        let mut interrupts =
-            signal(SignalKind::interrupt()).wrap_err("failed to listen for interrupts")?;
-        let mut terminations =
-            signal(SignalKind::terminate()).wrap_err("failed to listen for terminations")?;
-        let mut child = tokio::process::Command::from(command)
-            .spawn()
-            .wrap_err("failed to run bash")?;
-        // The group's id is the script's process id, and stays in use while any process of
-        // the group is alive.
-        let group = child.id().ok_or_eyre("bash exited before it started")?;
-        let status = loop {
-            let signal = tokio::select! {
-                status = child.wait() => break status.wrap_err("failed to wait for bash")?,
-                _ = interrupts.recv() => "-INT",
-                _ = terminations.recv() => "-TERM",
-            };
-            kill(signal, group).await;
-        };
-        // A command the script started can outlive it, such as a build VM's tool that has
-        // not stopped yet, and a second build must not start beside it.
-        // A failed write must not panic and skip the wait below.
-        if kill("-0", group).await {
-            writeln!(
-                std::io::stderr(),
-                "waiting for the commands of the {name} recipe to exit"
-            )
-            .ok();
-        }
-        while kill("-0", group).await {
-            let signal = tokio::select! {
-                () = tokio::time::sleep(GROUP_CHECK_INTERVAL) => continue,
-                _ = interrupts.recv() => "-INT",
-                _ = terminations.recv() => "-TERM",
-            };
-            kill(signal, group).await;
-        }
-        eyre::Ok(status)
-    })?;
-    if status.success() {
-        Ok(())
-    } else {
-        eyre::bail!("the {name} recipe failed with {status}")
-    }
-}
-
-/// Sends `signal`, an option of `kill` such as `-TERM`, to every process in the process group
-/// `group`, and returns whether one received it; `-0` only checks that one exists.
-#[cfg(unix)]
-async fn kill(signal: &str, group: u32) -> bool {
-    use std::io::Write as _;
-
-    let result = tokio::process::Command::new("kill")
-        .args([signal, "--", &format!("-{group}")])
-        .stderr(std::process::Stdio::null())
-        .status()
-        .await;
-    match result {
-        Ok(status) => status.success(),
-        Err(err) => {
-            writeln!(
-                std::io::stderr(),
-                "failed to run kill {signal} -- -{group}: {err}"
-            )
-            .ok();
-            false
-        }
-    }
-}
-
-#[cfg(not(unix))]
-fn run(_command: Command, _name: &str, _github_token: bool) -> eyre::Result<()> {
-    eyre::bail!("image recipes run on Linux and macOS")
-}
-
 #[cfg(test)]
 mod tests {
     use super::{Image, incus_images, tart_images, utc_date};
     use color_eyre::eyre;
+    use indoc::indoc;
     use std::time::{Duration, UNIX_EPOCH};
 
     /// Only the final aliases count: the staged `-new` alias of a build, the Windows base
     /// install and other projects' images do not.
     #[test]
     fn incus_lists_the_final_aliases_only() -> eyre::Result<()> {
-        let json = r#"[
+        let json = indoc! {r#"[
             {"aliases": [{"name": "gh-runner/ubuntu22-new", "description": ""}], "size": 1, "uploaded_at": "2026-11-28T19:00:00Z"},
             {"aliases": [{"name": "gh-runner/win25-base-26100.32230", "description": ""}], "size": 2, "uploaded_at": "2026-11-27T10:00:00Z"},
             {"aliases": [{"name": "other/ubuntu22", "description": ""}], "size": 3, "uploaded_at": "2026-11-26T10:00:00Z"},
             {"aliases": [], "size": 4, "uploaded_at": "2026-11-25T10:00:00Z"},
             {"aliases": [{"name": "gh-runner/ubuntu22", "description": ""}], "size": 27943643188, "uploaded_at": "2026-11-28T19:15:26.879621148Z"}
-        ]"#;
+        ]"#};
         assert_eq!(
             incus_images(json, &["gh-runner/ubuntu22", "gh-runner/win25"])?,
             [Image {
@@ -490,12 +399,12 @@ mod tests {
     /// earlier VM a build moves aside.
     #[test]
     fn tart_lists_the_finished_vm_only() -> eyre::Result<()> {
-        let json = r#"[
+        let json = indoc! {r#"[
             {"Source": "local", "Name": "gh-runner-build-macos-sequoia", "Disk": 220, "Size": 110, "State": "running"},
             {"Source": "local", "Name": "gh-runner-macos-sequoia-earlier", "Disk": 220, "Size": 100, "State": "stopped"},
             {"Source": "local", "Name": "gh-runner-mac-macos-sequoia-8c-16g-a1b2c3d4e5f6", "Disk": 220, "Size": 5, "State": "running"},
             {"Source": "local", "Name": "gh-runner-macos-sequoia", "Disk": 220, "Size": 105, "State": "stopped"}
-        ]"#;
+        ]"#};
         assert_eq!(
             tart_images(json, &["gh-runner-macos-sequoia"])?,
             [Image {

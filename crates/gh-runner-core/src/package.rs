@@ -11,7 +11,7 @@ use std::path::PathBuf;
 pub(crate) enum PackageError {
     #[error(transparent)]
     GitHub(#[from] GitHubError),
-    #[error("GitHub offers no runner package for {os} on {arch}")]
+    #[error("no runner package from GitHub for {os} on {arch}")]
     Missing {
         os: &'static str,
         arch: &'static str,

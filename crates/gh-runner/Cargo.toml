@@ -26,11 +26,15 @@ tokio.workspace = true
 mimalloc = "0"
 
 [target.'cfg(unix)'.dependencies]
+indoc.workspace = true
 # `gh-runner ps --watch` draws its dashboard with ratatui, waits for keys with rustix, which
 # also checks that it owns the terminal, and takes signals with signal-hook.
 ratatui.workspace = true
 rustix = { workspace = true, features = ["event", "termios"] }
 signal-hook.workspace = true
+
+[dev-dependencies]
+indoc.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
 # The viewer's tests run it on a pseudo-terminal of its own.

@@ -1,4 +1,4 @@
-min-age = "14d"
+min-age = "7d"
 
 [global]
 # docs/go.mod only pins the documentation site's Hugo theme.

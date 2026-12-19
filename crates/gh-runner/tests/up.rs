@@ -3,6 +3,7 @@
 
 #![cfg(unix)]
 
+use indoc::formatdoc;
 use rustix::process::{Pid, Signal, kill_process, test_kill_process};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -10,6 +11,7 @@ use std::time::{Duration, Instant};
 // Clippy allows `unwrap` in tests only inside `#[test]` functions and `#[cfg(test)]` modules.
 #[cfg(test)]
 mod setup {
+    use indoc::formatdoc;
     use std::os::unix::fs::PermissionsExt as _;
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, ExitStatus, Stdio};
@@ -34,10 +36,14 @@ mod setup {
             };
             std::fs::write(
                 setup.path().join("gh-runner.toml"),
-                format!(
-                    "[[runners]]\nrepositories = [\"o/*\"]\nprovider = \"{provider}\"\n\
-                     image = \"i\"\ncpus = 2\nmemory = \"2GiB\"\n"
-                ),
+                formatdoc! {r#"
+                    [[runners]]
+                    repositories = ["o/*"]
+                    provider = "{provider}"
+                    image = "i"
+                    cpus = 2
+                    memory = "2GiB"
+                "#},
             )
             .unwrap();
             setup
@@ -54,7 +60,11 @@ mod setup {
         /// Puts the shell script `body` on the `PATH` of `up` as `name`.
         pub(crate) fn command(&self, name: &str, body: &str) {
             let path = self.bin().join(name);
-            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            let script = formatdoc! {"
+                #!/bin/sh
+                {body}
+            "};
+            std::fs::write(&path, script).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
 
@@ -103,7 +113,11 @@ fn sigterm_during_the_token_lookup_kills_gh() {
     let pid_file = setup.path().join("gh.pid");
     setup.command(
         "gh",
-        &format!("echo $$ > '{}'\nexec sleep 30", pid_file.display()),
+        &formatdoc! {"
+            echo $$ > '{}'
+            exec sleep 30",
+            pid_file.display()
+        },
     );
 
     let mut up = setup.up(Stdio::null(), Stdio::inherit());

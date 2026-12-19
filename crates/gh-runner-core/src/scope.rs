@@ -490,6 +490,7 @@ mod tests {
     use crate::status::LabelQueue;
     use crate::up::UpError;
     use googletest::prelude::*;
+    use indoc::indoc;
     use std::num::NonZeroU32;
     use std::sync::LazyLock;
     use std::time::Duration;
@@ -498,14 +499,14 @@ mod tests {
     /// One runner kind serving `romnn/*` and the exact repository `other/exact`.
     static CONFIG: LazyLock<Config> = LazyLock::new(|| {
         Config::parse(
-            r#"
+            indoc! {r#"
                 [[runners]]
                 repositories = ["romnn/*", "other/exact"]
                 provider = "incus"
                 image = "ubuntu22"
                 cpus = 4
                 memory = "8GiB"
-            "#,
+            "#},
             &HostResources {
                 cpus: NonZeroU32::new(64).unwrap(),
                 memory: "128GiB".parse().unwrap(),
@@ -544,7 +545,7 @@ mod tests {
     /// `big-8c-16g` no public repository.
     static TWO_KINDS: LazyLock<Config> = LazyLock::new(|| {
         Config::parse(
-            r#"
+            indoc! {r#"
                 [[runners]]
                 repositories = ["romnn/*"]
                 provider = "incus"
@@ -559,7 +560,7 @@ mod tests {
                 image = "big"
                 cpus = 8
                 memory = "16GiB"
-            "#,
+            "#},
             &HostResources {
                 cpus: NonZeroU32::new(64).unwrap(),
                 memory: "128GiB".parse().unwrap(),
@@ -858,7 +859,7 @@ mod tests {
     #[test]
     fn a_label_change_drops_the_count() {
         let config = Config::parse(
-            r#"
+            indoc! {r#"
                 [[runners]]
                 repositories = ["first/*"]
                 provider = "incus"
@@ -871,7 +872,7 @@ mod tests {
                 image = "b"
                 cpus = 4
                 memory = "8GiB"
-            "#,
+            "#},
             &HostResources {
                 cpus: NonZeroU32::new(64).unwrap(),
                 memory: "128GiB".parse().unwrap(),
@@ -1081,14 +1082,14 @@ mod tests {
     fn a_new_repository_under_the_pinned_name_stops_up_only_when_held() {
         let now = Instant::now();
         let config = Config::parse(
-            r#"
+            indoc! {r#"
                 [[runners]]
                 repositories = ["o/app", "o/*"]
                 provider = "incus"
                 image = "ubuntu22"
                 cpus = 4
                 memory = "8GiB"
-            "#,
+            "#},
             &HostResources {
                 cpus: NonZeroU32::new(64).unwrap(),
                 memory: "128GiB".parse().unwrap(),

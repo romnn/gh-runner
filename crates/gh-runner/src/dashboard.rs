@@ -889,6 +889,7 @@ mod tests {
         Phase, PhaseChangeSnapshot, QueueSnapshot, RateLimitSnapshot, Snapshot, Stage, VmSnapshot,
     };
     use gh_runner_core::{Level, Message};
+    use indoc::formatdoc;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
@@ -1033,7 +1034,7 @@ mod tests {
                 let column = line[..byte].chars().count();
                 Some((u16::try_from(row).unwrap(), u16::try_from(column).unwrap()))
             })
-            .unwrap_or_else(|| panic!("{text:?} not on the screen:\n{}", rows.join("\n")))
+            .unwrap_or_else(|| panic!("{text:?} not on the screen: {rows:#?}"))
     }
 
     /// Returns the foreground color of the cell where `text` starts.
@@ -1119,7 +1120,13 @@ mod tests {
             "│    2m  × failed to check for a started job",
             "│    1m  • job build started",
         ] {
-            assert!(text.contains(line), "{line:?} in\n{text}");
+            assert!(
+                text.contains(line),
+                "{}",
+                formatdoc! {"
+                    {line:?} in
+                    {text}"}
+            );
         }
         assert!(text.contains("esc events"), "{text}");
     }

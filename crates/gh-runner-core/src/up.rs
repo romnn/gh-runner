@@ -97,6 +97,8 @@ pub enum UpError {
     },
     /// VMs an earlier run left behind could not be deleted, so nothing is admitted.
     #[error(
+        // thiserror takes a plain format string, so `indoc!` cannot write it.
+        // ast-grep-ignore: rust-multiline-string-needs-indoc
         "VMs an earlier run left behind could not be deleted; delete them, then start again:\n{vms}"
     )]
     UndeletedVms {
@@ -1336,6 +1338,7 @@ mod tests {
     use crate::scope::{Held, Next, Scope};
     use crate::status::{LabelQueue, Phase, Stage, VmStatus};
     use googletest::prelude::*;
+    use indoc::indoc;
     use parking_lot::Mutex;
     use std::num::NonZeroU32;
     use std::ops::ControlFlow;
@@ -1373,8 +1376,14 @@ mod tests {
         ));
         // One runner kind serving every repository of `o`
         let config = Config::parse(
-            "[[runners]]\nrepositories = [\"o/*\"]\nprovider = \"incus\"\nimage = \"i\"\n\
-             cpus = 2\nmemory = \"2GiB\"\n",
+            indoc! {r#"
+                [[runners]]
+                repositories = ["o/*"]
+                provider = "incus"
+                image = "i"
+                cpus = 2
+                memory = "2GiB"
+            "#},
             &HostResources {
                 cpus: NonZeroU32::new(4).unwrap(),
                 memory: "8GiB".parse().unwrap(),
@@ -1521,7 +1530,8 @@ mod tests {
             })
             .unwrap();
         assert_eq!(phase(&mut state), Phase::Registering);
-        for next in [Phase::Waiting, Phase::Running, Phase::Removing] {
+        let after_registering = [Phase::Waiting, Phase::Running, Phase::Removing];
+        for next in after_registering {
             state.runners.follow(Event::Phase { id, phase: next });
             assert_eq!(phase(&mut state), next);
         }
@@ -2581,7 +2591,8 @@ mod tests {
         fn a_second_sigterm_exits_at_once_with_stderr_full() {
             let directory = tempfile::tempdir().unwrap();
             // Large writes first, then single bytes, so not even a short line fits
-            let (reader, writer) = std::io::pipe().unwrap();
+            // The reader stays open to the end, so the pipe stays full rather than broken.
+            let (_reader, writer) = std::io::pipe().unwrap();
             let flags = rustix::fs::fcntl_getfl(&writer).unwrap();
             rustix::fs::fcntl_setfl(&writer, flags | rustix::fs::OFlags::NONBLOCK).unwrap();
             while rustix::io::write(&writer, &[0; 4096]).is_ok() {}
@@ -2590,7 +2601,6 @@ mod tests {
             let child = start_signal_child(directory.path(), false, writer);
 
             let code = sigterm_twice(child, directory.path());
-            drop(reader);
             assert_eq!(code, Some(130));
         }
 

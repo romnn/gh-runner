@@ -860,6 +860,8 @@ async fn let_runner_end(
     let end = session.end.take();
     let request = async {
         match end {
+            // Closing the input is the request.
+            // ast-grep-ignore: no-explicit-drop
             Some(EndRequest::CloseInput(input)) => drop(input),
             Some(EndRequest::Script(script)) => drop(ssh.run_script(vm, script).await),
             None => {}
@@ -1130,6 +1132,7 @@ pub(crate) mod tests {
     use crate::ssh::Ssh;
     use crate::status::Phase;
     use googletest::prelude::*;
+    use indoc::{formatdoc, indoc};
     use parking_lot::Mutex;
     use std::num::NonZeroU32;
     use std::path::{Path, PathBuf};
@@ -1141,10 +1144,15 @@ pub(crate) mod tests {
 
     pub(crate) fn config(name: &str, cpus: u32, memory: &str) -> Config {
         Config::parse(
-            &format!(
-                "[[runners]]\nrepositories = [\"o/r\"]\nprovider = \"incus\"\nimage = \"i\"\n\
-                 name = \"{name}\"\ncpus = {cpus}\nmemory = \"{memory}\"\n"
-            ),
+            &formatdoc! {r#"
+                [[runners]]
+                repositories = ["o/r"]
+                provider = "incus"
+                image = "i"
+                name = "{name}"
+                cpus = {cpus}
+                memory = "{memory}"
+            "#},
             &HostResources {
                 cpus: NonZeroU32::new(64).unwrap(),
                 memory: "128GiB".parse().unwrap(),
@@ -1182,7 +1190,10 @@ pub(crate) mod tests {
     #[test]
     fn job_ids_follow_the_workflow_syntax() {
         assert_eq!(job_id("build\r\n").as_deref(), Some("build"));
-        assert_eq!(job_id("_build-2\nignored").as_deref(), Some("_build-2"));
+        let two_lines = indoc! {"
+            _build-2
+            ignored"};
+        assert_eq!(job_id(two_lines).as_deref(), Some("_build-2"));
         // Nothing, an escape sequence, a space, a leading digit, or one past the limit
         for id in ["", "te\u{1b}[2Jst", "a b", "1st", &"a".repeat(101)] {
             assert_eq!(job_id(id), None, "{id}");
@@ -1478,7 +1489,7 @@ pub(crate) mod tests {
         for _ in 0..4 {
             assert!(run_runner(&context, false).await);
         }
-        assert_that!(destroyed.lock().len(), eq(4));
+        assert_that!(*destroyed.lock(), len(eq(4)));
         assert_that!(context.records.vms(), is_empty());
 
         // The refusals are session events, about no VM, and the retries for the same reasons
@@ -1850,6 +1861,8 @@ pub(crate) mod tests {
             let (_shutdown, mut shutdown) = watch::channel(Stop::None);
             let registered =
                 register_as(&context, RunnerId::default(), &events, &mut shutdown).await;
+            // Closing the sender ends the questions the other future answers.
+            // ast-grep-ignore: no-explicit-drop
             drop(events);
             registered
         };
@@ -2010,6 +2023,8 @@ pub(crate) mod tests {
             question.reply.send(decision).unwrap();
         };
         let (retired, ()) = tokio::join!(runner.retire(7), answer);
+        // Closing the sender ends the loop below once it has read every event.
+        // ast-grep-ignore: no-explicit-drop
         drop(events);
         let mut phases = Vec::new();
         while let Some(event) = received.recv().await {

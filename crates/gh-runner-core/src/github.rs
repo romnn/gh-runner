@@ -50,10 +50,10 @@ pub enum GitHubError {
     #[error("no GitHub token: log in with `gh auth login` or set GH_TOKEN")]
     NoToken,
     /// The request could not be sent or its response not read.
-    #[error("GitHub request failed")]
+    #[error("the GitHub request failed")]
     Http(#[source] octocrab::Error),
     /// GitHub asked to wait before the next request.
-    #[error("GitHub rate limit reached; retrying in {}s", wait.as_secs())]
+    #[error("the GitHub rate limit is reached; retrying in {}s", wait.as_secs())]
     RateLimited {
         /// How long to wait.
         wait: Duration,
@@ -67,7 +67,7 @@ pub enum GitHubError {
     #[error("a demand read was not sent during a GitHub rate-limit backoff")]
     DemandBackoff,
     /// GitHub answered with an error status.
-    #[error("GitHub answered {status} for {path}: {message}")]
+    #[error("status {status} from GitHub for {path}: {message}")]
     Status {
         /// The HTTP status code.
         status: u16,
@@ -905,7 +905,7 @@ fn next_link(link: &str) -> Option<String> {
         let (url, parameters) = part.split_once(';')?;
         parameters
             .split(';')
-            .any(|parameter| parameter.trim() == "rel=\"next\"")
+            .any(|parameter| parameter.trim() == r#"rel="next""#)
             .then(|| {
                 url.trim()
                     .trim_start_matches('<')
@@ -961,6 +961,7 @@ fn rate_limit_wait(
 /// request with what `respond` returns for it.
 #[cfg(test)]
 pub(crate) mod test_server {
+    use indoc::formatdoc;
     use std::sync::Arc;
     use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 
@@ -1051,12 +1052,15 @@ pub(crate) mod test_server {
                         // The connection stays open, unanswered, as long as this task waits.
                         std::future::pending::<()>().await;
                     }
-                    let mut response = format!(
-                        "HTTP/1.1 {} X\r\ncontent-type: application/json\r\n\
-                         content-length: {}\r\nconnection: close\r\n",
+                    let mut response = formatdoc! {"
+                        HTTP/1.1 {} X\r
+                        content-type: application/json\r
+                        content-length: {}\r
+                        connection: close\r
+                        ",
                         reply.status,
                         reply.body.len()
-                    );
+                    };
                     for header in &reply.headers {
                         response.push_str(header);
                         response.push_str("\r\n");
@@ -1079,6 +1083,7 @@ mod tests {
         demand_pause, next_link, rate_limit_wait,
     };
     use googletest::prelude::*;
+    use indoc::indoc;
     use parking_lot::Mutex;
     use serde::Deserialize;
     use std::sync::Arc;
@@ -1188,17 +1193,17 @@ mod tests {
                     .lock()
                     .push(format!("{} {}", request.path, if_none_match.unwrap_or("-")));
                 let (status, headers, body) = match (request.path.as_str(), if_none_match) {
-                    ("/single?per_page=100", Some("\"a\"")) => (304, vec![], ""),
-                    ("/single?per_page=100", _) => (200, vec!["etag: \"a\""], r#"{"items": [1]}"#),
+                    ("/single?per_page=100", Some(r#""a""#)) => (304, vec![], ""),
+                    ("/single?per_page=100", _) => (200, vec![r#"etag: "a""#], r#"{"items": [1]}"#),
                     ("/paged?per_page=100", _) => (
                         200,
                         vec![
-                            "etag: \"b\"",
-                            "link: </paged?per_page=100&page=2>; rel=\"next\"",
+                            r#"etag: "b""#,
+                            r#"link: </paged?per_page=100&page=2>; rel="next""#,
                         ],
                         r#"{"items": [1]}"#,
                     ),
-                    _ => (200, vec!["etag: \"c\""], r#"{"items": [2]}"#),
+                    _ => (200, vec![r#"etag: "c""#], r#"{"items": [2]}"#),
                 };
                 Some(Reply {
                     status,
@@ -1233,7 +1238,7 @@ mod tests {
                 eq("/single?per_page=100 -"),
                 eq("/paged?per_page=100 -"),
                 eq("/paged?per_page=100&page=2 -"),
-                eq("/single?per_page=100 \"a\""),
+                eq(r#"/single?per_page=100 "a""#),
                 eq("/paged?per_page=100 -"),
                 eq("/paged?per_page=100&page=2 -"),
             ]
@@ -1258,11 +1263,11 @@ mod tests {
                     request.path,
                     request.if_none_match.as_deref().unwrap_or("-")
                 ));
-                let next = "link: </grown?per_page=100&page=2>; rel=\"next\"";
+                let next = r#"link: </grown?per_page=100&page=2>; rel="next""#;
                 let (status, headers, body) = match request.path.as_str() {
                     "/grown?per_page=100&page=2" => (200, vec![], r#"{"items": [2]}"#),
                     _ if request.if_none_match.is_some() => (304, vec![next], ""),
-                    _ if requests.len() == 1 => (200, vec!["etag: \"g\""], r#"{"items": [1]}"#),
+                    _ if requests.len() == 1 => (200, vec![r#"etag: "g""#], r#"{"items": [1]}"#),
                     _ => (200, vec![next], r#"{"items": [1]}"#),
                 };
                 Some(Reply {
@@ -1293,7 +1298,7 @@ mod tests {
             *requests.lock(),
             elements_are![
                 eq("/grown?per_page=100 -"),
-                eq("/grown?per_page=100 \"g\""),
+                eq(r#"/grown?per_page=100 "g""#),
                 eq("/grown?per_page=100 -"),
                 eq("/grown?per_page=100&page=2 -"),
             ]
@@ -1333,8 +1338,14 @@ mod tests {
         assert_eq!(gets.load(Ordering::Relaxed), 2);
 
         let label = crate::config::Config::parse(
-            "[[runners]]\nrepositories = [\"o/r\"]\nprovider = \"incus\"\nimage = \"i\"\n\
-             cpus = 2\nmemory = \"2GiB\"\n",
+            indoc! {r#"
+                [[runners]]
+                repositories = ["o/r"]
+                provider = "incus"
+                image = "i"
+                cpus = 2
+                memory = "2GiB"
+            "#},
             &crate::config::HostResources {
                 cpus: std::num::NonZeroU32::new(4).unwrap(),
                 memory: "8GiB".parse().unwrap(),
@@ -1424,7 +1435,7 @@ mod tests {
         );
 
         // The last page links back only.
-        let last = "<https://api.github.com/x?page=1>; rel=\"first\", <https://api.github.com/x?page=4>; rel=\"prev\"";
+        let last = r#"<https://api.github.com/x?page=1>; rel="first", <https://api.github.com/x?page=4>; rel="prev""#;
         assert_eq!(next_link(last), None);
     }
 }

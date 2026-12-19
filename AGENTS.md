@@ -21,6 +21,9 @@ Run checks through the taskfile, as CI does:
 
 - `task test` and `task test:fc` run the tests, `task test:doc` the doctests.
 - `task lint:fc` lints every feature combination on Linux, Windows and macOS targets.
+  It also runs ast-grep with the rules in `.ast-grep/shared`, which `task lint:ast` runs alone.
+  Never edit that copy: `mise install` writes it from the release `mise.lock` pins.
+- `task cooldown:check` fails on a dependency younger than the window in `cooldown.toml`.
 - `task spellcheck` checks spelling, and `task lint:actions` checks the workflows.
 - `task lint:shell` checks the image recipes with ShellCheck.
 - `task format` formats the code.

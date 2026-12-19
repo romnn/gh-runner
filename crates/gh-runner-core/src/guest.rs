@@ -7,7 +7,7 @@
 //! `actions-runner/job-started`, which tells gh-runner that the runner took a job, and which.
 
 use crate::provider::GuestOs;
-use indoc::formatdoc;
+use indoc::{formatdoc, indoc};
 
 /// What [`job_started_script`] prints once the runner has started a job.
 pub(crate) const JOB_STARTED: &str = "started";
@@ -147,16 +147,17 @@ pub(crate) fn runner_start(
 
 /// The Windows console functions the start script calls, as the PowerShell type
 /// `GhRunner.Console`.
-const CONSOLE_API: &str = r#"Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-namespace GhRunner {
-    public static class Console {
-        [DllImport("kernel32.dll")] public static extern bool SetConsoleCtrlHandler(IntPtr handler, bool add);
-        [DllImport("kernel32.dll")] public static extern bool GenerateConsoleCtrlEvent(uint ctrlEvent, uint processGroupId);
+const CONSOLE_API: &str = indoc! {r#"
+    Add-Type -TypeDefinition @'
+    using System;
+    using System.Runtime.InteropServices;
+    namespace GhRunner {
+        public static class Console {
+            [DllImport("kernel32.dll")] public static extern bool SetConsoleCtrlHandler(IntPtr handler, bool add);
+            [DllImport("kernel32.dll")] public static extern bool GenerateConsoleCtrlEvent(uint ctrlEvent, uint processGroupId);
+        }
     }
-}
-'@"#;
+    '@"#};
 
 /// The script that asks a Windows guest's runner to end its job: it creates the stop marker
 /// that the start script looks for.
@@ -177,27 +178,27 @@ const WINDOWS_STOP_SCRIPT: &str = "New-Item -ItemType File -Force -Path stop-run
 /// input, which must still send the TERM.
 /// Job control (`set -m`) keeps its background jobs from starting with SIGINT ignored, which
 /// `bash` would otherwise do and the wrapper then could not forward.
-const SUPERVISOR: &str = r##"
-set -e
-IFS= read -r jit_config
-mkdir -p actions-runner
-tar -xzf "$1" -C actions-runner
-rm "$1"
-cd actions-runner
-printf "#!/bin/sh\nprintf %%s \"\$GITHUB_JOB\" > \"%s/job-started\"\n" "$PWD" > job-started.sh
-chmod +x job-started.sh
-export ACTIONS_RUNNER_HOOK_JOB_STARTED="$PWD/job-started.sh"
-export RUNNER_MANUALLY_TRAP_SIG=1
-set +e -m
-WRAPPER < /dev/null &
-runner=$!
-{ read -r _; kill -TERM "$runner"; } &
-reader=$!
-wait "$runner"
-status=$?
-kill "$reader" 2> /dev/null
-exit "$status"
-"##;
+const SUPERVISOR: &str = indoc! {r##"
+    set -e
+    IFS= read -r jit_config
+    mkdir -p actions-runner
+    tar -xzf "$1" -C actions-runner
+    rm "$1"
+    cd actions-runner
+    printf "#!/bin/sh\nprintf %%s \"\$GITHUB_JOB\" > \"%s/job-started\"\n" "$PWD" > job-started.sh
+    chmod +x job-started.sh
+    export ACTIONS_RUNNER_HOOK_JOB_STARTED="$PWD/job-started.sh"
+    export RUNNER_MANUALLY_TRAP_SIG=1
+    set +e -m
+    WRAPPER < /dev/null &
+    runner=$!
+    { read -r _; kill -TERM "$runner"; } &
+    reader=$!
+    wait "$runner"
+    status=$?
+    kill "$reader" 2> /dev/null
+    exit "$status"
+"##};
 
 /// Returns the script that prints [`JOB_STARTED`] once the runner has started a job.
 ///
@@ -378,7 +379,14 @@ mod tests {
     #[test]
     fn supervisor_exits_with_the_wrapper() {
         let directory = tempfile::tempdir().unwrap();
-        let mut child = start_supervisor(directory.path(), GuestOs::Linux, "#!/bin/sh\nexit 3\n");
+        let mut child = start_supervisor(
+            directory.path(),
+            GuestOs::Linux,
+            indoc::indoc! {"
+                #!/bin/sh
+                exit 3
+            "},
+        );
 
         assert_that!(exit_status(&mut child).code(), some(eq(3)));
     }
@@ -470,7 +478,13 @@ mod tests {
         let shell = directory.path().join("login-shell");
         std::fs::write(
             &shell,
-            "#!/bin/sh\nprintf '%s' \"$1\" > login\nshift\ncd /\nexec /bin/sh \"$@\"\n",
+            indoc::indoc! {r#"
+                #!/bin/sh
+                printf '%s' "$1" > login
+                shift
+                cd /
+                exec /bin/sh "$@"
+            "#},
         )
         .unwrap();
         std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -478,7 +492,10 @@ mod tests {
         let mut child = start_supervisor(
             directory.path(),
             GuestOs::MacOs,
-            "#!/bin/sh\nprintf '%s' \"$*\" > ran\n",
+            indoc::indoc! {r#"
+                #!/bin/sh
+                printf '%s' "$*" > ran
+            "#},
         );
 
         assert_that!(exit_status(&mut child).code(), some(eq(0)));

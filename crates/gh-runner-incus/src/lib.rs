@@ -160,6 +160,8 @@ impl Provider for Incus {
                 None
             };
             create(vm).await.map_err(other)?;
+            // Another launch may copy its image once incus created this VM, before it boots.
+            // ast-grep-ignore: no-explicit-drop
             drop(copying);
             start(vm).await.map_err(other)
         })
@@ -251,11 +253,11 @@ async fn lacking_space(pool: &str, image: &str) -> Result<Option<String>, IncusE
     // Both directories exist only for a daemon with its state in `INCUS_DIRECTORY`.
     let mut spaces = Vec::new();
     for path in &paths {
-        #[cfg(unix)]
-        let available = free_space(path)?;
-        // An incus daemon runs on Linux only, so none is local here.
-        #[cfg(not(unix))]
-        let available = None;
+        let available = cfg_select! {
+            unix => free_space(path)?,
+            // An incus daemon runs on Linux only, so none is local here.
+            _ => None,
+        };
         let Some(available) = available else {
             return Ok(None);
         };
@@ -610,6 +612,7 @@ mod tests {
         parse, read,
     };
     use gh_runner_core::provider::{Arch, Destroyed, GuestOs, Provider as _, VmSpec};
+    use indoc::indoc;
     use std::net::{IpAddr, Ipv4Addr};
     use std::num::NonZeroU32;
     use std::path::Path;
@@ -633,7 +636,7 @@ mod tests {
 
     /// An instance with the incus agent, trimmed from `incus list --format json`: the guest
     /// names its interface `enp5s0` and also runs Docker's bridge.
-    const WITH_AGENT: &str = r#"{
+    const WITH_AGENT: &str = indoc! {r#"{
         "name": "gh-runner-host-ubuntu22-2c-2g-abc123",
         "architecture": "x86_64",
         "expanded_config": {
@@ -663,10 +666,10 @@ mod tests {
                 }
             }
         }
-    }"#;
+    }"#};
 
     /// A Windows instance without the agent: its state has no network.
-    const WITHOUT_AGENT: &str = r#"{
+    const WITHOUT_AGENT: &str = indoc! {r#"{
         "name": "gh-runner-host-win25-2c-2g-abc123",
         "architecture": "x86_64",
         "expanded_config": {
@@ -677,7 +680,7 @@ mod tests {
             "eth0": {"name": "eth0", "network": "incusbr0", "type": "nic"}
         },
         "state": {"network": null}
-    }"#;
+    }"#};
 
     #[test]
     fn agent_address_is_the_nics_ipv4_address() {
@@ -708,11 +711,11 @@ mod tests {
         assert_eq!(instance.os(), GuestOs::Windows);
 
         let leases: Vec<Lease> = serde_json::from_str(
-            r#"[
+            indoc! {r#"[
                 {"hostname": "incusbr0.gw", "hwaddr": "", "address": "10.144.119.1", "type": "gateway"},
                 {"hostname": "w", "hwaddr": "10:66:6a:7c:97:c6", "address": "fd42::2", "type": "dynamic"},
                 {"hostname": "w", "hwaddr": "10:66:6a:7c:97:c6", "address": "10.144.119.250", "type": "dynamic"}
-            ]"#,
+            ]"#},
         )
         .unwrap();
         assert_eq!(
@@ -727,7 +730,7 @@ mod tests {
     #[test]
     fn agent_address_without_a_managed_network() {
         let instance: Instance = serde_json::from_str(
-            r#"{
+            indoc! {r#"{
                 "name": "gh-runner-host-ubuntu22-2c-2g-abc123",
                 "architecture": "aarch64",
                 "expanded_config": {"image.os": "ubuntu"},
@@ -738,7 +741,7 @@ mod tests {
                     "hwaddr": "00:16:3e:00:00:01",
                     "addresses": [{"family": "inet", "address": "192.168.1.20", "scope": "global"}]
                 }}}
-            }"#,
+            }"#},
         )
         .unwrap();
         let nic = instance.nic().unwrap();
