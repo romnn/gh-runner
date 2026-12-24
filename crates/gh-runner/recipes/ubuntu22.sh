@@ -104,6 +104,12 @@ trap - EXIT
 # setup.
 vm_ssh 'sudo usermod -aG docker runner'
 
+# systemd-networkd makes its DHCP client id from the machine id, so VMs that shared the build VM's
+# would get the same IP address.
+# Each VM generates its own at its first boot when `/etc/machine-id` is empty and D-Bus's file holds
+# no copy to take it from.
+vm_ssh 'sudo rm -f /var/lib/dbus/machine-id && sudo truncate -s 0 /etc/machine-id'
+
 incus stop "$vm"
 publish "$image" description="gh-runner ubuntu22, actions/runner-images $runner_images_tag"
 delete_vm
