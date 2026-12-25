@@ -147,22 +147,22 @@ A build needs 32 CPUs and 64 GiB of memory, more than GitHub's standard runners 
    queued: ubuntu22-4c-8g 3 (read 34s ago)
    GitHub: 3581 of 5000 requests left, resets in 3m
 
-   NAME                                           REPOSITORY          LABEL           PHASE    TIME  JOB
-   gh-runner-builder-ubuntu22-4c-8g-3iozft9s1u9o  romnn/gh-runner-qa  ubuntu22-4c-8g  running  18s   matrix
+   NAME                                           REPOSITORY  LABEL           PHASE    TIME  JOB
+   gh-runner-builder-ubuntu22-4c-8g-3iozft9s1u9o  owner/app   ubuntu22-4c-8g  running  18s   matrix
 
    latest messages:
      16m ago  guest images authorize the SSH key ~/.local/state/gh-runner/id_ed25519.pub
      16m ago  runs-on: ubuntu22-4c-8g  (incus image gh-runner/ubuntu22, 4 CPUs, 8GiB memory)
-     16m ago  serving romnn/gh-runner-qa, runs-on: ubuntu22-4c-8g
+     16m ago  serving owner/app, runs-on: ubuntu22-4c-8g
      16m ago  waiting for queued jobs; press Ctrl-C to stop
       8m ago  gh-runner-builder-ubuntu22-4c-8g-97y0dhyp2ypv: launched at 10.144.119.101
-      8m ago  gh-runner-builder-ubuntu22-4c-8g-97y0dhyp2ypv: registered in romnn/gh-runner-qa as runner 17
+      8m ago  gh-runner-builder-ubuntu22-4c-8g-97y0dhyp2ypv: registered in owner/app as runner 17
       8m ago  gh-runner-builder-ubuntu22-4c-8g-97y0dhyp2ypv: job matrix started
       7m ago  gh-runner-builder-ubuntu22-4c-8g-97y0dhyp2ypv: job matrix finished after 1m
       7m ago  gh-runner-builder-ubuntu22-4c-8g-97y0dhyp2ypv: VM deleted
       7m ago  gh-runner-builder-ubuntu22-4c-8g-97y0dhyp2ypv: runner registration deleted
      43s ago  gh-runner-builder-ubuntu22-4c-8g-3iozft9s1u9o: launched at 10.144.119.65
-     29s ago  gh-runner-builder-ubuntu22-4c-8g-3iozft9s1u9o: registered in romnn/gh-runner-qa as runner 18
+     29s ago  gh-runner-builder-ubuntu22-4c-8g-3iozft9s1u9o: registered in owner/app as runner 18
      18s ago  gh-runner-builder-ubuntu22-4c-8g-3iozft9s1u9o: job matrix started
    ```
 
