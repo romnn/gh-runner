@@ -83,7 +83,10 @@ starts.
 ## Runners that wait
 
 Sometimes a job goes to another runner, and a runner is left waiting. A runner that has waited 10
-minutes without a job removes itself, unless jobs of its label are still queued and need it.
+minutes without a job removes itself, unless a job that was queued only since then needs it. When a
+job of its label has been queued for 10 minutes too, GitHub does not give it to this runner, for
+example because the VM cannot reach GitHub. A new VM then starts for the job, and `up` names the file
+with the old runner's output.
 
 ## Several machines
 

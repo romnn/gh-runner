@@ -1162,8 +1162,12 @@ impl<'a> Admitter<'a> {
             Some(served) => match jobs {
                 Ok(jobs) => {
                     served.failing = false;
-                    let demand =
-                        RepositoryDemand::new(served.repository.clone(), &jobs, &served.labels);
+                    let demand = RepositoryDemand::new(
+                        served.repository.clone(),
+                        &jobs,
+                        &served.labels,
+                        &mut served.queued_since,
+                    );
                     served.counted = Some(Counted::new(started, &demand));
                     Some(demand)
                 }
@@ -1357,6 +1361,7 @@ mod tests {
     use googletest::prelude::*;
     use indoc::indoc;
     use parking_lot::Mutex;
+    use std::collections::HashMap;
     use std::num::NonZeroU32;
     use std::ops::ControlFlow;
     use std::sync::Arc;
@@ -1461,6 +1466,7 @@ mod tests {
             status: "queued".to_owned(),
             labels: vec![label.to_string()],
             created_at: "2026-11-28T03:00:00Z".to_owned(),
+            runner_name: None,
         }
     }
 
@@ -1579,6 +1585,49 @@ mod tests {
                 ..
             })]
         );
+    }
+
+    /// A runner that a read shows with a job covers none of the jobs that read still lists as
+    /// queued, although the runner itself has not reported its job yet.
+    #[tokio::test]
+    async fn a_runner_that_a_read_shows_with_a_job_covers_no_other() {
+        let directory = tempfile::tempdir().unwrap();
+        let context = Arc::new(context(
+            FakeProvider::default(),
+            unused_github(),
+            directory.path(),
+        ));
+        let label = context.selection.config().runners[0].label.clone();
+        let shutdown = watch::Sender::new(Stop::None);
+        let (events, _events) = mpsc::unbounded_channel();
+        let mut state = Admitter::new(&context, &shutdown, events, scope_of_o_r(&context));
+        let [id] = reserve(&mut state, 1).try_into().unwrap();
+        state.runners.follow(Event::Phase {
+            id,
+            phase: Phase::Waiting,
+        });
+        let name = state.runners.admission.vms()[0].name.clone();
+
+        state
+            .demand_read(JobsRead {
+                jobs: Ok(vec![
+                    Job {
+                        status: "in_progress".to_owned(),
+                        runner_name: Some(name),
+                        ..queued_job(&label)
+                    },
+                    Job {
+                        id: 2,
+                        ..queued_job(&label)
+                    },
+                ]),
+                ..one_job(&context)
+            })
+            .unwrap();
+
+        let vms = state.runners.admission.vms();
+        let phases: Vec<Phase> = vms.iter().map(|vm| vm.phase).collect();
+        assert_eq!(phases, [Phase::Waiting, Phase::Launching]);
     }
 
     /// The cleanup after the drain shows the VMs whose deletion failed, which are still
@@ -2088,6 +2137,7 @@ mod tests {
             },
             &[queued_job(&label)],
             std::slice::from_ref(&label),
+            &mut HashMap::new(),
         );
         let [admitted] = state
             .runners
@@ -2653,6 +2703,7 @@ mod tests {
                 })
                 .collect::<Vec<_>>(),
             std::slice::from_ref(&label),
+            &mut HashMap::new(),
         );
         let kinds = state.scope.kinds().to_vec();
         let admitted = state.runners.admission.admit(&demand, &kinds, "host");

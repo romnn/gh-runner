@@ -4,6 +4,7 @@ use crate::config::Label;
 use crate::github::{ListedRunner, Repository, RepositoryId};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
+use tokio::time::Instant;
 
 /// Where a queued job can run: a repository and the label of a runner kind.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -20,6 +21,8 @@ pub(crate) struct Job {
     pub(crate) labels: Vec<String>,
     /// An RFC 3339 timestamp in UTC, such as `2026-11-28T03:00:00Z`.
     pub(crate) created_at: String,
+    /// The runner that took the job, if one did.
+    pub(crate) runner_name: Option<String>,
 }
 
 /// The queued jobs of one route.
@@ -28,13 +31,17 @@ pub(crate) struct RouteDemand {
     pub(crate) queued: usize,
     /// When the oldest queued job was created, as GitHub writes it.
     pub(crate) oldest: String,
+    /// Since when one of the jobs has been seen queued.
+    pub(crate) since: Instant,
 }
 
-/// The queued jobs of one repository per runner label, from one complete read of it.
+/// The queued jobs of one repository per runner label, and the runners that took one of its
+/// jobs, from one complete read of it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RepositoryDemand {
     pub(crate) repository: Repository,
     pub(crate) routes: HashMap<Label, RouteDemand>,
+    pub(crate) busy_runners: HashSet<String>,
 }
 
 impl RepositoryDemand {
@@ -42,11 +49,27 @@ impl RepositoryDemand {
     /// labels of the runner kinds that serve it.
     ///
     /// `jobs` may contain a job twice, as pages of a changing list can overlap.
-    pub(crate) fn new(repository: Repository, jobs: &[Job], labels: &[Label]) -> Self {
+    ///
+    /// `queued_since` holds since when each job has been seen queued, by its id.
+    /// It carries this from one read of the repository to the next, and keeps the jobs that are
+    /// still queued.
+    pub(crate) fn new(
+        repository: Repository,
+        jobs: &[Job],
+        labels: &[Label],
+        queued_since: &mut HashMap<u64, Instant>,
+    ) -> Self {
         let mut routes: HashMap<Label, RouteDemand> = HashMap::new();
-        let mut seen = HashSet::new();
+        let mut busy_runners = HashSet::new();
+        let seen_before = std::mem::take(queued_since);
+        let now = Instant::now();
         for job in jobs {
-            if job.status != "queued" || !seen.insert(job.id) {
+            if job.status != "queued" {
+                busy_runners.extend(job.runner_name.clone());
+                continue;
+            }
+            let since = seen_before.get(&job.id).copied().unwrap_or(now);
+            if queued_since.insert(job.id, since).is_some() {
                 continue;
             }
             let Some(label) = matching_label(&job.labels, labels) else {
@@ -55,15 +78,21 @@ impl RepositoryDemand {
             let entry = routes.entry(label.clone()).or_insert_with(|| RouteDemand {
                 queued: 0,
                 oldest: job.created_at.clone(),
+                since,
             });
             entry.queued += 1;
+            entry.since = entry.since.min(since);
             // GitHub writes every timestamp in the same UTC format, so the strings order
             // like the times they name.
             if job.created_at < entry.oldest {
                 entry.oldest.clone_from(&job.created_at);
             }
         }
-        Self { repository, routes }
+        Self {
+            repository,
+            routes,
+            busy_runners,
+        }
     }
 
     /// Returns the number of queued jobs for `label`.
@@ -113,8 +142,10 @@ mod tests {
     use crate::github::{ListedRunner, Repository, RepositoryId};
     use googletest::prelude::*;
     use indoc::indoc;
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     use std::num::NonZeroU32;
+    use std::time::Duration;
+    use tokio::time::Instant;
 
     fn labels() -> Vec<Label> {
         let config = Config::parse(
@@ -152,6 +183,7 @@ mod tests {
             status: status.to_owned(),
             labels: labels.iter().map(|&label| label.to_owned()).collect(),
             created_at: created_at.to_owned(),
+            runner_name: None,
         }
     }
 
@@ -163,15 +195,20 @@ mod tests {
     }
 
     fn demand(jobs: &[Job]) -> RepositoryDemand {
+        next_demand(jobs, &mut HashMap::new())
+    }
+
+    /// Counts a read of the same repository as the one that left `queued_since`.
+    fn next_demand(jobs: &[Job], queued_since: &mut HashMap<u64, Instant>) -> RepositoryDemand {
         let repository = Repository {
             id: RepositoryId(1),
             name: "o/r".parse().unwrap(),
         };
-        RepositoryDemand::new(repository, jobs, &labels())
+        RepositoryDemand::new(repository, jobs, &labels(), queued_since)
     }
 
-    #[test]
-    fn counts_distinct_queued_jobs_per_label() {
+    #[tokio::test(start_paused = true)]
+    async fn counts_distinct_queued_jobs_per_label() {
         let demand = demand(&[
             job(1, "queued", &["ubuntu22-4c-8g"], "2026-11-28T03:00:05Z"),
             // The same job again, from an overlapping page
@@ -179,12 +216,15 @@ mod tests {
             job(2, "queued", &["Ubuntu22-4C-8G"], "2026-11-28T03:00:01Z"),
             job(3, "queued", &["win25-8c-16g"], "2026-11-28T03:00:09Z"),
             // Not queued
-            job(
-                4,
-                "in_progress",
-                &["ubuntu22-4c-8g"],
-                "2026-11-28T02:00:00Z",
-            ),
+            Job {
+                runner_name: Some("gh-runner-a".to_owned()),
+                ..job(
+                    4,
+                    "in_progress",
+                    &["ubuntu22-4c-8g"],
+                    "2026-11-28T02:00:00Z",
+                )
+            },
             job(5, "completed", &["win25-8c-16g"], "2026-11-28T02:00:00Z"),
         ]);
 
@@ -193,10 +233,42 @@ mod tests {
             some(eq(&RouteDemand {
                 queued: 2,
                 oldest: "2026-11-28T03:00:01Z".to_owned(),
+                since: Instant::now(),
             }))
         );
         assert_eq!(demand.queued(&label("win25-8c-16g")), 1);
         assert_eq!(demand.routes.len(), 2);
+        assert_that!(
+            demand.busy_runners,
+            unordered_elements_are![eq("gh-runner-a")]
+        );
+    }
+
+    /// A route has waited as long as the job of it that was seen queued first, and a job that
+    /// another read shows running waits anew when it is queued again.
+    #[tokio::test(start_paused = true)]
+    async fn a_route_waits_since_its_first_queued_job_was_seen() {
+        let ubuntu = |id, status| job(id, status, &["ubuntu22-4c-8g"], "2026-11-28T03:00:00Z");
+        let mut queued_since = HashMap::new();
+        let mut waited = |jobs: &[Job]| {
+            next_demand(jobs, &mut queued_since).routes[&label("ubuntu22-4c-8g")]
+                .since
+                .elapsed()
+        };
+        let minute = Duration::from_mins(1);
+
+        assert_eq!(waited(&[ubuntu(1, "queued")]), Duration::ZERO);
+        tokio::time::advance(minute).await;
+        assert_eq!(waited(&[ubuntu(2, "queued"), ubuntu(1, "queued")]), minute);
+        tokio::time::advance(minute).await;
+        assert_eq!(
+            waited(&[ubuntu(1, "in_progress"), ubuntu(2, "queued")]),
+            minute
+        );
+        assert_eq!(
+            waited(&[ubuntu(1, "queued"), ubuntu(2, "completed")]),
+            Duration::ZERO
+        );
     }
 
     /// Only a job asking for exactly one label, a runner kind's, counts; extra labels, even

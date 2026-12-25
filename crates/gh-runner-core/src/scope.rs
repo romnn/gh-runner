@@ -41,6 +41,8 @@ pub(crate) struct Served {
     pub(crate) failing: bool,
     /// Its latest complete demand read, for the status.
     pub(crate) counted: Option<Counted>,
+    /// Since when each job its latest complete demand read shows queued has been seen queued.
+    pub(crate) queued_since: HashMap<u64, Instant>,
     /// The `ETag`s of its demand reads, which a read takes along while it runs.
     cache: PageCache,
     /// When its latest demand read started.
@@ -417,6 +419,7 @@ impl<'a> Scope<'a> {
                     labels,
                     failing: false,
                     counted: None,
+                    queued_since: HashMap::new(),
                     cache: PageCache::default(),
                     read_at: None,
                 }
@@ -791,9 +794,15 @@ mod tests {
                 status: "queued".to_owned(),
                 labels: vec![label.to_string()],
                 created_at: "2026-11-28T03:00:00Z".to_owned(),
+                runner_name: None,
             })
             .collect();
-        let demand = RepositoryDemand::new(served.repository.clone(), &jobs, &[label]);
+        let demand = RepositoryDemand::new(
+            served.repository.clone(),
+            &jobs,
+            &[label],
+            &mut served.queued_since,
+        );
         served.counted = Some(Counted::new(read_at, &demand));
     }
 
@@ -885,7 +894,12 @@ mod tests {
         let listing = |name| complete(vec![row(1, name, "private", true)]);
         assert!(scope.apply(&listing("first/r"), &[], now).unwrap());
         let served = scope.served.get_mut(&RepositoryId(1)).unwrap();
-        let demand = RepositoryDemand::new(served.repository.clone(), &[], &served.labels);
+        let demand = RepositoryDemand::new(
+            served.repository.clone(),
+            &[],
+            &served.labels,
+            &mut served.queued_since,
+        );
         served.counted = Some(Counted::new(now, &demand));
         assert!(!scope.queue()[0].partial);
 
