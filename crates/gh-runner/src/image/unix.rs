@@ -6,14 +6,13 @@ use std::process::Command;
 /// How often to check whether the commands a recipe's script started have exited after it.
 const GROUP_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// Runs the recipe's script to its end, with the token of `gh-runner up` in
-/// `GH_RUNNER_GITHUB_TOKEN` when `github_token` says so.
+/// Runs the recipe's script to its end.
 ///
 /// The script runs in its own process group, which holds every command it starts.
 /// gh-runner passes an interrupt or termination on to the whole group, so the script and its
 /// build stop together, and keeps waiting, and holding the lock, until every process in the
 /// group has exited.
-pub(super) fn run(mut command: Command, name: &str, github_token: bool) -> eyre::Result<()> {
+pub(super) fn run(mut command: Command, name: &str) -> eyre::Result<()> {
     use std::io::Write as _;
     use std::os::unix::process::CommandExt as _;
     use tokio::signal::unix::{SignalKind, signal};
@@ -26,10 +25,6 @@ pub(super) fn run(mut command: Command, name: &str, github_token: bool) -> eyre:
         .build()
         .wrap_err("failed to start the async runtime")?;
     let status = runtime.block_on(async {
-        if github_token {
-            let token = gh_runner_core::github::token(std::env::var("GH_TOKEN").ok()).await?;
-            command.env("GH_RUNNER_GITHUB_TOKEN", token);
-        }
         // Listening for these signals replaces their default action, which would end gh-runner
         // and release the lock while the script still runs.
         // In a group of its own the script no longer gets the terminal's interrupt itself.

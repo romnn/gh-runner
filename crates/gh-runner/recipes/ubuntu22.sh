@@ -5,7 +5,6 @@
 #
 # `gh-runner image build ubuntu22` runs it with these variables:
 #
-# - `GH_RUNNER_GITHUB_TOKEN`: the GitHub token of `gh-runner up`.
 # - `GH_RUNNER_KEY`: gh-runner's SSH private key.
 # - `GH_RUNNER_WORK`: the directory for the runner-images checkout.
 # - `GH_RUNNER_STORAGE_POOL`: the storage pool from `gh-runner.toml`, when it names one.
@@ -44,11 +43,12 @@ cp "$images/images/ubuntu/templates/"{variable,locals}.ubuntu.pkr.hcl "$here/ubu
 patch --quiet --fuzz=0 -o "$templates/build.ubuntu-22_04.pkr.hcl" \
   "$images/images/ubuntu/templates/build.ubuntu-22_04.pkr.hcl" \
   "$here/ubuntu22/build.ubuntu-22_04.pkr.hcl.patch"
-# The template's scripts look up releases through GitHub's API, which answers only 60 requests an
-# hour for this host's address without a token, so its helper sends the token the VM gets below.
-helpers=images/ubuntu/scripts/helpers/install.sh
-git -C "$images" checkout -q -- "$helpers"
-patch --quiet --fuzz=0 "$images/$helpers" "$here/ubuntu22/install.sh.patch"
+# The template's scripts look up about 30 releases through GitHub's API without a login, for which
+# GitHub allows 60 requests an hour from this host's address, so they wait for the next hour's when
+# others used them up.
+scripts=images/ubuntu/scripts
+git -C "$images" checkout -q -- "$scripts"
+patch --quiet --fuzz=0 -p0 -d "$images/$scripts" <"$here/ubuntu22/scripts.patch"
 
 # The template's first step fails on a VM it has already run on, so every build starts from a new
 # one.
@@ -83,22 +83,8 @@ packages=$(curl -fsSL "$canonical_manifest" | cut -f1 | grep -v '^snap:' | sed '
 vm_ssh "sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $packages >/dev/null &&
   sudo touch /etc/waagent.conf"
 
-# The token goes in through incus rather than over SSH, whose host key is not checked, and `/run`
-# is in memory, so it never reaches the image.
-# `command` skips the `incus` wrapper, which would give the VM an empty standard input instead of
-# the header.
-# The trap removes the file on every exit from here, also from a VM a failed build leaves for
-# inspection, and stops that VM when the file cannot be removed, which clears `/run`.
-trap 'command incus exec "$vm" -- rm -f /run/gh-runner/github-auth </dev/null ||
-  command incus stop --force "$vm" </dev/null ||
-  echo "could not remove the GitHub token from $vm; delete that VM" >&2' EXIT
-command incus exec "$vm" -- \
-  sh -c 'umask 077 && mkdir -p /run/gh-runner && cat >/run/gh-runner/github-auth' \
-  <<<"Authorization: Bearer $GH_RUNNER_GITHUB_TOKEN"
 (cd "$templates" && packer build -var image_os=ubuntu22 -var image_version="${runner_images_tag#*/}" \
   -var vm_address="$(vm_ip)" -var ssh_key="$key" .)
-incus exec "$vm" -- rm -f /run/gh-runner/github-auth
-trap - EXIT
 
 # GitHub's runner user belongs to the `docker` group, which the image leaves to the runner's own
 # setup.
