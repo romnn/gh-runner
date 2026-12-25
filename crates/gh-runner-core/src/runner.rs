@@ -477,7 +477,8 @@ impl Runner<'_> {
         }
 
         // Run
-        let start = guest::runner_start(vm.os, &package_name, &jit_config.encoded)?;
+        let sets_disk = self.kind.disk.is_some();
+        let start = guest::runner_start(vm.os, &package_name, &jit_config.encoded, sets_disk)?;
         let log_path = self.log_path();
         let log = std::fs::File::create(&log_path).map_err(|source| ServeError::Log {
             path: log_path.clone(),

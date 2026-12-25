@@ -67,10 +67,15 @@ pub(crate) struct RunnerStart {
 /// On macOS the wrapper runs in the guest user's login shell, as macOS sets `PATH` and the
 /// variables of the image's tools, such as Homebrew's, only in the profiles a login shell
 /// reads.
+///
+/// With `sets_disk`, the VM's disk can be larger than its image's.
+/// Linux and macOS guests grow their system partition by themselves, and on Windows the start
+/// script does it.
 pub(crate) fn runner_start(
     os: GuestOs,
     package: &str,
     jit_config: &str,
+    sets_disk: bool,
 ) -> Result<RunnerStart, GuestError> {
     // Both values end up inside single quotes, so neither may contain a quote.
     let plain_file_name = !package.is_empty()
@@ -106,6 +111,12 @@ pub(crate) fn runner_start(
         // unpacks the runner is not lost.
         // Windows PowerShell keeps a process's exit code only once its handle was read.
         GuestOs::Windows => {
+            // On a disk of the image's size, `diskpart` only says that no space is left.
+            let grow_disk = if sets_disk {
+                "'select volume C', 'extend' | diskpart\n"
+            } else {
+                ""
+            };
             return Ok(RunnerStart {
                 command: crate::ssh::shell(os).to_owned(),
                 input: formatdoc! {r#"
@@ -117,7 +128,7 @@ pub(crate) fn runner_start(
                     Expand-Archive -Path '{package}' -DestinationPath actions-runner
                     Remove-Item '{package}'
                     Set-Location actions-runner
-                    $marker = Join-Path $PWD 'job-started'
+                    {grow_disk}$marker = Join-Path $PWD 'job-started'
                     Set-Content -Path job-started.ps1 -Value "[IO.File]::WriteAllText('$marker', [string]`$env:GITHUB_JOB)"
                     $env:ACTIONS_RUNNER_HOOK_JOB_STARTED = Join-Path $PWD 'job-started.ps1'
                     {CONSOLE_API}
@@ -249,6 +260,7 @@ mod tests {
             GuestOs::Linux,
             "actions-runner-linux-x64-2.330.0.tar.gz",
             "abc+/=",
+            false,
         )
         .unwrap();
         assert_that!(start.command, starts_with("bash -c '"));
@@ -265,12 +277,16 @@ mod tests {
 
         // Windows: the whole script on the input, and a stop script that creates the marker
         // the start script looks for
-        let start = runner_start(
-            GuestOs::Windows,
-            "actions-runner-win-x64-2.330.0.zip",
-            "abc",
-        )
-        .unwrap();
+        let windows_start = |sets_disk| {
+            runner_start(
+                GuestOs::Windows,
+                "actions-runner-win-x64-2.330.0.zip",
+                "abc",
+                sets_disk,
+            )
+            .unwrap()
+        };
+        let start = windows_start(false);
         assert_that!(
             start.input,
             contains_substring("'/c', 'run.cmd', '--jitconfig', 'abc'")
@@ -286,6 +302,12 @@ mod tests {
             WINDOWS_STOP_SCRIPT,
             contains_substring("-Path stop-runner ")
         );
+
+        // A runner with a `disk` of its own also grows `C:`, and nothing else differs.
+        let grow_disk = "'select volume C', 'extend' | diskpart\n";
+        let larger = windows_start(true);
+        assert_that!(larger.input, contains_substring(grow_disk));
+        assert_eq!(larger.input.replace(grow_disk, ""), start.input);
     }
 
     /// The supervisor travels inside single quotes, so it may contain none.
@@ -298,15 +320,15 @@ mod tests {
     #[test]
     fn runner_start_refuses_unsafe_values() {
         assert_that!(
-            runner_start(GuestOs::Linux, "x'; rm -rf ~; '", "abc"),
+            runner_start(GuestOs::Linux, "x'; rm -rf ~; '", "abc", false),
             err(matches_pattern!(GuestError::PackageName(_)))
         );
         assert_that!(
-            runner_start(GuestOs::Linux, "../x.tar.gz", "abc"),
+            runner_start(GuestOs::Linux, "../x.tar.gz", "abc", false),
             err(matches_pattern!(GuestError::PackageName(_)))
         );
         assert_that!(
-            runner_start(GuestOs::MacOs, "x.tar.gz", "abc'"),
+            runner_start(GuestOs::MacOs, "x.tar.gz", "abc'", false),
             err(matches_pattern!(GuestError::JitConfig))
         );
     }
@@ -337,7 +359,7 @@ mod tests {
             .unwrap();
         assert!(status.success());
 
-        let start = runner_start(os, "runner.tar.gz", "abc+/=").unwrap();
+        let start = runner_start(os, "runner.tar.gz", "abc+/=", false).unwrap();
         let mut child = Command::new("sh")
             .args(["-c", &start.command])
             .current_dir(directory)
