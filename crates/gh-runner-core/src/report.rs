@@ -53,8 +53,8 @@ struct Kept {
 
 /// Where `gh-runner up` sends its status and its messages.
 ///
-/// It prints each message, to standard output or, for a problem, standard error, a VM's
-/// message after the VM's name, and keeps the latest status and the latest 200 messages for
+/// It prints each message on one line, to standard output or, for a problem, standard error, a
+/// VM's message after the VM's name, and keeps the latest status and the latest 200 messages for
 /// `gh-runner ps`.
 #[derive(Debug)]
 pub struct Reporter {
@@ -90,30 +90,32 @@ impl Reporter {
 
     /// Reports `text`, a message of the session's progress.
     pub fn print(&self, text: impl Into<String>) {
-        self.message(text.into(), Level::Info, None);
+        self.message(text, Level::Info, None);
     }
 
     /// Reports `text`, a message about a problem.
     pub fn eprint(&self, text: impl Into<String>) {
-        self.message(text.into(), Level::Error, None);
+        self.message(text, Level::Error, None);
     }
 
     /// Reports `text`, a message of detail, which `gh-runner ps --watch` leaves out.
     pub(crate) fn detail(&self, text: impl Into<String>) {
-        self.message(text.into(), Level::Detail, None);
+        self.message(text, Level::Detail, None);
     }
 
     /// Reports `text`, a message of the progress of the VM named `vm`.
     pub(crate) fn vm_print(&self, vm: &str, text: impl Into<String>) {
-        self.message(text.into(), Level::Info, Some(vm));
+        self.message(text, Level::Info, Some(vm));
     }
 
     /// Reports `text`, a message about a problem of the VM named `vm`.
     pub fn vm_eprint(&self, vm: &str, text: impl Into<String>) {
-        self.message(text.into(), Level::Error, Some(vm));
+        self.message(text, Level::Error, Some(vm));
     }
 
-    fn message(&self, text: String, level: Level, vm: Option<&str>) {
+    fn message(&self, text: impl Into<String>, level: Level, vm: Option<&str>) {
+        // A message is one line of plain text, also where it quotes a program's output.
+        let text = text.into().replace(char::is_control, " ");
         let line = match vm {
             Some(vm) => format!("{vm}: {text}"),
             None => text.clone(),
@@ -194,5 +196,15 @@ mod tests {
                 age_secs: 0,
             })
         );
+    }
+
+    /// A message that quotes a program's output stays on one line and holds no control characters.
+    #[test]
+    fn a_message_holds_no_control_characters() {
+        let reporter = Reporter::new();
+        reporter.vm_eprint("gh-runner-a", "ssh failed: a\u{1b}[1mb\u{9b}c\u{d}\u{a}d");
+
+        let messages = reporter.snapshot(Instant::now()).messages;
+        assert_eq!(messages[0].text, "ssh failed: a [1mb c  d");
     }
 }

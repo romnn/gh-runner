@@ -503,7 +503,7 @@ impl Runner<'_> {
                     self.stop_runner(vm, &mut session, shutdown).await;
                     return Ok(());
                 }
-                status = session.child.wait() => {
+                status = session.wait() => {
                     let status = status.map_err(|source| SshError::Spawn { program: "ssh", source })?;
                     if started.is_none()
                         && let JobState::Started(job) = self.job_state_at_exit(probe.take()).await
@@ -895,7 +895,7 @@ async fn let_runner_end(
     };
     let ended = async {
         tokio::select! {
-            status = session.child.wait() => status,
+            status = session.wait() => status,
             never = request => match never {},
         }
     };
@@ -2192,6 +2192,7 @@ pub(crate) mod tests {
             let input = child.stdin.take();
             RunnerSession {
                 child,
+                output: tokio::task::JoinSet::new(),
                 end: input.map(EndRequest::CloseInput),
             }
         }
