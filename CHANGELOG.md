@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- While `gh-runner up` serves, it tries every 5 minutes again to delete a runner registration that
+  GitHub refused to delete, also one that an earlier run left. A runner that GitHub counted busy for a
+  while no longer stops an idle `up` that loses its network.
 - VMs of the `ubuntu22` image each generate their own machine id, so each gets an IP address of its
   own. Build the image again with `gh-runner image build ubuntu22` to get this, and clear the machine
   id of a Linux image of your own before you publish it, as the page on base images shows.

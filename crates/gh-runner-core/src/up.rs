@@ -13,9 +13,12 @@ use crate::package::Packages;
 use crate::provider::BoxFuture;
 #[cfg(unix)]
 use crate::ps;
-use crate::records::{self, Records, RecordsError};
+use crate::records::{self, Records, RecordsError, RegistrationRecord};
 use crate::report::Reporter;
-use crate::runner::{self, Context, Event, Providers, Question, QuestionKind, Stop, VmDeletion};
+use crate::runner::{
+    self, Context, Event, LEFT_REGISTRATION_INTERVAL, Providers, Question, QuestionKind, Stop,
+    VmDeletion,
+};
 use crate::scope::{CONFIRM_INTERVAL, Counted, Held, Next, STALE_LISTING, Scope};
 use crate::selection::{Selection, SelectionError, Serving};
 use crate::ssh::{Ssh, SshError};
@@ -135,7 +138,7 @@ const STARTUP_CLEANUP_BUDGET: Duration = Duration::from_mins(2);
 /// The time between two listings of the repositories.
 const LISTING_INTERVAL: Duration = Duration::from_secs(30);
 
-/// How long to wait between two tries to delete the remaining registrations.
+/// How long to wait between two tries to delete the remaining registrations from a stop on.
 const REGISTRATION_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Prints each runner kind left out, then each one this run starts runners for, with its label
@@ -429,7 +432,11 @@ async fn delete_leftovers(context: &Context, pending: &mut Vec<String>) -> Resul
     // The VMs go first, so a 404 for the registration of a deleted VM drops its record.
     delete_vms(context, pending, &show_progress).await;
     for registration in registrations {
-        runner::resolve_registration(context, &registration, runner::unix_now()).await;
+        if let Err(reason) =
+            runner::resolve_registration(context, &registration, runner::unix_now()).await
+        {
+            context.reporter.vm_eprint(&registration.name, reason);
+        }
         show_progress();
     }
     let undeleted: Vec<String> = context
@@ -594,7 +601,13 @@ async fn settle_next<'a>(
         for registration in context.records.registrations() {
             settling
                 .entry(registration.name)
-                .or_insert_with_key(|name| Box::pin(resolve_until_settled(context, name.clone())));
+                .or_insert_with_key(|name| {
+                    let name = name.clone();
+                    Box::pin(async move {
+                        runner::resolve_until_gone(context, &name, REGISTRATION_RETRY_INTERVAL)
+                            .await;
+                    })
+                });
         }
         let looping = settling.len();
         settling.retain(|_, settled| settled.as_mut().poll(cx).is_pending());
@@ -605,28 +618,6 @@ async fn settle_next<'a>(
         }
     })
     .await
-}
-
-/// Tries to delete the registration of the runner `name` until its record is gone, every
-/// [`REGISTRATION_RETRY_INTERVAL`].
-///
-/// A registration is tried also while its VM may still run: GitHub refuses one that runs a
-/// job, and one it deletes takes no new job.
-/// A registration whose VM is still recorded stays on a 404, and a later try drops it once the
-/// VM's deletion removed the VM record.
-/// The caller bounds the tries, including a request that waits for a rate limit to pass.
-/// A record whose request is cut short stays for the next start.
-async fn resolve_until_settled(context: &Context, name: String) {
-    loop {
-        let Some(registration) = context.records.registration(&name) else {
-            return;
-        };
-        runner::resolve_registration(context, &registration, runner::unix_now()).await;
-        if context.records.registration(&name).is_none() {
-            return;
-        }
-        tokio::time::sleep(REGISTRATION_RETRY_INTERVAL).await;
-    }
 }
 
 /// A finished demand read: the active jobs of a served repository, and the `ETag`s the read
@@ -739,6 +730,26 @@ async fn discover(
     }
 }
 
+/// Tries the registrations the startup cleanup left again until they are gone or a shutdown
+/// begins.
+///
+/// GitHub refuses to delete a runner it still counts busy, as it does for about 10 minutes after
+/// its VM died.
+fn retry_leftover_registrations(context: &Arc<Context>, shutdown: &watch::Sender<Stop>) {
+    for RegistrationRecord { name, .. } in context.records.registrations() {
+        let context = Arc::clone(context);
+        let mut shutdown = shutdown.subscribe();
+        tokio::spawn(async move {
+            let retries = async {
+                // The cleanup tried it just now.
+                tokio::time::sleep(LEFT_REGISTRATION_INTERVAL).await;
+                runner::resolve_until_gone(&context, &name, LEFT_REGISTRATION_INTERVAL).await;
+            };
+            runner::until_shutdown(&mut shutdown, retries).await;
+        });
+    }
+}
+
 /// Lists the repositories in the background and runs the admission loop of [`admit`] until a
 /// shutdown has stopped it.
 async fn admit_until_shutdown(
@@ -752,6 +763,7 @@ async fn admit_until_shutdown(
         events_sender.clone(),
         shutdown.subscribe(),
     ));
+    retry_leftover_registrations(context, shutdown);
     admit(
         Admitter::new(context, shutdown, events_sender, scope),
         events,
@@ -927,8 +939,7 @@ impl<'a> Admitter<'a> {
             // Every change to what the status shows ends an iteration.
             self.runners.publish(Stage::Serving, self.scope.queue());
             let wake = self.start_read();
-            let holding = !self.runners.admission.is_empty()
-                || self.runners.context.records.registration_count() > 0;
+            let holding = self.holding();
             tokio::select! {
                 // A shutdown wins over anything that is ready at the same time.
                 biased;
@@ -938,7 +949,8 @@ impl<'a> Admitter<'a> {
                     self.runners.task_ended(joined);
                 }
                 () = tokio::time::sleep_until(self.scope.stale_at()), if holding => {
-                    self.scope.check_fresh(Instant::now(), holding)?;
+                    // A runner's task may have dropped the last registration since.
+                    self.scope.check_fresh(Instant::now(), self.holding())?;
                 }
                 () = tokio::time::sleep_until(wake.unwrap_or_else(Instant::now)),
                     if wake.is_some() => {}
@@ -948,6 +960,11 @@ impl<'a> Admitter<'a> {
                 }
             }
         }
+    }
+
+    /// Returns whether a runner is reserved or a registration is recorded.
+    fn holding(&self) -> bool {
+        !self.runners.admission.is_empty() || self.runners.context.records.registration_count() > 0
     }
 
     /// Starts the demand read [`Scope::next_read`] decides on while none is in flight, and
@@ -1800,7 +1817,9 @@ mod tests {
         let record = registration(name, 7);
         context.records.add_registration(record.clone()).unwrap();
 
-        resolve_registration(&context, &record, unix_now()).await;
+        resolve_registration(&context, &record, unix_now())
+            .await
+            .unwrap_err();
 
         // The deletion is still asked for, and its 404 keeps the record, on disk too.
         assert_that!(

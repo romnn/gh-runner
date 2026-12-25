@@ -36,7 +36,8 @@ A second Ctrl-C exits at once and leaves the cleanup to the next start.
 `gh-runner up` first deletes what an earlier run left: its VMs, then its runner registrations. A VM
 it cannot delete keeps it from starting runners, and the cleanup gives up after two minutes, or at
 Ctrl-C, without starting any. Run `up` again once the cause is fixed, such
-as an incus daemon that was down.
+as an incus daemon that was down. A registration that GitHub refuses to delete, as it can still count
+the runner busy for about 10 minutes, does not hold `up` up: it tries again while it serves.
 
 A VM whose creation was cut short, by a crash or a stop during its launch, may still appear
 afterwards; any start that finds it deletes it. One that has not appeared a day after its launch is
