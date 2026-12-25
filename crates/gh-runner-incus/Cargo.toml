@@ -24,5 +24,9 @@ rustix = { workspace = true, features = ["fs"] }
 [dev-dependencies]
 indoc.workspace = true
 
+[target.'cfg(unix)'.dev-dependencies]
+# Holds the script that stands in for `incus` in tests.
+tempfile.workspace = true
+
 [lints]
 workspace = true

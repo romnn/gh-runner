@@ -3,8 +3,12 @@
 ## Unreleased
 
 - VMs of the `ubuntu22` image each generate their own machine id, so each gets an IP address of its
-  own. Build the image again with `gh-runner image build ubuntu22` to get this, and empty
-  `/etc/machine-id` in a Linux image of your own before you publish it.
+  own. Build the image again with `gh-runner image build ubuntu22` to get this, and clear the machine
+  id of a Linux image of your own before you publish it, as the page on base images shows.
+- gh-runner assigns each incus VM a free IPv4 address before it starts, and incus lets the VM use no
+  other, where incus leases the addresses on a Linux bridge, as on its default `incusbr0`. This needs
+  full access to incus, as members of the group `incus-admin` have, and a network interface without
+  `vlan` settings.
 - incus VMs no longer start again when the host restarts, so after a crash `gh-runner up` deletes
   the VMs it left behind instead of failing on a VM that incus is booting.
 - `gh-runner image build ubuntu22` needs no GitHub login and gives its build VM no token. It looks up
