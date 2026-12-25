@@ -18,8 +18,9 @@ require() {
 
 # incus reads instance configuration from a standard input that is not a terminal, and would wait
 # on it forever.
+# It translates what it prints, which these helpers read.
 incus() {
-  command incus "$@" </dev/null
+  LC_ALL=C command incus "$@" </dev/null
 }
 
 # The arguments that put a new VM on the storage pool from `gh-runner.toml`, or on incus's default
@@ -31,8 +32,9 @@ fi
 
 # The raw query in `publish` names the current project in its URL, so the name must need no
 # encoding there.
-# incus 6.0.0, which Ubuntu 24.04 ships, has no command that prints the name alone.
-project=$(incus info | sed -n 's/^  project: //p')
+# incus 6.0.0, which Ubuntu 24.04 ships, has no command that prints the name alone; `incus info`
+# prints YAML, which quotes a name that reads as a number.
+project=$(incus info | sed -n 's/^  project: //p' | tr -d '"')
 if [[ ! "$project" =~ ^[A-Za-z0-9_.-]+$ ]]; then
   echo "the incus project name '$project' has characters other than A-Z, a-z, 0-9, _, . and -" >&2
   exit 1
