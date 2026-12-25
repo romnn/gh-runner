@@ -42,6 +42,37 @@ gh-runner serves jobs only while `up` runs. Run it in a terminal you keep open, 
 multiplexer, or under your service manager. Ctrl-C stops it and deletes what it started; see
 [Stopping and cleaning up]({{< ref "stopping.md" >}}).
 
+With systemd, use a service of the user whose `gh` login it takes:
+
+```ini {title="~/.config/systemd/user/gh-runner.service"}
+[Unit]
+Description=Ephemeral GitHub Actions runners
+
+[Service]
+# The path that `command -v gh-runner` prints; %h is your home directory.
+ExecStart=%h/.cargo/bin/gh-runner up
+# A stop signals gh-runner alone, which then lets the runners end their jobs over their SSH sessions.
+KillMode=mixed
+# A stop takes about three minutes at most.
+TimeoutStopSec=4min
+# gh-runner also stops on its own, for example after five minutes without GitHub.
+Restart=on-failure
+RestartSec=1min
+
+[Install]
+WantedBy=default.target
+```
+
+```bash
+systemctl --user enable --now gh-runner
+loginctl enable-linger   # keeps it running while you are logged out
+```
+
+`KillMode` and `TimeoutStopSec` matter. By default, systemd signals the SSH sessions too, so the VMs go
+before their runners report the end of their jobs, and GitHub shows those jobs as running for about 10
+more minutes. It also kills a stop that takes longer than 90 seconds, which leaves VMs behind until the
+next start.
+
 ## Watch it
 
 `gh-runner ps` prints what `up` is doing: the budgets, the queues, each VM with its phase and job,
