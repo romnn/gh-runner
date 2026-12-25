@@ -1,0 +1,52 @@
+The runner-images scripts that ask GitHub's API for releases, changed to wait out GitHub's limit of
+60 requests an hour without a login: their helper asks again every minute for a little over an hour,
+and the scripts that called the API without the helper use it too.
+
+--- build/install-codeql-bundle.sh
++++ build/install-codeql-bundle.sh
+@@ -8,7 +8,7 @@
+ source $HELPER_SCRIPTS/install.sh
+ 
+ # Retrieve the latest major version of the CodeQL Action to use in the base URL for downloading the bundle.
+-releases=$(curl -fsSL "https://api.github.com/repos/github/codeql-action/releases")
++releases=$(get_github_api_json "repos/github/codeql-action/releases")
+ 
+ # Get the release tags starting with v[0-9] and sort them in descending order, then take the first major version.
+ codeql_action_latest_major_version=$(echo "$releases" |
+--- build/install-docker.sh
++++ build/install-docker.sh
+@@ -103,8 +103,7 @@
+ fi
+ 
+ # Download amazon-ecr-credential-helper
+-aws_latest_release_url="https://api.github.com/repos/awslabs/amazon-ecr-credential-helper/releases/latest"
+-aws_helper_url=$(curl -fsSL "${aws_latest_release_url}" | jq -r '.body' | awk -F'[()]' '/linux-'"${docker_arch}"'/ {print $2}')
++aws_helper_url=$(get_github_api_json "repos/awslabs/amazon-ecr-credential-helper/releases/latest" | jq -r '.body' | awk -F'[()]' '/linux-'"${docker_arch}"'/ {print $2}')
+ aws_helper_binary_path=$(download_with_retry "$aws_helper_url")
+ 
+ # Supply chain security - amazon-ecr-credential-helper
+--- build/install-swift.sh
++++ build/install-swift.sh
+@@ -11,7 +11,7 @@
+ 
+ # Install
+ image_label="ubuntu$(lsb_release -rs)"
+-swift_version=$(curl -fsSL "https://api.github.com/repos/apple/swift/releases/latest" | jq -r '.tag_name | match("[0-9.]+").string')
++swift_version=$(get_github_api_json "repos/apple/swift/releases/latest" | jq -r '.tag_name | match("[0-9.]+").string')
+ 
+ if is_x64; then
+   swift_release_name="swift-${swift_version}-RELEASE-${image_label}"
+--- helpers/install.sh
++++ helpers/install.sh
+@@ -61,9 +61,9 @@
+     local http_code
+ 
+     response_path=$(mktemp)
+-    interval=15
++    interval=60
+ 
+-    for ((retries=5; retries>0; retries--)); do
++    for ((retries=65; retries>0; retries--)); do
+         if http_code=$(curl -sSL -o "$response_path" -w '%{http_code}' "$url"); then
+             if [ "$http_code" -eq 200 ]; then
+                 cat "$response_path"

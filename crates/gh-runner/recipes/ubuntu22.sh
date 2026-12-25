@@ -44,11 +44,11 @@ patch --quiet --fuzz=0 -o "$templates/build.ubuntu-22_04.pkr.hcl" \
   "$images/images/ubuntu/templates/build.ubuntu-22_04.pkr.hcl" \
   "$here/ubuntu22/build.ubuntu-22_04.pkr.hcl.patch"
 # The template's scripts look up about 30 releases through GitHub's API without a login, for which
-# GitHub allows 60 requests an hour from this host's address, so their helper waits for the next
-# hour's when others used them up.
-helpers=images/ubuntu/scripts/helpers/install.sh
-git -C "$images" checkout -q -- "$helpers"
-patch --quiet --fuzz=0 "$images/$helpers" "$here/ubuntu22/install.sh.patch"
+# GitHub allows 60 requests an hour from this host's address, so they wait for the next hour's when
+# others used them up.
+scripts=images/ubuntu/scripts
+git -C "$images" checkout -q -- "$scripts"
+patch --quiet --fuzz=0 -p0 -d "$images/$scripts" <"$here/ubuntu22/scripts.patch"
 
 # The template's first step fails on a VM it has already run on, so every build starts from a new
 # one.

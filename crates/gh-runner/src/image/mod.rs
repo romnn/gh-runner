@@ -94,8 +94,8 @@ impl Recipe {
                     ),
                 },
                 RecipeFile {
-                    path: "ubuntu22/install.sh.patch",
-                    contents: include_str!("../../recipes/ubuntu22/install.sh.patch"),
+                    path: "ubuntu22/scripts.patch",
+                    contents: include_str!("../../recipes/ubuntu22/scripts.patch"),
                 },
             ],
             Self::Win25 => &[
