@@ -183,18 +183,21 @@ impl Provider for Incus {
         Box::pin(async move {
             let incus = self.client(Location::default());
             let remote = incus.read(&["remote", "get-default"]).await?;
-            let info = incus.read(&["info"]).await?;
+            let remote = remote.trim();
+            // The remote is named, as another one can become current in between.
+            let info = incus.read(&["info", &format!("{remote}:")]).await?;
             // YAML quotes a name that reads as a number.
             let project = info
                 .lines()
+                .skip_while(|line| *line != "environment:")
                 .find_map(|line| line.strip_prefix("  project: "))
                 .ok_or(IncusError::NoProject)?
-                .trim_matches('"');
+                .trim_matches(['"', '\'']);
             let pool = configured
                 .filter(|pool| !pool.is_empty())
                 .map(|pool| format!("/{pool}"))
                 .unwrap_or_default();
-            Ok(Some(format!("{}:{project}{pool}", remote.trim())))
+            Ok(Some(format!("{remote}:{project}{pool}")))
         })
     }
 
@@ -1217,7 +1220,7 @@ mod tests {
                 project=${INCUS_PROJECT:-$(cat current-project)}
                 case "$*" in
                 "remote get-default") echo box ;;
-                info) printf 'environment:\n  kernel: Linux\n  project: %s\n' "$project" ;;
+                "info box:") printf 'environment:\n  kernel: Linux\n  project: %s\n' "$project" ;;
                 *) [ "${INCUS_REMOTE:-box}/$project" = box/runners ] || { echo '[]'; exit; } ;;
                 esac
                 case "$*" in
