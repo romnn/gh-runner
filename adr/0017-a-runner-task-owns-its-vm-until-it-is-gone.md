@@ -30,6 +30,14 @@ While `up` serves, the task tries to delete the runner's registration, if one is
 after each try at the VM.
 The next try at the VM does not wait for that deletion, which a GitHub rate limit can delay
 for minutes; it is cut short, and its record stays for a later try.
+The try after the VM is gone can fail too, as GitHub counts a runner busy for about 10 minutes
+after its VM died.
+While `up` serves, the task therefore tries again every 5 minutes until the record is gone, after
+it released the reservation.
+A registration that an earlier run left, and that the cleanup at the start could not delete, gets
+the same loop.
+More frequent tries could use up GitHub's rate limit, as a registration request that GitHub left
+unanswered stays recorded for a day.
 
 From the moment a stop begins, `up` alone deletes registrations.
 The runner tasks stop their registration work then, and only finish their VM work.
@@ -84,6 +92,6 @@ A registration that is left is reported, and the next start tries it again.
 - [ADR 15](0015-a-stop-waits-a-bounded-time-for-its-runners.md), whose drain bounds the tries.
 - [ADR 16](0016-a-vm-record-goes-only-with-proof-its-vm-is-gone.md), whose `delete_vm` each try
   uses.
-- `run` and `remove` in `crates/gh-runner-core/src/runner.rs`, `Admission::held` in
-  `crates/gh-runner-core/src/admission.rs`, and `Runners::task_ended`, `clean_up_from_stop`
-  and `resolve_until_settled` in `crates/gh-runner-core/src/up.rs`.
+- `run`, `remove` and `resolve_until_gone` in `crates/gh-runner-core/src/runner.rs`, `Admission::held` in
+  `crates/gh-runner-core/src/admission.rs`, and `Runners::task_ended`,
+  `retry_leftover_registrations` and `clean_up_from_stop` in `crates/gh-runner-core/src/up.rs`.

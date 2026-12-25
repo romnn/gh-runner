@@ -48,6 +48,13 @@ const MAX_NAME_LEN: usize = 63;
 /// How long after a failed try at deleting its VM a runner task tries again.
 const DELETION_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 
+/// How long to wait between two tries to delete the registration of a runner that ended, while
+/// `up` serves.
+///
+/// Long enough for many of them to stay within GitHub's rate limit, as a registration request
+/// that GitHub left unanswered stays recorded for a day.
+pub(crate) const LEFT_REGISTRATION_INTERVAL: Duration = Duration::from_mins(5);
+
 /// How long after a launch was requested it may still create its VM when nobody saw it
 /// return, as when `up` was killed or its drain deadline cancelled the launch.
 ///
@@ -340,10 +347,10 @@ pub(crate) async fn run(
     remove(context, id, &record, &events, &mut shutdown).await;
 }
 
-/// Deletes the VM of the runner `id` until it is gone, then sends [`Event::VmGone`].
+/// Deletes the VM of the runner `id` until it is gone, then sends [`Event::VmGone`], and
+/// deletes the runner's registration, if one is recorded, until that is gone too.
 ///
-/// Each try at the VM is followed by one at the runner's registration, if one is recorded,
-/// so a 404 for the registration of a deleted VM drops its record.
+/// Each failed try at the VM is followed by one at the registration as well.
 /// A failure is reported once for each new reason.
 /// A failed try at the VM is followed by the next one [`DELETION_RETRY_INTERVAL`] later,
 /// which cuts short a registration deletion that still waits, as for a GitHub rate limit;
@@ -364,7 +371,9 @@ async fn remove(
         let last = *shutdown.borrow() != Stop::None;
         let VmDeletion::Failed(reason) = delete_vm(context, record).await else {
             notify(&context.reporter, events, Event::VmGone { id });
-            until_shutdown(shutdown, resolve_recorded(context, &record.name)).await;
+            let registration =
+                resolve_until_gone(context, &record.name, LEFT_REGISTRATION_INTERVAL);
+            until_shutdown(shutdown, registration).await;
             return;
         };
         // A reason an earlier try reported already is not repeated.
@@ -388,17 +397,33 @@ async fn remove(
         }
         // The deadline starts at the failed try, so the registration cannot delay the next.
         let retry_at = Instant::now() + DELETION_RETRY_INTERVAL;
-        let registration =
-            tokio::time::timeout_at(retry_at, resolve_recorded(context, &record.name));
+        let registration = resolve_until_gone(context, &record.name, LEFT_REGISTRATION_INTERVAL);
+        let registration = tokio::time::timeout_at(retry_at, registration);
         until_shutdown(shutdown, registration).await;
         until_shutdown(shutdown, tokio::time::sleep_until(retry_at)).await;
     }
 }
 
-/// Deletes the registration of the runner `name`, if one is recorded.
-async fn resolve_recorded(context: &Context, name: &str) {
-    if let Some(registration) = context.records.registration(name) {
-        resolve_registration(context, &registration, unix_now()).await;
+/// Tries to delete the registration of the runner `name` until its record is gone, every
+/// `interval`, and reports each new reason that it stays.
+///
+/// A registration is tried also while its VM may still run: GitHub refuses one that runs a
+/// job, and one it deletes takes no new job.
+/// A registration whose VM is still recorded stays on a 404, and a later try drops it once the
+/// VM's deletion removed the VM record.
+/// The caller bounds the tries, including a request that waits for a rate limit to pass.
+/// A record whose request is cut short stays for the next start.
+pub(crate) async fn resolve_until_gone(context: &Context, name: &str, interval: Duration) {
+    let mut reported = None;
+    while let Some(registration) = context.records.registration(name) {
+        let Err(reason) = resolve_registration(context, &registration, unix_now()).await else {
+            return;
+        };
+        if reported.as_ref() != Some(&reason) {
+            context.reporter.vm_eprint(name, reason.clone());
+            reported = Some(reason);
+        }
+        tokio::time::sleep(interval).await;
     }
 }
 
@@ -965,7 +990,8 @@ pub(crate) async fn delete_vm(context: &Context, vm: &VmRecord) -> VmDeletion {
 /// describes.
 const REGISTRATION_EXPIRY_SECS: u64 = 24 * 60 * 60;
 
-/// Deletes the runner a registration record names and drops the record.
+/// Deletes the runner a registration record names and drops the record, or returns why the
+/// record stays.
 ///
 /// A record with a runner id is deleted by id.
 /// GitHub answers 404 both for a runner that is gone and for a repository the `gh` login can
@@ -983,7 +1009,7 @@ pub(crate) async fn resolve_registration(
     context: &Context,
     registration: &RegistrationRecord,
     now: u64,
-) {
+) -> Result<(), String> {
     let Context {
         github, reporter, ..
     } = context;
@@ -1004,64 +1030,50 @@ pub(crate) async fn resolve_registration(
                     repository.name
                 ),
             );
-            drop_registration(context, name);
-            return;
+            return drop_registration(context, name);
         }
         None => match github.find_runner(repository.id, name).await {
             Ok(Some(runner_id)) => runner_id,
             Ok(None) => {
-                reporter.vm_eprint(
-                    name,
-                    format!(
-                        "its runner is not listed in {} yet; trying again later",
-                        repository.name
-                    ),
-                );
-                return;
+                return Err(format!(
+                    "its runner is not listed in {} yet; trying again later",
+                    repository.name
+                ));
             }
             Err(err) => {
-                reporter.vm_eprint(
-                    name,
-                    format!("looking up its runner failed: {}", error_chain(&err)),
-                );
-                return;
+                return Err(format!(
+                    "looking up its runner failed: {}",
+                    error_chain(&err)
+                ));
             }
         },
     };
     match github.delete_runner(repository.id, runner_id).await {
         Ok(Deletion::Deleted) => {
             reporter.vm_print(name, "runner registration deleted");
-            drop_registration(context, name);
+            drop_registration(context, name)
         }
         Ok(Deletion::NotFound) if context.records.vms().iter().all(|vm| vm.name != *name) => {
             reporter.vm_print(name, "runner registration not found; forgetting it");
-            drop_registration(context, name);
+            drop_registration(context, name)
         }
-        Ok(Deletion::NotFound) => {
-            reporter.vm_eprint(
-                name,
-                "runner registration not found while its VM may still run; trying again later",
-            );
-        }
-        Ok(Deletion::Busy) => {
-            reporter.vm_eprint(name, "GitHub reports the runner busy; trying again later");
-        }
-        Err(err) => {
-            reporter.vm_eprint(
-                name,
-                format!(
-                    "deleting the runner registration failed: {}",
-                    error_chain(&err)
-                ),
-            );
-        }
+        Ok(Deletion::NotFound) => Err(
+            "runner registration not found while its VM may still run; trying again later"
+                .to_owned(),
+        ),
+        Ok(Deletion::Busy) => Err("GitHub reports the runner busy; trying again later".to_owned()),
+        Err(err) => Err(format!(
+            "deleting the runner registration failed: {}",
+            error_chain(&err)
+        )),
     }
 }
 
-fn drop_registration(context: &Context, name: &str) {
-    if let Err(err) = context.records.remove_registration(name) {
-        context.reporter.vm_eprint(name, error_chain(&err));
-    }
+fn drop_registration(context: &Context, name: &str) -> Result<(), String> {
+    context
+        .records
+        .remove_registration(name)
+        .map_err(|err| error_chain(&err))
 }
 
 /// Returns the current time in seconds since the Unix epoch.
@@ -1115,8 +1127,8 @@ pub(crate) mod tests {
     use super::ServeError;
     use super::{
         Context, DELETION_RETRY_INTERVAL, Event, LAUNCH_SETTLE_TIME, MAX_NAME_LEN, Providers,
-        REGISTRATION_EXPIRY_SECS, Runner, Stop, VmDeletion, delete_vm, job_id,
-        resolve_registration, run, runner_name, unix_now,
+        REGISTRATION_EXPIRY_SECS, Runner, Stop, VmDeletion, delete_vm, job_id, remove,
+        resolve_registration, resolve_until_gone, run, runner_name, unix_now,
     };
     use crate::admission::{Admitted, RunnerId};
     use crate::config::{Config, HostResources, ProviderKind};
@@ -1597,6 +1609,77 @@ pub(crate) mod tests {
         );
     }
 
+    /// Answers the first `refusals` deletions of a runner as GitHub does while it still counts the
+    /// runner busy, and deletes it after that.
+    /// Counts the deletions in `tries`.
+    fn busy_at_first(refusals: usize, tries: &Arc<AtomicUsize>) -> test_server::Respond {
+        let tries = Arc::clone(tries);
+        Arc::new(move |_| {
+            Some(if tries.fetch_add(1, Ordering::Relaxed) < refusals {
+                Reply::json(
+                    422,
+                    r#"{"message": "Bad request - Runner gh-runner-a is currently running a job and cannot be deleted."}"#,
+                )
+            } else {
+                Reply::json(204, "")
+            })
+        })
+    }
+
+    /// A registration that GitHub refuses to delete is tried again until GitHub deletes it, and
+    /// the reason it stays is reported once.
+    #[tokio::test]
+    async fn a_refused_registration_is_tried_until_it_is_deleted() {
+        let directory = tempfile::tempdir().unwrap();
+        let tries = Arc::new(AtomicUsize::new(0));
+        let api = test_server::start(busy_at_first(2, &tries)).await;
+        let github = GitHub::with_api(&api, "token".to_owned()).unwrap();
+        let context = context(FakeProvider::default(), github, directory.path());
+        let record = registration(Some(7), 0);
+        context.records.add_registration(record.clone()).unwrap();
+
+        resolve_until_gone(&context, &record.name, Duration::from_millis(1)).await;
+
+        assert_eq!(tries.load(Ordering::Relaxed), 3);
+        assert_that!(context.records.registrations(), is_empty());
+        let mut messages = context.reporter.snapshot(Instant::now()).messages;
+        messages.retain(|message| message.level == Level::Error);
+        assert_that!(messages, len(eq(1)));
+    }
+
+    /// Once its VM is gone, a runner's task still holds on to a registration that GitHub refuses
+    /// to delete, until a stop hands it to `up`.
+    #[tokio::test]
+    async fn a_task_keeps_a_refused_registration_until_a_stop() {
+        let directory = tempfile::tempdir().unwrap();
+        let tries = Arc::new(AtomicUsize::new(0));
+        let api = test_server::start(busy_at_first(usize::MAX, &tries)).await;
+        let github = GitHub::with_api(&api, "token".to_owned()).unwrap();
+        let context = context(FakeProvider::default(), github, directory.path());
+        let record = registration(Some(7), 0);
+        context.records.add_registration(record).unwrap();
+        let (events, mut received) = mpsc::unbounded_channel();
+        let (stop, mut shutdown) = watch::channel(Stop::None);
+
+        let vm = launching(0);
+        let removal = async {
+            remove(&context, admitted(&context).id, &vm, &events, &mut shutdown).await;
+            *shutdown.borrow()
+        };
+        let stop_later = async {
+            while tries.load(Ordering::Relaxed) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            stop.send_replace(Stop::Interrupt);
+        };
+        let (ended_at, ()) = tokio::join!(removal, stop_later);
+
+        assert_eq!(ended_at, Stop::Interrupt);
+        assert!(reported_gone(&mut received));
+        assert_that!(context.records.registrations(), len(eq(1)));
+    }
+
     /// The record of the VM `gh-runner-a`, whose launch was requested `age_secs` ago and has
     /// not returned.
     fn launching(age_secs: u64) -> VmRecord {
@@ -1914,7 +1997,10 @@ pub(crate) mod tests {
             .records
             .add_registration(registration.clone())
             .unwrap();
-        resolve_registration(&context, &registration, unix_now()).await;
+        // The records say what the result does.
+        resolve_registration(&context, &registration, unix_now())
+            .await
+            .ok();
         context.records.registrations()
     }
 

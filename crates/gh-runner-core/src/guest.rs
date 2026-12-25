@@ -399,11 +399,12 @@ mod tests {
         // The wrapper as upstream's `run.sh` runs with `RUNNER_MANUALLY_TRAP_SIG`: it forwards
         // a TERM as an interrupt to the process group of its runner, which here records that
         // it was interrupted.
+        // The runner sleeps in short steps, as its shell runs the trap only between commands.
         let run_sh = indoc::indoc! {r#"
             #!/bin/bash
             set -m
             trap 'kill -INT -$PID' INT TERM
-            sh -c 'trap "touch interrupted; exit 1" INT; touch started; sleep 30' &
+            sh -c 'trap "touch interrupted; exit 1" INT; touch started; while sleep 0.1; do :; done' &
             PID=$!
             wait $PID
             trap - INT TERM
