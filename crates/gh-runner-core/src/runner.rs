@@ -252,25 +252,34 @@ pub(crate) async fn run(
         kind,
     } = admitted;
     let reporter = &context.reporter;
+    let provider = context.providers.get(kind.provider);
+    let configured = context.selection.config().location(kind.provider);
+    // A shutdown that began before the record is written skips the launch and leaves no
+    // record, so no cleanup has to delete a VM that was never created.
+    // A shutdown that begins after this step finds the launch under way: the drain lets it
+    // end or cancels it at its deadline, and the record written below covers its VM, as
+    // ADR 16 decides.
+    let Some(location) = until_shutdown(&mut shutdown, provider.location(configured)).await else {
+        notify(reporter, &events, Event::VmGone { id });
+        return;
+    };
+    let location = match location {
+        Ok(location) => location,
+        Err(err) => {
+            reporter.vm_eprint(
+                &name,
+                format!("not launched: {}", error_chain(err.as_ref())),
+            );
+            notify(reporter, &events, Event::VmGone { id });
+            return;
+        }
+    };
     let mut record = VmRecord {
         name: name.clone(),
         provider: kind.provider,
-        location: context
-            .selection
-            .config()
-            .location(kind.provider)
-            .map(str::to_owned),
+        location,
         launching_since: Some(unix_now()),
     };
-    // A shutdown that began before the record is written skips the launch and leaves no
-    // record, so no cleanup has to delete a VM that was never created.
-    // A shutdown that begins after this check finds the launch under way: the drain lets it
-    // end or cancels it at its deadline, and the record written below covers its VM, as
-    // ADR 16 decides.
-    if *shutdown.borrow() != Stop::None {
-        notify(reporter, &events, Event::VmGone { id });
-        return;
-    }
     if let Err(err) = context.records.add_vm(record.clone()) {
         // Without a record the VM was never created.
         reporter.vm_eprint(&name, format!("not launched: {}", error_chain(&err)));
@@ -278,7 +287,6 @@ pub(crate) async fn run(
         return;
     }
 
-    let provider = context.providers.get(kind.provider);
     let spec = VmSpec {
         name: name.clone(),
         image: kind.image.clone(),

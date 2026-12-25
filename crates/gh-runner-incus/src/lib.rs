@@ -100,6 +100,9 @@ pub enum IncusError {
         /// The command's arguments.
         command: String,
     },
+    /// `incus info` names no current project.
+    #[error("incus names no current project")]
+    NoProject,
     /// An instance to delete lacks gh-runner's marker, so gh-runner did not create it.
     #[error("instance {name} was not created by gh-runner; not deleting it")]
     NotCreatedByGhRunner {
@@ -170,6 +173,34 @@ pub enum IncusError {
 }
 
 impl Provider for Incus {
+    /// Returns the remote and the project that are current in incus now, which
+    /// `incus remote switch` and `incus project switch` change, with the configured storage pool,
+    /// as `<remote>:<project>` or `<remote>:<project>/<pool>`.
+    fn location<'a>(
+        &'a self,
+        configured: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Option<String>, ProviderError>> {
+        Box::pin(async move {
+            let incus = self.client(Location::default());
+            let remote = incus.read(&["remote", "get-default"]).await?;
+            let remote = remote.trim();
+            // The remote is named, as another one can become current in between.
+            let info = incus.read(&["info", &format!("{remote}:")]).await?;
+            // YAML quotes a name that reads as a number.
+            let project = info
+                .lines()
+                .skip_while(|line| *line != "environment:")
+                .find_map(|line| line.strip_prefix("  project: "))
+                .ok_or(IncusError::NoProject)?
+                .trim_matches(['"', '\'']);
+            let pool = configured
+                .filter(|pool| !pool.is_empty())
+                .map(|pool| format!("/{pool}"))
+                .unwrap_or_default();
+            Ok(Some(format!("{remote}:{project}{pool}")))
+        })
+    }
+
     /// Creates and starts the VM, and returns once it has an address.
     ///
     /// A `dir` pool copies the whole image for every VM, so a launch into one refuses with
@@ -178,14 +209,15 @@ impl Provider for Incus {
     fn launch<'a>(&'a self, vm: &'a VmSpec) -> BoxFuture<'a, Result<Vm, LaunchError>> {
         Box::pin(async move {
             let other = |err| LaunchError::Other(Box::new(err));
-            let pool = self.pool(vm.location.as_deref()).await.map_err(other)?;
+            let incus = self.client(Location::parse(vm.location.as_deref()));
+            let pool = incus.pool().await.map_err(other)?;
             let copying = if pool.driver == "dir" {
                 let Ok(copying) = self.copying.try_lock() else {
                     return Err(LaunchError::NoCapacity {
                         reason: "it creates another VM in a dir pool, one at a time".to_owned(),
                     });
                 };
-                if let Some(reason) = self
+                if let Some(reason) = incus
                     .lacking_space(&pool.name, &vm.image)
                     .await
                     .map_err(other)?
@@ -196,23 +228,27 @@ impl Provider for Incus {
             } else {
                 None
             };
-            self.create(vm).await.map_err(other)?;
+            incus.create(vm).await.map_err(other)?;
             // Another launch may copy its image once incus created this VM, before it boots.
             // ast-grep-ignore: no-explicit-drop
             drop(copying);
-            self.start(vm).await.map_err(other)
+            incus.start(vm).await.map_err(other)
         })
     }
 
-    /// Deletes the instance by name, which knows its own storage pool, and only when it
+    /// Deletes the instance by name in the remote and project of its location, and only when it
     /// carries gh-runner's marker.
+    ///
+    /// The location of a VM that gh-runner 0.2.1 or earlier created names neither, and the
+    /// current ones apply.
     fn destroy<'a>(
         &'a self,
         name: &'a str,
-        _location: Option<&'a str>,
+        location: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Destroyed, ProviderError>> {
         Box::pin(async move {
-            match self.instance(name).await {
+            let incus = self.client(Location::parse(location));
+            match incus.instance(name).await {
                 Ok(instance)
                     if instance.expanded_config.get(MARKER_KEY).map(String::as_str)
                         == Some("1") => {}
@@ -225,7 +261,7 @@ impl Provider for Incus {
                 Err(IncusError::Missing { .. }) => return Ok(Destroyed::Absent),
                 Err(err) => return Err(err.into()),
             }
-            match self.incus(&["delete", "--force", name]).await {
+            match incus.incus(&["delete", "--force", name]).await {
                 Ok(_) => Ok(Destroyed::Deleted),
                 Err(IncusError::Failed { stderr, .. }) if stderr.contains("Instance not found") => {
                     Ok(Destroyed::Absent)
@@ -243,18 +279,72 @@ impl Provider for Incus {
 
 impl Incus {
     /// Returns whether the VMs' disks go to a pool with the `dir` driver, which copies the whole
-    /// image for every VM; see [`pool`] for which pool.
+    /// image for every VM: the pool `name`, or the default profile's when it is `None` or empty.
     ///
     /// A pool that cannot be looked up counts as not `dir`, as this only decides a hint.
     pub async fn pool_copies_images(&self, name: Option<&str>) -> bool {
-        self.pool(name).await.is_ok_and(|pool| pool.driver == "dir")
+        let location = Location {
+            pool: name.filter(|name| !name.is_empty()),
+            ..Location::default()
+        };
+        let pool = self.client(location).pool().await;
+        pool.is_ok_and(|pool| pool.driver == "dir")
     }
 
-    /// Returns the storage pool the VMs' disks go to: the pool `name`, or the default profile's
-    /// root disk pool when `name` is `None` or empty, as gh-runner's images carry the `default`
-    /// profile.
-    async fn pool(&self, name: Option<&str>) -> Result<Pool, IncusError> {
-        let name = match name.filter(|name| !name.is_empty()) {
+    fn client<'a>(&'a self, location: Location<'a>) -> Client<'a> {
+        Client {
+            provider: self,
+            location,
+        }
+    }
+}
+
+/// Where a VM lives, as the core records it.
+#[derive(Clone, Copy, Debug, Default)]
+struct Location<'a> {
+    /// The remote and the project, or `None` for the ones that are current in incus.
+    project: Option<(&'a str, &'a str)>,
+    /// The storage pool, or `None` for the default profile's.
+    pool: Option<&'a str>,
+}
+
+impl<'a> Location<'a> {
+    /// Reads a location as [`Incus::location`] writes it.
+    ///
+    /// A record of gh-runner 0.2.1 or earlier holds the pool alone.
+    fn parse(location: Option<&'a str>) -> Self {
+        let Some(location) = location else {
+            return Self::default();
+        };
+        let Some((remote, project)) = location.split_once(':') else {
+            return Self {
+                project: None,
+                pool: Some(location),
+            };
+        };
+        // A project's name holds no slash.
+        let (project, pool) = match project.split_once('/') {
+            Some((project, pool)) => (project, Some(pool)),
+            None => (project, None),
+        };
+        Self {
+            project: Some((remote, project)),
+            pool,
+        }
+    }
+}
+
+/// Runs `incus` for the VMs in one location.
+struct Client<'a> {
+    provider: &'a Incus,
+    location: Location<'a>,
+}
+
+impl Client<'_> {
+    /// Returns the storage pool the VMs' disks go to: the location's, or else the default
+    /// profile's root disk pool, as gh-runner's images carry the `default` profile.
+    async fn pool(&self) -> Result<Pool, IncusError> {
+        let name = match self.location.pool {
             Some(name) => name.to_owned(),
             None => self
                 .read(&["profile", "device", "get", "default", "root", "pool"])
@@ -360,7 +450,7 @@ fn free_space(path: &Path) -> Result<Option<u64>, IncusError> {
     }
 }
 
-impl Incus {
+impl Client<'_> {
     /// Creates the VM, with gh-runner's marker, from its image.
     async fn create(&self, vm: &VmSpec) -> Result<(), IncusError> {
         let name = vm.name.as_str();
@@ -387,7 +477,7 @@ impl Incus {
             "-c",
             MARKER,
         ];
-        if let Some(pool) = &vm.location {
+        if let Some(pool) = self.location.pool {
             init.extend(["-s", pool]);
         }
         let root = vm
@@ -434,7 +524,7 @@ impl Incus {
             return Ok(None);
         };
         // The leases include the addresses assigned to other VMs, running or not.
-        let _assigning = self.assigning.lock().await;
+        let _assigning = self.provider.assigning.lock().await;
         let leased: HashSet<Ipv4Addr> = self
             .leases(&network.name)
             .await?
@@ -543,8 +633,12 @@ impl Incus {
     /// Dropping the command's future kills it, so a call cut short at a deadline leaves no
     /// process behind.
     fn command(&self) -> Command {
-        let mut command = Command::new(&self.program);
+        let mut command = Command::new(&self.provider.program);
         command.stdin(Stdio::null()).kill_on_drop(true);
+        if let Some((remote, project)) = self.location.project {
+            command.env("INCUS_REMOTE", remote);
+            command.env("INCUS_PROJECT", project);
+        }
         #[cfg(unix)]
         command.process_group(0);
         #[cfg(windows)]
@@ -805,8 +899,8 @@ fn lease_address(leases: &[Lease], nic: &Nic) -> Option<Ipv4Addr> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ADDRESS_POLL_INTERVAL, ADDRESS_TIMEOUT, GIB, Incus, Instance, Lease, Nic, SPARE_SPACE,
-        lease_address, missing_space,
+        ADDRESS_POLL_INTERVAL, ADDRESS_TIMEOUT, GIB, Incus, Instance, Lease, Location, Nic,
+        SPARE_SPACE, lease_address, missing_space,
     };
     use gh_runner_core::provider::{Arch, Destroyed, GuestOs, Provider as _, VmSpec};
     use indoc::indoc;
@@ -954,18 +1048,30 @@ mod tests {
         assert_eq!(instance.arch().unwrap(), Arch::Arm64);
     }
 
-    /// A provider that runs a script in place of `incus`, which writes its arguments to
-    /// `commands` in `directory` and shows the VM `instance` and the `networks`.
-    ///
-    /// The leases of `incusbr0` hold 10.144.119.77 and every address assigned so far.
+    /// A provider that runs the shell script `body` in `directory` in place of `incus`.
     #[cfg(unix)]
-    fn fake(directory: &Path, instance: &str, networks: &str) -> Incus {
+    fn fake(directory: &Path, body: &str) -> Incus {
         use std::os::unix::fs::PermissionsExt as _;
 
         let program = directory.join("incus");
-        let script = indoc::formatdoc! {r#"
-            #!/bin/sh
-            cd '{directory}'
+        let script = format!("#!/bin/sh\ncd '{}'\n{body}", directory.display());
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Incus {
+            program,
+            ..Incus::default()
+        }
+    }
+
+    /// Launches the VM `instance` where incus has the `networks`, and returns its address, or the
+    /// error, and the commands that changed the VM.
+    ///
+    /// The leases of `incusbr0` hold 10.144.119.77 and every address assigned so far.
+    #[cfg(unix)]
+    async fn launch(instance: &str, networks: &str) -> (Result<String, String>, Vec<String>) {
+        let directory = tempfile::tempdir().unwrap();
+        let name = serde_json::from_str::<Instance>(instance).unwrap().name;
+        let body = indoc::formatdoc! {r#"
             echo "$*" >> commands
             case "$*" in
             "profile device get "*) echo default ;;
@@ -977,22 +1083,8 @@ mod tests {
                 echo ']' ;;
             "list "*) echo '[{instance}]' ;;
             esac
-        "#, directory = directory.display()};
-        std::fs::write(&program, script).unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-        Incus {
-            program,
-            ..Incus::default()
-        }
-    }
-
-    /// Launches the VM of [`fake`] and returns its address, or the error, and the commands that
-    /// changed the VM.
-    #[cfg(unix)]
-    async fn launch(instance: &str, networks: &str) -> (Result<String, String>, Vec<String>) {
-        let directory = tempfile::tempdir().unwrap();
-        let name = serde_json::from_str::<Instance>(instance).unwrap().name;
-        let launched = fake(directory.path(), instance, networks)
+        "#};
+        let launched = fake(directory.path(), &body)
             .launch(&VmSpec {
                 name: name.clone(),
                 image: "gh-runner/ubuntu22".to_owned(),
@@ -1115,6 +1207,48 @@ mod tests {
         }
     }
 
+    /// A VM is deleted in the project it was launched in, also after another one became current;
+    /// a location that names no project, as gh-runner 0.2.1 recorded it, means the current one.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_vm_is_deleted_in_the_project_it_was_launched_in() {
+        let directory = tempfile::tempdir().unwrap();
+        // The VM is in the project `runners` of the remote `box`.
+        let incus = fake(
+            directory.path(),
+            indoc! {r#"
+                project=${INCUS_PROJECT:-$(cat current-project)}
+                case "$*" in
+                "remote get-default") echo box ;;
+                "info box:") printf 'environment:\n  kernel: Linux\n  project: %s\n' "$project" ;;
+                *) [ "${INCUS_REMOTE:-box}/$project" = box/runners ] || { echo '[]'; exit; } ;;
+                esac
+                case "$*" in
+                "list gh-runner-a "*) echo '[{
+                    "name": "gh-runner-a", "architecture": "x86_64", "state": null,
+                    "expanded_config": {"user.gh-runner": "1"}, "expanded_devices": {}
+                }]' ;;
+                esac
+            "#},
+        );
+        let switch = |project: &str| {
+            std::fs::write(directory.path().join("current-project"), project).unwrap();
+        };
+
+        switch("runners");
+        let location = incus.location(Some("cow")).await.unwrap();
+        assert_eq!(location.as_deref(), Some("box:runners/cow"));
+
+        switch("work");
+        let deleted = incus.destroy("gh-runner-a", location.as_deref()).await;
+        assert_eq!(deleted.unwrap(), Destroyed::Deleted);
+        let absent = incus.destroy("gh-runner-a", Some("cow")).await;
+        assert_eq!(absent.unwrap(), Destroyed::Absent);
+        switch("runners");
+        let deleted = incus.destroy("gh-runner-a", Some("cow")).await;
+        assert_eq!(deleted.unwrap(), Destroyed::Deleted);
+    }
+
     /// Launches a small VM through the provider, checks how incus runs it, and deletes it again.
     #[tokio::test]
     #[ignore = "creates an incus VM from images:ubuntu/24.04/cloud; run it by hand"]
@@ -1135,18 +1269,19 @@ mod tests {
         };
         let incus = Incus::default();
         let launched = incus.launch(&spec).await;
+        let client = incus.client(Location::default());
         // The agent runs commands once the guest is up, which can have an IPv6 address first.
         let is_ipv4 = |address: &str| address.parse::<Ipv4Addr>().is_ok();
         let guest_addresses = async {
             loop {
-                match incus.read(&["exec", &name, "--", "hostname", "-I"]).await {
+                match client.read(&["exec", &name, "--", "hostname", "-I"]).await {
                     Ok(addresses) if addresses.split_whitespace().any(is_ipv4) => return addresses,
                     _ => tokio::time::sleep(ADDRESS_POLL_INTERVAL).await,
                 }
             }
         };
         let guest_addresses = tokio::time::timeout(ADDRESS_TIMEOUT, guest_addresses).await;
-        let instance = incus.instance(&name).await.map_err(|err| err.to_string());
+        let instance = client.instance(&name).await.map_err(|err| err.to_string());
         // Delete before asserting, so a failed assertion leaves no VM behind; the second
         // deletion finds the VM absent.
         let first = incus

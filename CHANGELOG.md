@@ -12,6 +12,8 @@
   other, where incus leases the addresses on a Linux bridge, as on its default `incusbr0`. This needs
   full access to incus, as members of the group `incus-admin` have, and a network interface without
   `vlan` settings.
+- `gh-runner up` deletes each incus VM in the remote and project it was launched in, so
+  `incus project switch` or `incus remote switch` no longer makes it lose the VMs it runs.
 - incus VMs no longer start again when the host restarts, so after a crash `gh-runner up` deletes
   the VMs it left behind instead of failing on a VM that incus is booting.
 - A VM that is ready to register no longer leaves while its job is still queued, when another runner
