@@ -18,8 +18,9 @@ require() {
 
 # incus reads instance configuration from a standard input that is not a terminal, and would wait
 # on it forever.
+# It translates what it prints, which these helpers read.
 incus() {
-  command incus "$@" </dev/null
+  LC_ALL=C command incus "$@" </dev/null
 }
 
 # The arguments that put a new VM on the storage pool from `gh-runner.toml`, or on incus's default
@@ -31,7 +32,9 @@ fi
 
 # The raw query in `publish` names the current project in its URL, so the name must need no
 # encoding there.
-project=$(incus project get-current)
+# incus 6.0.0, which Ubuntu 24.04 ships, has no command that prints the name alone; `incus info`
+# prints YAML, which quotes a name that reads as a number.
+project=$(incus info | sed -n 's/^  project: //p' | tr -d '"')
 if [[ ! "$project" =~ ^[A-Za-z0-9_.-]+$ ]]; then
   echo "the incus project name '$project' has characters other than A-Z, a-z, 0-9, _, . and -" >&2
   exit 1
@@ -51,9 +54,11 @@ vm_ip() {
   local mac network address
   mac=$(incus config get "$vm" volatile.eth0.hwaddr)
   [[ -n "$mac" ]] || return 0
-  for network in $(incus network list -f csv -c nm | awk -F, '$2 == "YES" { print $1 }'); do
-    address=$(incus network list-leases "$network" -f csv -c mi |
-      awk -F, -v mac="$mac" '!found && tolower($1) == tolower(mac) && $2 ~ /^[0-9.]+$/ { print $2; found = 1 }')
+  # incus 6.0.0 cannot select the columns: the networks' are the name, the type and whether incus
+  # manages it, then others, and the leases' the host name, the MAC address and the IP address.
+  for network in $(incus network list -f csv | awk -F, '$3 == "YES" { print $1 }'); do
+    address=$(incus network list-leases "$network" -f csv |
+      awk -F, -v mac="$mac" '!found && tolower($2) == tolower(mac) && $3 ~ /^[0-9.]+$/ { print $3; found = 1 }')
     if [[ -n "$address" ]]; then
       echo "$address"
       return 0
