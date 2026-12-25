@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- VMs of the `ubuntu22` image each generate their own machine id, so each gets an IP address of its
+  own. Build the image again with `gh-runner image build ubuntu22` to get this, and empty
+  `/etc/machine-id` in a Linux image of your own before you publish it.
 - incus VMs no longer start again when the host restarts, so after a crash `gh-runner up` deletes
   the VMs it left behind instead of failing on a VM that incus is booting.
 

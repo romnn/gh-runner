@@ -56,10 +56,16 @@ The image accepts gh-runner's SSH key for its guest user and no SSH passwords. T
 With incus, publish a stopped VM as a local image with an alias:
 
 ```bash
+# A Linux image has no machine id, so each VM generates its own at its first boot.
+incus exec my-build-vm -- sh -c 'rm -f /var/lib/dbus/machine-id && truncate -s 0 /etc/machine-id'
+incus stop my-build-vm
 incus publish my-build-vm --alias my/ubuntu24
-# A Windows image also carries the property gh-runner reads to pick the Windows guest.
+# A Windows image carries the property gh-runner reads to pick the Windows guest.
 incus publish my-windows-vm --alias my/win22 os=Windows
 ```
+
+Linux guests commonly derive the id they send to the DHCP server from the machine id, so two VMs
+with the same one can get the same IP address.
 
 With tart, the image is any VM in tart's home, as `tart list` shows them. The
 [`macos-sequoia`](https://github.com/romnn/gh-runner/blob/main/crates/gh-runner/recipes/macos-sequoia.sh) recipe shows how to clone one from
