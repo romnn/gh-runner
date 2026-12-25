@@ -16,7 +16,7 @@ cfg_select! {
         use unix::run;
     }
     _ => {
-        fn run(_command: Command, _name: &str, _github_token: bool) -> eyre::Result<()> {
+        fn run(_command: Command, _name: &str) -> eyre::Result<()> {
             eyre::bail!("image recipes run on Linux and macOS")
         }
     }
@@ -69,13 +69,6 @@ impl Recipe {
             Self::Win25 => "gh-runner/win25",
             Self::MacosSequoia => "gh-runner-macos-sequoia",
         }
-    }
-
-    /// Returns whether the recipe gets the GitHub token of `gh-runner up`: the ubuntu22 build's
-    /// downloads look up releases through GitHub's API, which answers only 60 requests an hour
-    /// without a token.
-    fn needs_github_token(self) -> bool {
-        matches!(self, Self::Ubuntu22)
     }
 
     fn script(self) -> &'static str {
@@ -176,7 +169,7 @@ pub(crate) fn build(recipe: Recipe, sources: Sources) -> eyre::Result<()> {
         };
         command.env(variable, location);
     }
-    run(command, name.get_name(), recipe.needs_github_token())
+    run(command, name.get_name())
 }
 
 /// A built base image.
@@ -435,7 +428,7 @@ mod tests {
         let mut command = Command::new("bash");
         command.args(["-c", "sleep 1 &"]);
         let started = Instant::now();
-        run(command, "test", false)?;
+        run(command, "test")?;
         assert!(started.elapsed() >= Duration::from_secs(1));
         Ok(())
     }

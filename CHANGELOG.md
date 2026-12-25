@@ -7,6 +7,9 @@
   `/etc/machine-id` in a Linux image of your own before you publish it.
 - incus VMs no longer start again when the host restarts, so after a crash `gh-runner up` deletes
   the VMs it left behind instead of failing on a VM that incus is booting.
+- `gh-runner image build ubuntu22` no longer puts the token of the `gh` login into its build VM, and
+  needs no login. The build looks up about 30 releases through GitHub's API, which allows 60
+  requests an hour without a login, and waits up to an hour when they are used up.
 
 ## v0.2.1
 
