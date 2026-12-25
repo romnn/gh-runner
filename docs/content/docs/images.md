@@ -25,10 +25,11 @@ the images built on this machine.
   then runs GitHub's template for `windows-2025`. It turns Windows Update off before the template
   runs and leaves it off, so updates cannot restart the VM mid-build and the system stays at the
   ISO's patch level. The tools the template installs are still their newest versions, so two builds
-  can differ. The installed system is cached as
-  `gh-runner/win25-base-<build>`, so a rebuild of the runner image skips the installation; a recipe
-  for a newer Windows build installs a new base. Evaluation editions must be activated online within 10 days and expire after 180 days, and their license forbids
-  redistributing the image.
+  can differ. The installed system is kept as
+  `gh-runner/win25-base-<build>` until the runner image is built from it, so a build that failed in
+  the template starts again from there. Evaluation editions must be activated online within 10 days
+  and expire 180 days after the installation, so build the image again before then. Their license
+  forbids redistributing the image.
 - **macos-sequoia** clones Cirrus Labs' Sequoia image with tart, a download of about 220 GB, and
   adds gh-runner's SSH key. tart runs at most two macOS VMs at a time.
 
@@ -50,6 +51,8 @@ The image accepts gh-runner's SSH key for its guest user and no SSH passwords. T
 | Linux   | `runner`        | `sh` and `tar`                                                        |
 | Windows | `Administrator` | the OpenSSH server, PowerShell, and the incus property `os=Windows`   |
 | macOS   | `admin`         | `sh`, `tar`, and a login shell such as zsh or bash that takes `-l -c` |
+
+A runner's `disk` grows drive `C:` of a Windows guest only when `C:` is its last partition.
 
 ## Make it available
 

@@ -23,6 +23,9 @@
 - `gh-runner image build ubuntu22` needs no GitHub login and gives its build VM no token. It looks up
   about 30 releases through GitHub's API, which allows 60 requests an hour without a login, and
   waits up to an hour when they are used up.
+- `gh-runner image build win25` installs Windows again for every image it builds, so a new image's 180
+  days of evaluation start with it.
+- `disk` also grows drive `C:` of Windows runners, where it is the last partition, as on `win25`.
 - `gh-runner image build ubuntu22` and `win25` use only commands that incus 6.0.0 has, which Ubuntu
   24.04 ships, instead of stopping at `unknown command "get-current"`.
 - The messages `gh-runner up` prints while it runs, which `gh-runner ps` repeats, each stay on one

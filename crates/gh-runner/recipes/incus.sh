@@ -119,13 +119,34 @@ image_fingerprint() {
   incus image info "$1" 2>/dev/null | awk '/^Fingerprint:/ { print $2 }' || true
 }
 
+# Prints when the local image with the given alias was added, in UTC and in a form that sorts by
+# time, or nothing when there is none.
+image_uploaded() {
+  local image
+  image=$(image_fingerprint "$1")
+  if [[ -n "$image" ]]; then
+    incus query "/1.0/images/$image?project=$project" |
+      sed -n 's/^.*"uploaded_at": *"\([^"]*\)".*$/\1/p'
+  fi
+}
+
+# Deletes the image with the given fingerprint once a listing shows that no alias names it.
+delete_unnamed_image() {
+  local image=$1 aliases
+  if ! aliases=$(incus image list "$image" -f csv -c L); then
+    echo "kept the image $image, because listing its aliases failed" >&2
+  elif [[ -z "$aliases" ]]; then
+    incus image delete "$image"
+  fi
+}
+
 # Publishes the stopped build VM as the local image named by the first argument; the other
 # arguments are image properties.
 # The new image takes the name only once it is complete, so a failed build keeps the earlier image
 # under that name.
 # zstd packs a provisioned disk of tens of gigabytes several times faster than incus's default gzip.
 publish() {
-  local alias=$1 staged=$1-new earlier new aliases
+  local alias=$1 staged=$1-new earlier new
   shift
   incus publish "$vm" --alias "$staged" --reuse --compression zstd "$@"
   new=$(image_fingerprint "$staged")
@@ -140,12 +161,7 @@ publish() {
   incus query -X PATCH "/1.0/images/aliases/${alias//\//%2F}?project=$project" \
     --data "{\"target\": \"$new\"}"
   incus image alias delete "$staged"
-  # The earlier image goes only once a listing shows that no other alias still names it.
-  if ! aliases=$(incus image list "$earlier" -f csv -c L); then
-    echo "kept the earlier image $earlier, because listing its aliases failed" >&2
-  elif [[ -z "$aliases" ]]; then
-    incus image delete "$earlier"
-  fi
+  delete_unnamed_image "$earlier"
 }
 
 # Prints the directory of a checkout of actions/runner-images at the given tag, cloning it on first

@@ -13,11 +13,12 @@
 # - `GH_RUNNER_STORAGE_POOL`: the storage pool from `gh-runner.toml`, when it names one.
 #
 # The fresh install is kept as the image `gh-runner/win25-base-<build>`, named after the ISO's
-# Windows build, so a provisioning failure, which can come hours in, does not repeat the install.
-# A new ISO installs a new base; delete the base image to install from the same ISO again.
+# Windows build, until the runner image is built from it, so a provisioning failure, which can come
+# hours in, does not repeat the install.
+# The evaluation license runs for 180 days from the install, so every runner image gets an install of
+# its own: a base that is older than the runner image was used for it already.
 # A failed build keeps the earlier images and leaves its VM `gh-runner-build-win25` for inspection;
 # the next build replaces the VM.
-# The evaluation license runs for 180 days from the install.
 set -euo pipefail
 # The setup medium holds the Administrator password, so everything the build writes is private.
 umask 077
@@ -37,7 +38,7 @@ work=$GH_RUNNER_WORK
 # The release GitHub's `windows-2025` label runs; bump it to follow GitHub, together with the
 # patch.
 runner_images_tag=win25/20261101.318
-# Every runner's system disk has this size: Windows does not grow its partition onto a larger disk.
+# Every runner's system disk starts at this size, which a runner's `disk` can only grow.
 disk=256GiB
 # The ISO itself, not the evaluation center's link to it, which moves on to newer ISOs.
 windows_iso_url=https://software-static.download.prss.microsoft.com/dbazure/998969d5-f34g-4e03-ac9d-1f9786c66749/26100.32230.260111-0550.lt_release_svc_refresh_SERVER_EVAL_x64FRE_en-us.iso
@@ -193,6 +194,10 @@ provision() {
   publish "$image" os=Windows requirements.secureboot=false \
     description="gh-runner win25, actions/runner-images $runner_images_tag"
   delete_vm
+  local base
+  base=$(image_fingerprint "$base_image")
+  incus image alias delete "$base_image"
+  delete_unnamed_image "$base"
 }
 
 require incus packer patch git curl ssh xorriso script sha256sum iconv base64
@@ -206,7 +211,9 @@ case "$work" in
   ;;
 *) ;;
 esac
-if [[ -z "$(image_fingerprint "$base_image")" ]]; then
+installed=$(image_uploaded "$base_image")
+built=$(image_uploaded "$image")
+if [[ -z "$installed" || "$built" > "$installed" ]]; then
   install
 fi
 provision
