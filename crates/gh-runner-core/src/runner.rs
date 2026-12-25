@@ -252,14 +252,23 @@ pub(crate) async fn run(
         kind,
     } = admitted;
     let reporter = &context.reporter;
+    let provider = context.providers.get(kind.provider);
+    let configured = context.selection.config().location(kind.provider);
+    let location = match provider.location(configured).await {
+        Ok(location) => location,
+        Err(err) => {
+            reporter.vm_eprint(
+                &name,
+                format!("not launched: {}", error_chain(err.as_ref())),
+            );
+            notify(reporter, &events, Event::VmGone { id });
+            return;
+        }
+    };
     let mut record = VmRecord {
         name: name.clone(),
         provider: kind.provider,
-        location: context
-            .selection
-            .config()
-            .location(kind.provider)
-            .map(str::to_owned),
+        location,
         launching_since: Some(unix_now()),
     };
     // A shutdown that began before the record is written skips the launch and leaves no
@@ -278,7 +287,6 @@ pub(crate) async fn run(
         return;
     }
 
-    let provider = context.providers.get(kind.provider);
     let spec = VmSpec {
         name: name.clone(),
         image: kind.image.clone(),
