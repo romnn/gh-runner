@@ -6,8 +6,9 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::process::{Child, ChildStdin, Command};
+use tokio::task::JoinSet;
 
 /// The file that makes `ssh` forget host keys: guests are new on every launch, so their
 /// keys are neither checked nor kept.
@@ -18,7 +19,7 @@ const NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How much of each of a program's outputs gh-runner keeps, as a guest decides what its
-/// scripts print.
+/// scripts and its runner print.
 const OUTPUT_LIMIT: u64 = 64 * 1024;
 
 /// An `ssh`, `scp` or `ssh-keygen` call that failed.
@@ -56,8 +57,37 @@ pub enum SshError {
 pub(crate) struct RunnerSession {
     /// The `ssh` process, which ends when the runner does.
     pub(crate) child: Child,
+    /// The tasks that copy the session's outputs to the runner's log.
+    pub(crate) output: JoinSet<std::io::Result<()>>,
     /// How gh-runner asks the runner to end its job, until it asked.
     pub(crate) end: Option<EndRequest>,
+}
+
+impl RunnerSession {
+    /// Returns the session of the `ssh` process `child`, with the first [`OUTPUT_LIMIT`] bytes of
+    /// each of its outputs going to `log`.
+    fn new(mut child: Child, log: std::fs::File) -> std::io::Result<Self> {
+        let log_copy = log.try_clone()?;
+        let mut output = JoinSet::new();
+        output.spawn(capped(child.stdout.take(), tokio::fs::File::from_std(log)));
+        output.spawn(capped(
+            child.stderr.take(),
+            tokio::fs::File::from_std(log_copy),
+        ));
+        Ok(Self {
+            child,
+            output,
+            end: None,
+        })
+    }
+
+    /// Waits until the runner ended and its output is in the log.
+    pub(crate) async fn wait(&mut self) -> std::io::Result<ExitStatus> {
+        let status = self.child.wait().await?;
+        // A log that could not be written, as on a full disk, stays short.
+        while self.output.join_next().await.is_some() {}
+        Ok(status)
+    }
 }
 
 /// How gh-runner asks a runner to end its job.
@@ -230,7 +260,8 @@ impl Ssh {
     }
 
     /// Starts a runner in a session that lasts until the runner ends or the returned child is
-    /// dropped, with the session's output going to `log`.
+    /// dropped, with the first [`OUTPUT_LIMIT`] bytes of each of the session's outputs going to
+    /// `log`.
     ///
     /// The session's input carries secrets, such as the runner's config, so they never appear
     /// in a host process's arguments.
@@ -246,25 +277,25 @@ impl Ssh {
             program: "ssh",
             source,
         };
-        let log_copy = log.try_clone().map_err(spawn_error)?;
         let mut command = self.ssh(vm, &start.command);
         command
             .stdin(Stdio::piped())
-            .stdout(Stdio::from(log))
-            .stderr(Stdio::from(log_copy));
-        let mut child = command.spawn().map_err(spawn_error)?;
-        let mut input = child.stdin.take();
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = command.spawn().map_err(spawn_error)?;
+        let mut session = RunnerSession::new(child, log).map_err(spawn_error)?;
+        let mut input = session.child.stdin.take();
         if let Some(stdin) = &mut input {
             stdin
                 .write_all(start.input.as_bytes())
                 .await
                 .map_err(spawn_error)?;
         }
-        let end = match start.stop_script {
+        session.end = match start.stop_script {
             Some(script) => Some(EndRequest::Script(script)),
             None => input.map(EndRequest::CloseInput),
         };
-        Ok(RunnerSession { child, end })
+        Ok(session)
     }
 
     /// Returns an `ssh` command that runs `remote_command` in the guest.
@@ -348,9 +379,12 @@ async fn run(
             .await
             .map_err(spawn_error)?;
     }
-    let (stdout, stderr) =
-        tokio::try_join!(capped(child.stdout.take()), capped(child.stderr.take()))
-            .map_err(spawn_error)?;
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    tokio::try_join!(
+        capped(child.stdout.take(), &mut stdout),
+        capped(child.stderr.take(), &mut stderr)
+    )
+    .map_err(spawn_error)?;
     let status = child.wait().await.map_err(spawn_error)?;
     if status.success() {
         Ok(String::from_utf8_lossy(&stdout).into_owned())
@@ -363,17 +397,44 @@ async fn run(
     }
 }
 
-/// Reads `output` to its end and returns the first [`OUTPUT_LIMIT`] bytes of it.
+/// Reads `output` to its end and writes the first [`OUTPUT_LIMIT`] bytes of it to `kept`.
 ///
-/// The rest is read and dropped, so the program never waits for room in a full pipe.
-async fn capped(output: Option<impl AsyncRead + Unpin>) -> std::io::Result<Vec<u8>> {
-    let mut kept = Vec::new();
-    if let Some(mut output) = output {
-        (&mut output)
-            .take(OUTPUT_LIMIT)
-            .read_to_end(&mut kept)
-            .await?;
-        tokio::io::copy(&mut output, &mut tokio::io::sink()).await?;
+/// The rest, or all of it once a write failed, is read and dropped, so the program never waits
+/// for room in a full pipe.
+async fn capped(
+    output: Option<impl AsyncRead + Unpin>,
+    mut kept: impl AsyncWrite + Unpin,
+) -> std::io::Result<()> {
+    let Some(mut output) = output else {
+        return Ok(());
+    };
+    let written = tokio::io::copy(&mut (&mut output).take(OUTPUT_LIMIT), &mut kept).await;
+    tokio::io::copy(&mut output, &mut tokio::io::sink()).await?;
+    written.map(drop)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::{OUTPUT_LIMIT, RunnerSession};
+    use std::process::Stdio;
+    use tokio::process::Command;
+
+    /// A runner that prints more than the limit still runs to its end, and then its log holds the
+    /// start of what it printed.
+    #[tokio::test]
+    async fn a_log_holds_the_start_of_a_long_output() {
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let child = Command::new("sh")
+            .args(["-c", "echo first; head -c 1000000 /dev/zero"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let mut session = RunnerSession::new(child, log.reopen().unwrap()).unwrap();
+
+        assert!(session.wait().await.unwrap().success());
+        let kept = std::fs::read(log.path()).unwrap();
+        assert_eq!(u64::try_from(kept.len()).unwrap(), OUTPUT_LIMIT);
+        assert!(kept.starts_with(b"first\n"));
     }
-    Ok(kept)
 }

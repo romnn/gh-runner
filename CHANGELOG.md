@@ -12,6 +12,9 @@
   waits up to an hour when they are used up.
 - `gh-runner image build ubuntu22` and `win25` use only commands that incus 6.0.0 has, which Ubuntu
   24.04 ships, instead of stopping at `unknown command "get-current"`.
+- The messages `gh-runner up` prints while it runs, which `gh-runner ps` repeats, each stay on one
+  line and hold no control characters, also where they quote what a VM printed. A runner's log keeps
+  the first 64 KiB of each of its two outputs.
 
 ## v0.2.1
 
