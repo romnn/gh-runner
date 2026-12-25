@@ -7,6 +7,12 @@
   `/etc/machine-id` in a Linux image of your own before you publish it.
 - incus VMs no longer start again when the host restarts, so after a crash `gh-runner up` deletes
   the VMs it left behind instead of failing on a VM that incus is booting.
+- A VM that is ready to register no longer leaves while its job is still queued, when another runner
+  took a job seconds before.
+- A runner that has waited 10 minutes beside a job queued just as long, as in a VM that cannot reach
+  GitHub, is replaced by a new VM, and `gh-runner up` names the file with a retired runner's output.
+- When VMs of one label cannot launch, as without the disk space or the image they need, the
+  repository's jobs for other labels no longer wait for them.
 - `gh-runner image build ubuntu22` needs no GitHub login and gives its build VM no token. It looks up
   about 30 releases through GitHub's API, which allows 60 requests an hour without a login, and
   waits up to an hour when they are used up.

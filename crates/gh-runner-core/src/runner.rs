@@ -34,7 +34,7 @@ const SSH_PROBE_INTERVAL: Duration = Duration::from_secs(5);
 const JOB_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 
 /// How long a runner may wait for a job before it may retire.
-const IDLE_LIMIT: Duration = Duration::from_mins(10);
+pub(crate) const IDLE_LIMIT: Duration = Duration::from_mins(10);
 
 /// How long a stop waits for a runner to end its job before it deletes the VM.
 ///
@@ -453,7 +453,7 @@ impl Runner<'_> {
 
         // Run
         let start = guest::runner_start(vm.os, &package_name, &jit_config.encoded)?;
-        let log_path = context.logs.join(format!("{name}.log"));
+        let log_path = self.log_path();
         let log = std::fs::File::create(&log_path).map_err(|source| ServeError::Log {
             path: log_path.clone(),
             source,
@@ -701,8 +701,9 @@ impl Runner<'_> {
         reporter.vm_print(
             name,
             format!(
-                "retired after {} minutes without a job",
-                IDLE_LIMIT.as_secs() / 60
+                "retired after {} minutes without a job; its output is in {}",
+                IDLE_LIMIT.as_secs() / 60,
+                self.log_path().display()
             ),
         );
         true
@@ -782,6 +783,11 @@ impl Runner<'_> {
         {
             reporter.vm_eprint(name, format!("failed to remove {log}: {err}"));
         }
+    }
+
+    /// Returns the file that keeps the runner's output.
+    fn log_path(&self) -> PathBuf {
+        self.context.logs.join(format!("{}.log", self.name))
     }
 
     fn notify(&self, event: Event) {

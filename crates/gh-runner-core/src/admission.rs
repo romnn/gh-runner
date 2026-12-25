@@ -7,13 +7,13 @@
 //! Every decision comes from the complete read of one repository that just finished, and
 //! concerns that repository's routes only.
 
-use crate::config::{Config, RepositoryName, RunnerKind, Size};
+use crate::config::{Config, Label, RepositoryName, RunnerKind, Size};
 use crate::demand::{RepositoryDemand, Route};
 use crate::github::{ListedRepository, Repository};
-use crate::runner;
+use crate::runner::{self, IDLE_LIMIT};
 use crate::scope::Held;
 use crate::status::{JobEnd, Phase, PhaseChange, VmStatus};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use tokio::time::Instant;
 
 /// Identifies one reservation, from admission until its VM is deleted.
@@ -64,6 +64,8 @@ pub(crate) struct Admission {
     cpu_budget: u64,
     memory_budget: u64,
     reservations: BTreeMap<RunnerId, Reservation>,
+    /// When a VM of each label last failed to launch.
+    failed_launches: HashMap<Label, Instant>,
     next_id: u64,
 }
 
@@ -73,6 +75,7 @@ impl Admission {
             cpu_budget: u64::from(config.cpu_budget.get()),
             memory_budget: config.memory_budget.bytes(),
             reservations: BTreeMap::new(),
+            failed_launches: HashMap::new(),
             next_id: 0,
         }
     }
@@ -80,7 +83,10 @@ impl Admission {
     /// Reserves and returns the runners to start now for `demand`, among the runner `kinds`,
     /// each with a new VM name for `host`.
     ///
-    /// The repository's routes are walked oldest queued job first.
+    /// The repository's routes are walked in the order their jobs were first seen queued, and
+    /// oldest job first among those of the same read.
+    /// A failed launch sends its label to the back of that line, as it would otherwise take the
+    /// budgets again at every read before the other labels get a turn.
     /// A route gets a runner for each queued job not yet covered by one of its pending runners,
     /// as long as the runner's CPUs and memory fit what the budgets have left.
     pub(crate) fn admit(
@@ -90,8 +96,9 @@ impl Admission {
         host: &str,
     ) -> Vec<Admitted> {
         let mut routes: Vec<_> = demand.routes.iter().collect();
-        routes.sort_by(|(left, left_demand), (right, right_demand)| {
-            (&left_demand.oldest, left).cmp(&(&right_demand.oldest, right))
+        routes.sort_by_key(|&(label, demand)| {
+            let failed = self.failed_launches.get(label).copied();
+            (failed.max(Some(demand.since)), &demand.oldest, label)
         });
 
         let mut admitted = Vec::new();
@@ -180,7 +187,7 @@ impl Admission {
                 && row.full_name.eq_ignore_ascii_case(repository)
                 && row.is_eligible_for(config.kind(route.label.as_str()))
         });
-        let confirmed_without_job = self.count(route, |phase| {
+        let confirmed_without_job = self.count(route, demand, |phase| {
             matches!(phase, Phase::Registering | Phase::Waiting)
         });
         let left = demand
@@ -210,28 +217,38 @@ impl Admission {
         confirmation
     }
 
-    /// Decides from `demand`, a read of its repository, whether a runner that has waited long
-    /// for a job may retire.
+    /// Decides from `demand`, a read of its repository, whether a runner that has waited
+    /// [`IDLE_LIMIT`] for a job may retire.
     ///
-    /// It may only while the other pending runners of its route still cover every queued job,
-    /// so a single idle runner stays while a job of its route is queued.
+    /// It may while the other pending runners of its route still cover every queued job, so a
+    /// single idle runner stays while a job of its route is queued.
+    /// It also may once a job of its route has been queued for that long too, as GitHub gives a
+    /// queued job to an idle runner within seconds: this runner will not get it, and a new one
+    /// might.
+    /// A runner that the read shows with a job stays.
     /// A retiring runner is removing from then on, so the next question the same read answers
     /// no longer counts it; if its retirement fails, its runner reports it waiting again.
     pub(crate) fn may_retire(&mut self, id: RunnerId, demand: &RepositoryDemand) -> bool {
         let Some(Reservation {
             route,
+            name,
             phase: Phase::Waiting,
             ..
         }) = self.reservations.get(&id)
         else {
             return false;
         };
-        if route.repository != demand.repository.id {
+        if route.repository != demand.repository.id || demand.busy_runners.contains(name) {
             return false;
         }
         // The runner itself is one of the pending runners, so the others cover every queued
         // job when there are more pending runners than queued jobs.
-        let retiring = demand.queued(&route.label) < self.count(route, is_pending);
+        let covered = demand.queued(&route.label) < self.count(route, demand, is_pending);
+        let passed_over = demand
+            .routes
+            .get(&route.label)
+            .is_some_and(|queued| queued.since.elapsed() >= IDLE_LIMIT);
+        let retiring = covered || passed_over;
         if retiring {
             self.set_phase(id, Phase::Removing);
         }
@@ -262,6 +279,10 @@ impl Admission {
         if let Some(reservation) = self.reservations.get_mut(&id)
             && reservation.phase != phase
         {
+            if (reservation.phase, phase) == (Phase::Launching, Phase::Removing) {
+                self.failed_launches
+                    .insert(reservation.route.label.clone(), at);
+            }
             reservation.phase = phase;
             reservation.phases.push(PhaseChange { phase, at });
         }
@@ -326,14 +347,28 @@ impl Admission {
     /// Returns the queued jobs of `route` in `demand` that none of its pending runners covers:
     /// those without a job yet, confirmed or not.
     fn unmet(&self, route: &Route, demand: &RepositoryDemand) -> usize {
-        let pending = self.count(route, is_pending);
+        let pending = self.count(route, demand, is_pending);
         demand.queued(&route.label).saturating_sub(pending)
     }
 
-    fn count(&self, route: &Route, phase_matches: impl Fn(Phase) -> bool) -> usize {
+    /// Returns how many runners of `route` are in a phase that matches, without those that
+    /// `demand` shows with a job.
+    ///
+    /// A runner reports its job only seconds after GitHub lists it as taken, and until then
+    /// would seem to wait for one of the jobs the same read still lists as queued.
+    fn count(
+        &self,
+        route: &Route,
+        demand: &RepositoryDemand,
+        phase_matches: impl Fn(Phase) -> bool,
+    ) -> usize {
         self.reservations
             .values()
-            .filter(|reservation| &reservation.route == route && phase_matches(reservation.phase))
+            .filter(|reservation| {
+                &reservation.route == route
+                    && phase_matches(reservation.phase)
+                    && !demand.busy_runners.contains(&reservation.name)
+            })
             .count()
     }
 
@@ -372,6 +407,7 @@ mod tests {
     use crate::status::Phase;
     use googletest::prelude::*;
     use indoc::indoc;
+    use std::collections::HashMap;
     use std::num::NonZeroU32;
     use std::time::Duration;
     use tokio::time::Instant;
@@ -433,10 +469,11 @@ mod tests {
                 status: "queued".to_owned(),
                 labels: vec![label.to_owned()],
                 created_at: created_at.to_owned(),
+                runner_name: None,
             })
             .collect();
         let labels: Vec<_> = kinds().into_iter().map(|kind| kind.label).collect();
-        RepositoryDemand::new(repository, &jobs, &labels)
+        RepositoryDemand::new(repository, &jobs, &labels, &mut HashMap::new())
     }
 
     /// The repository of `demand` as GitHub describes it: private and administered by the `gh`
@@ -510,6 +547,37 @@ mod tests {
             labels(&admit(&mut admission, &demand)),
             ["big-12c-24g", "small-4c-8g"]
         );
+    }
+
+    /// A label whose launch failed lets the jobs that were queued by then go first, and comes
+    /// before the ones queued later.
+    #[tokio::test(start_paused = true)]
+    async fn a_label_goes_to_the_back_of_the_line_when_its_launch_fails() {
+        let config = Config {
+            cpu_budget: NonZeroU32::new(12).unwrap(),
+            ..config()
+        };
+        let mut admission = Admission::new(&config);
+        let mut queued = demand(&[
+            ("big-12c-24g", "2026-11-28T03:00:00Z"),
+            ("small-4c-8g", "2026-11-28T03:00:01Z"),
+        ]);
+
+        // The provider refuses the big VM, whose job is the oldest and takes the whole budget.
+        let [big] = admit(&mut admission, &queued).try_into().unwrap();
+        assert_eq!(big.kind.label.as_str(), "big-12c-24g");
+        tokio::time::advance(Duration::from_secs(5)).await;
+        admission.set_phase(big.id, Phase::Removing);
+        admission.release(big.id);
+
+        let [small] = admit(&mut admission, &queued).try_into().unwrap();
+        assert_eq!(small.kind.label.as_str(), "small-4c-8g");
+        admission.release(small.id);
+
+        // Another small job arrives after the failure.
+        tokio::time::advance(Duration::from_secs(5)).await;
+        queued.routes.get_mut(&small.kind.label).unwrap().since = Instant::now();
+        assert_eq!(labels(&admit(&mut admission, &queued)), ["big-12c-24g"]);
     }
 
     /// Reservations hold the budgets in every phase until the VM is deleted, not just while
@@ -694,6 +762,24 @@ mod tests {
         assert!(!confirm(&mut admission, first.id, &one_left));
     }
 
+    /// A runner that took its job, as the read shows before the runner reports it, does not
+    /// count as waiting for the job that is left, so the next ready runner registers for it.
+    #[test]
+    fn a_runner_with_a_job_leaves_the_next_job_to_another() {
+        let mut admission = admission();
+        let both = demand(&[
+            ("small-4c-8g", "2026-11-28T03:00:00Z"),
+            ("small-4c-8g", "2026-11-28T03:00:01Z"),
+        ]);
+        let [first, second] = admit(&mut admission, &both).try_into().unwrap();
+        assert!(confirm(&mut admission, first.id, &both));
+        admission.set_phase(first.id, Phase::Waiting);
+
+        let mut one_left = demand(&[("small-4c-8g", "2026-11-28T03:00:01Z")]);
+        one_left.busy_runners.insert(first.name);
+        assert!(confirm(&mut admission, second.id, &one_left));
+    }
+
     /// A runner is refused at confirmation, and leaves, unless the row read with the demand
     /// still describes its repository as one its kind may serve.
     #[test]
@@ -767,6 +853,28 @@ mod tests {
         assert!(admission.may_retire(runner.id, &big_job));
         assert_eq!(phase(&admission, runner.id), Some(Phase::Removing));
         assert_eq!(phase(&admission, big.id), Some(Phase::Launching));
+    }
+
+    /// An idle runner that GitHub passes over, as one that cannot reach it, retires once its
+    /// job has been queued as long as it may be idle, and a new runner starts for the job.
+    /// It stays while GitHub lists a job as its own, as it does for a while before it gives up
+    /// on a runner that took a job and went silent.
+    #[tokio::test(start_paused = true)]
+    async fn a_runner_retires_when_its_job_stays_queued() {
+        let mut admission = admission();
+        let [runner] = waiting_runners(&mut admission, 1).try_into().unwrap();
+        let one_job = demand(&[("small-4c-8g", "2026-11-28T03:00:00Z")]);
+
+        tokio::time::advance(Duration::from_mins(9)).await;
+        assert!(!admission.may_retire(runner.id, &one_job));
+
+        tokio::time::advance(Duration::from_mins(1)).await;
+        let mut taken = one_job.clone();
+        taken.busy_runners.insert(runner.name);
+        assert!(!admission.may_retire(runner.id, &taken));
+
+        assert!(admission.may_retire(runner.id, &one_job));
+        assert_eq!(labels(&admit(&mut admission, &one_job)), ["small-4c-8g"]);
     }
 
     /// Idle runners retire one after another from one read until the ones that stay just cover
