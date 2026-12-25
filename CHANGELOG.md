@@ -10,6 +10,8 @@
 - `gh-runner image build ubuntu22` needs no GitHub login and gives its build VM no token. It looks up
   about 30 releases through GitHub's API, which allows 60 requests an hour without a login, and
   waits up to an hour when they are used up.
+- `gh-runner image build ubuntu22` and `win25` use only commands that incus 6.0.0 has, which Ubuntu
+  24.04 ships, instead of stopping at `unknown command "get-current"`.
 
 ## v0.2.1
 
