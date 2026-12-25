@@ -165,14 +165,15 @@ fn up(
         .build()
         .wrap_err("failed to start the async runtime")?;
     runtime.block_on(async {
-        if incus_runs && gh_runner_incus::pool_copies_images(incus_pool.as_deref()).await {
+        let incus = gh_runner_incus::Incus::default();
+        if incus_runs && incus.pool_copies_images(incus_pool.as_deref()).await {
             reporter.print(
                 "the incus storage pool uses the dir driver, which copies the whole image for every VM; \
                  see https://romnn.github.io/gh-runner/docs/storage-pool/ for a copy-on-write pool",
             );
         }
         let providers = Providers {
-            incus: Box::new(gh_runner_incus::Incus::default()),
+            incus: Box::new(incus),
             tart: Box::new(gh_runner_tart::Tart::new(Arc::clone(&reporter))),
         };
         gh_runner_core::up(

@@ -39,8 +39,13 @@ public_repositories = [123456789]
 ```
 
 This is not recommended. Each job still gets a fresh VM whose disk is deleted afterwards, but the
-job reaches the host's network, uses its CPUs and memory, and sees any host directory an incus
-profile shares into the VMs.
+job reaches the host's network and the other VMs on it, uses its CPUs and memory, and sees any host
+directory an incus profile shares into the VMs.
+
+On a Linux bridge whose IPv4 addresses incus leases, such as the `incusbr0` that `incus admin init`
+creates, gh-runner assigns each VM an address, and incus lets the VM use no other. On any other
+network, and with tart, the network decides which addresses a VM may use, so run a public
+repository's jobs there on a machine of their own.
 
 If you allow one anyway, require approval for all external contributors in the repository's
 **Settings → Actions → General**, so a fork's pull request runs only after you have read it. That
